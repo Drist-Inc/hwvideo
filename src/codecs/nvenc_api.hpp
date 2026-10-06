@@ -1,0 +1,50 @@
+#pragma once
+
+#include <ffnvcodec/dynlink_cuda.h>
+#include <ffnvcodec/nvEncodeAPI.h>
+
+#include <expected>
+#include <memory>
+#include <string>
+
+namespace driscord::media::detail {
+
+    struct NvencApi {
+        NV_ENCODE_API_FUNCTION_LIST functions{};
+        tcuInit* init{};
+        tcuDeviceGetCount* device_count{};
+        tcuDeviceGet* device_get{};
+        tcuCtxCreate_v2* context_create{};
+        tcuCtxPopCurrent_v2* context_pop{};
+        tcuCtxDestroy_v2* context_destroy{};
+        std::shared_ptr<void> encode_library;
+        std::shared_ptr<void> cuda_library;
+    };
+
+    std::expected<std::shared_ptr<NvencApi>, std::string> load_nvenc_api(const char* encode_library = nullptr);
+
+    class NvencSession {
+    public:
+        explicit NvencSession(std::shared_ptr<NvencApi> api);
+        ~NvencSession();
+        NvencSession(const NvencSession&) = delete;
+        NvencSession& operator=(const NvencSession&) = delete;
+        std::expected<void, std::string> open(int ordinal);
+        void close();
+        void* handle() const;
+
+    private:
+        std::shared_ptr<NvencApi> api_;
+        CUcontext context_{};
+        void* encoder_{};
+    };
+
+    struct NvencDevice {
+        int ordinal;
+        int max_width;
+        int max_height;
+    };
+
+    std::expected<NvencDevice, std::string> find_nvenc_av1_device(const std::shared_ptr<NvencApi>& api);
+
+} // namespace driscord::media::detail
