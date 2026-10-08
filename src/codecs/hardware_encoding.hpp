@@ -2,6 +2,7 @@
 
 #include "media/types.hpp"
 #include "media/video/codecs/nvenc_api.hpp"
+#include "media/video/gpu/adapter_choice.hpp"
 #include "utils/delayed_worker.hpp"
 
 #include <expected>
@@ -18,6 +19,9 @@ namespace driscord::media::detail {
     struct HardwareDevice {
         std::shared_ptr<NvencApi> api;
         NvencDevice device;
+        std::shared_ptr<D3dDevice> d3d;
+        HardwareBackend backend = HardwareBackend::Nvenc;
+        std::string mft_name;
     };
 
     class HardwareEncoding final {

@@ -4,6 +4,10 @@
 
 #include "rtc_base/logging.h"
 
+#if defined(_WIN32)
+#include "media/video/gpu/d3d11_device_win.hpp"
+#endif
+
 #include <utility>
 
 namespace driscord::media::detail {
@@ -33,7 +37,8 @@ namespace driscord::media::detail {
     void HardwareEncoding::mark_broken(const char* reason) {
         std::scoped_lock lock(mutex_);
         if (state_ != State::Broken)
-            RTC_LOG(LS_WARNING) << "NVENC: " << reason << "; software video encoding until the next call";
+            RTC_LOG(LS_WARNING) << "Hardware video encoding: " << reason
+                                << "; software video encoding until the next call";
         state_ = State::Broken;
     }
 
@@ -52,12 +57,23 @@ namespace driscord::media::detail {
         auto probed =
             worker_.run(kHardwareInitDeadline, [load = load_]() -> std::expected<HardwareDevice, std::string> {
                 auto api = load();
+#if defined(_WIN32)
+                auto adapter = select_hardware_adapter(api ? *api : nullptr);
+                if (!adapter)
+                    return std::unexpected(api ? adapter.error() : api.error());
+                return HardwareDevice{api ? *api : nullptr,
+                                      adapter->nvenc,
+                                      adapter->d3d,
+                                      adapter->backend,
+                                      adapter->mft_name};
+#else
                 if (!api)
                     return std::unexpected(api.error());
                 auto device = find_nvenc_device(*api);
                 if (!device)
                     return std::unexpected(device.error());
-                return HardwareDevice{*api, *device};
+                return HardwareDevice{*api, *device, nullptr, HardwareBackend::Nvenc, {}};
+#endif
             });
         if (!probed) {
             mark_broken("probe timed out");
@@ -71,7 +87,7 @@ namespace driscord::media::detail {
             state_ = State::Ready;
             return;
         }
-        RTC_LOG(LS_INFO) << "NVENC: " << probed->error() << "; using software video encoding";
+        RTC_LOG(LS_INFO) << "Hardware video encoding: " << probed->error() << "; using software video encoding";
         state_ = State::Unavailable;
     }
 
@@ -87,9 +103,18 @@ namespace driscord::media::detail {
 
     VideoCodec HardwareEncoding::screen_codec() {
         const auto hardware = device();
-        if (!hardware || hardware->device.av1.supported)
+        if (!hardware)
             return VideoCodec::Av1;
-        return software_h264_ && hardware->device.h264.supported ? VideoCodec::H264 : VideoCodec::Av1;
+        switch (hardware->backend) {
+            case HardwareBackend::MediaFoundation:
+                return software_h264_ ? VideoCodec::H264 : VideoCodec::Av1;
+            case HardwareBackend::Nvenc:
+                return !hardware->device.av1.supported && software_h264_ && hardware->device.h264.supported
+                           ? VideoCodec::H264
+                           : VideoCodec::Av1;
+        }
+        LOG_ERROR() << "screen_codec: no backend " << static_cast<int>(hardware->backend);
+        return VideoCodec::Av1;
     }
 
 } // namespace driscord::media::detail

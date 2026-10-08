@@ -9,6 +9,7 @@ namespace driscord::media::detail {
     struct NvencApi;
     struct NvencDevice;
     class HardwareEncoding;
+    bool mf_encodes(const webrtc::SdpVideoFormat& format);
     bool nvenc_encodes(const NvencDevice& device, const webrtc::SdpVideoFormat& format);
     bool builtin_offers_h264();
     std::unique_ptr<webrtc::VideoEncoderFactory>

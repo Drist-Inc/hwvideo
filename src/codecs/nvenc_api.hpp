@@ -10,6 +10,8 @@
 
 namespace driscord::media::detail {
 
+    struct D3dDevice;
+
     struct NvencApi {
         NV_ENCODE_API_FUNCTION_LIST functions{};
         tcuInit* init{};
@@ -35,7 +37,7 @@ namespace driscord::media::detail {
         ~NvencSession();
         NvencSession(const NvencSession&) = delete;
         NvencSession& operator=(const NvencSession&) = delete;
-        std::expected<void, NvencError> open(int ordinal);
+        std::expected<void, NvencError> open(int ordinal, void* d3d11_device = nullptr);
         void close();
         void* handle() const;
 
@@ -57,7 +59,8 @@ namespace driscord::media::detail {
         NvencCodecSupport h264;
     };
 
-    std::expected<NvencDevice, std::string> find_nvenc_device(const std::shared_ptr<NvencApi>& api);
+    std::expected<NvencDevice, std::string> find_nvenc_device(const std::shared_ptr<NvencApi>& api,
+                                                              void* d3d11_device = nullptr);
 
     void abandon_nvenc(std::shared_ptr<void> held);
     size_t abandoned_nvenc_count();

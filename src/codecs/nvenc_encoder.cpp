@@ -4,6 +4,10 @@
 #include "media/video/codecs/hardware_encoding.hpp"
 #include "media/video/codecs/nvenc_api.hpp"
 
+#if defined(_WIN32)
+#include "media/video/gpu/d3d11_device_win.hpp"
+#endif
+
 #include "api/video/color_space.h"
 #include "api/video/i420_buffer.h"
 #include "api/video_codecs/h264_profile_level_id.h"
@@ -51,6 +55,15 @@ namespace driscord::media::detail {
                     static_cast<int>(space->transfer()),
                     static_cast<int>(space->matrix()),
                     space->range() == webrtc::ColorSpace::RangeID::kFull};
+        }
+
+        void* native_device(const std::shared_ptr<D3dDevice>& d3d) {
+#if defined(_WIN32)
+            return d3d ? d3d->device.Get() : nullptr;
+#else
+            (void) d3d;
+            return nullptr;
+#endif
         }
 
         struct OpenParams {
@@ -147,7 +160,7 @@ namespace driscord::media::detail {
 
         class Core final {
         public:
-            explicit Core(std::shared_ptr<NvencApi> api);
+            Core(std::shared_ptr<NvencApi> api, std::shared_ptr<D3dDevice> d3d);
             ~Core();
             Core(const Core&) = delete;
             Core& operator=(const Core&) = delete;
@@ -165,6 +178,7 @@ namespace driscord::media::detail {
             void set_rate_config(uint32_t bitrate, double fps);
 
             std::shared_ptr<NvencApi> api_;
+            std::shared_ptr<D3dDevice> d3d_;
             NvencSession session_;
             VideoCodec codec_{VideoCodec::Av1};
             NV_ENC_INITIALIZE_PARAMS params_{};
@@ -173,8 +187,9 @@ namespace driscord::media::detail {
             uint32_t frame_index_{};
         };
 
-        Core::Core(std::shared_ptr<NvencApi> api)
+        Core::Core(std::shared_ptr<NvencApi> api, std::shared_ptr<D3dDevice> d3d)
             : api_(std::move(api))
+            , d3d_(std::move(d3d))
             , session_(api_) {}
         Core::~Core() { shutdown(); }
 
@@ -202,7 +217,7 @@ namespace driscord::media::detail {
         std::expected<void, DriverError> Core::open(int ordinal, const OpenParams& open_params) {
             shutdown();
             codec_ = open_params.codec;
-            if (auto opened = session_.open(ordinal); !opened)
+            if (auto opened = session_.open(ordinal, native_device(d3d_)); !opened)
                 return std::unexpected(DriverError{opened.error().message, opened.error().status});
             const auto& f = api_->functions;
             const GUID& guid = codec_guid(codec_);
@@ -350,6 +365,7 @@ namespace driscord::media::detail {
         public:
             NvencEncoder(std::shared_ptr<NvencApi> api,
                          int device,
+                         std::shared_ptr<D3dDevice> d3d,
                          const webrtc::SdpVideoFormat& format,
                          std::shared_ptr<HardwareEncoding> hardware);
             ~NvencEncoder() override;
@@ -380,6 +396,7 @@ namespace driscord::media::detail {
 
             std::shared_ptr<NvencApi> api_;
             const int device_;
+            std::shared_ptr<D3dDevice> d3d_;
             const VideoCodec codec_type_;
             const bool h264_main_;
             const webrtc::H264PacketizationMode h264_mode_;
@@ -411,10 +428,12 @@ namespace driscord::media::detail {
 
         NvencEncoder::NvencEncoder(std::shared_ptr<NvencApi> api,
                                    int device,
+                                   std::shared_ptr<D3dDevice> d3d,
                                    const webrtc::SdpVideoFormat& format,
                                    std::shared_ptr<HardwareEncoding> hardware)
             : api_(std::move(api))
             , device_(device)
+            , d3d_(std::move(d3d))
             , codec_type_(codec_of(format))
             , h264_main_(main_profile(format))
             , h264_mode_(h264_packetization_mode(format).value_or(webrtc::H264PacketizationMode::SingleNalUnit))
@@ -464,7 +483,7 @@ namespace driscord::media::detail {
 
         int NvencEncoder::initialize(int width, int height) {
             close();
-            core_ = std::make_shared<Core>(api_);
+            core_ = std::make_shared<Core>(api_, d3d_);
             const OpenParams params{codec_type_, h264_main_, width, height, std::max(1U, bitrate_), fps_, colour_};
             auto opened = worker_.run(kHardwareInitDeadline, [core = core_, ordinal = device_, params] {
                 return core->open(ordinal, params);
@@ -661,7 +680,8 @@ namespace driscord::media::detail {
     std::unique_ptr<webrtc::VideoEncoder> create_nvenc_encoder(std::shared_ptr<NvencApi> api,
                                                                int device,
                                                                const webrtc::SdpVideoFormat& format,
-                                                               std::shared_ptr<HardwareEncoding> hardware) {
-        return std::make_unique<NvencEncoder>(std::move(api), device, format, std::move(hardware));
+                                                               std::shared_ptr<HardwareEncoding> hardware,
+                                                               std::shared_ptr<D3dDevice> d3d) {
+        return std::make_unique<NvencEncoder>(std::move(api), device, std::move(d3d), format, std::move(hardware));
     }
 } // namespace driscord::media::detail

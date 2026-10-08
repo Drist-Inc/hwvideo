@@ -4,12 +4,17 @@
 #include "media/video/codecs/nvenc_api.hpp"
 #include "media/video/codecs/nvenc_encoder.hpp"
 
+#if defined(_WIN32)
+#include "media/video/codecs/mf_encoder_win.hpp"
+#endif
+
 #include "api/video_codecs/av1_profile.h"
 #include "api/video_codecs/builtin_video_encoder_factory.h"
 #include "api/video_codecs/h264_profile_level_id.h"
 #include "media/engine/internal_encoder_factory.h"
 #include "media/engine/simulcast_encoder_adapter.h"
 #include "rtc_base/logging.h"
+#include "utils/delayed_worker.hpp"
 
 #include <algorithm>
 #include <mutex>
@@ -17,19 +22,26 @@
 #include <vector>
 
 namespace driscord::media::detail {
-    bool nvenc_encodes(const NvencDevice& device, const webrtc::SdpVideoFormat& format) {
-        const auto type = webrtc::PayloadStringToCodecType(format.name);
-        if (type == webrtc::kVideoCodecAV1)
-            return device.av1.supported &&
-                   webrtc::ParseSdpForAV1Profile(format.parameters) == webrtc::AV1Profile::kProfile0;
-        if (type == webrtc::kVideoCodecH264) {
+    namespace {
+        bool h264_hardware_format(const webrtc::SdpVideoFormat& format) {
             const auto id = webrtc::ParseSdpForH264ProfileLevelId(format.parameters);
-            return device.h264.supported &&
+            return webrtc::PayloadStringToCodecType(format.name) == webrtc::kVideoCodecH264 &&
                    h264_packetization_mode(format) == webrtc::H264PacketizationMode::NonInterleaved && id &&
                    (id->profile == webrtc::H264Profile::kProfileConstrainedBaseline ||
                     id->profile == webrtc::H264Profile::kProfileBaseline ||
                     id->profile == webrtc::H264Profile::kProfileMain);
         }
+    } // namespace
+
+    bool mf_encodes(const webrtc::SdpVideoFormat& format) { return h264_hardware_format(format); }
+
+    bool nvenc_encodes(const NvencDevice& device, const webrtc::SdpVideoFormat& format) {
+        const auto type = webrtc::PayloadStringToCodecType(format.name);
+        if (type == webrtc::kVideoCodecAV1)
+            return device.av1.supported &&
+                   webrtc::ParseSdpForAV1Profile(format.parameters) == webrtc::AV1Profile::kProfile0;
+        if (type == webrtc::kVideoCodecH264)
+            return device.h264.supported && h264_hardware_format(format);
         return false;
     }
 
@@ -41,36 +53,53 @@ namespace driscord::media::detail {
     }
 
     namespace {
-        class NvencFactory final : public webrtc::InternalEncoderFactory {
+        bool hardware_encodes(const HardwareDevice& found, const webrtc::SdpVideoFormat& format) {
+            switch (found.backend) {
+                case HardwareBackend::Nvenc:
+                    return nvenc_encodes(found.device, format);
+                case HardwareBackend::MediaFoundation:
+                    return mf_encodes(format);
+            }
+            LOG_ERROR() << "hardware_encodes: no backend " << static_cast<int>(found.backend);
+            return false;
+        }
+
+        class HardwareFactory final : public webrtc::InternalEncoderFactory {
         public:
-            NvencFactory(std::shared_ptr<NvencApi> api, NvencDevice device, std::shared_ptr<HardwareEncoding> hardware);
+            HardwareFactory(HardwareDevice found, std::shared_ptr<HardwareEncoding> hardware);
             std::unique_ptr<webrtc::VideoEncoder> Create(const webrtc::Environment& env,
                                                          const webrtc::SdpVideoFormat& format) override;
 
         private:
-            std::shared_ptr<NvencApi> api_;
-            const NvencDevice device_;
+            const HardwareDevice found_;
             std::shared_ptr<HardwareEncoding> hardware_;
         };
 
-        NvencFactory::NvencFactory(std::shared_ptr<NvencApi> api,
-                                   NvencDevice device,
-                                   std::shared_ptr<HardwareEncoding> hardware)
-            : api_(std::move(api))
-            , device_(device)
+        HardwareFactory::HardwareFactory(HardwareDevice found, std::shared_ptr<HardwareEncoding> hardware)
+            : found_(std::move(found))
             , hardware_(std::move(hardware)) {}
 
-        std::unique_ptr<webrtc::VideoEncoder> NvencFactory::Create(const webrtc::Environment&,
-                                                                   const webrtc::SdpVideoFormat& format) {
-            return nvenc_encodes(device_, format) ? create_nvenc_encoder(api_, device_.ordinal, format, hardware_)
-                                                  : nullptr;
+        std::unique_ptr<webrtc::VideoEncoder> HardwareFactory::Create(const webrtc::Environment&,
+                                                                      const webrtc::SdpVideoFormat& format) {
+            if (!hardware_encodes(found_, format))
+                return nullptr;
+            switch (found_.backend) {
+                case HardwareBackend::Nvenc:
+                    return create_nvenc_encoder(found_.api, found_.device.ordinal, format, hardware_, found_.d3d);
+                case HardwareBackend::MediaFoundation:
+#if defined(_WIN32)
+                    return create_mf_encoder(found_.d3d, found_.mft_name, format, hardware_);
+#else
+                    return nullptr;
+#endif
+            }
+            LOG_ERROR() << "HardwareFactory::Create: no backend " << static_cast<int>(found_.backend);
+            return nullptr;
         }
 
         class EncoderFactory final : public webrtc::InternalEncoderFactory {
         public:
-            EncoderFactory(std::shared_ptr<NvencApi> api,
-                           NvencDevice device,
-                           std::shared_ptr<HardwareEncoding> hardware);
+            EncoderFactory(HardwareDevice found, std::shared_ptr<HardwareEncoding> hardware);
             std::unique_ptr<webrtc::VideoEncoder> Create(const webrtc::Environment& env,
                                                          const webrtc::SdpVideoFormat& format) override;
             CodecSupport QueryCodecSupport(const webrtc::SdpVideoFormat& format,
@@ -79,21 +108,19 @@ namespace driscord::media::detail {
 
         private:
             webrtc::InternalEncoderFactory software_;
-            NvencFactory hardware_;
-            const NvencDevice device_;
+            HardwareFactory hardware_;
+            const HardwareDevice found_;
         };
 
-        EncoderFactory::EncoderFactory(std::shared_ptr<NvencApi> api,
-                                       NvencDevice device,
-                                       std::shared_ptr<HardwareEncoding> hardware)
-            : hardware_(std::move(api), device, std::move(hardware))
-            , device_(device) {}
+        EncoderFactory::EncoderFactory(HardwareDevice found, std::shared_ptr<HardwareEncoding> hardware)
+            : hardware_(found, std::move(hardware))
+            , found_(std::move(found)) {}
 
         std::unique_ptr<webrtc::VideoEncoder> EncoderFactory::Create(const webrtc::Environment& env,
                                                                      const webrtc::SdpVideoFormat& format) {
             if (!format.IsCodecInList(GetSupportedFormats()))
                 return nullptr;
-            if (nvenc_encodes(device_, format))
+            if (hardware_encodes(found_, format))
                 return std::make_unique<webrtc::SimulcastEncoderAdapter>(env, &hardware_, &software_, format);
             return std::make_unique<webrtc::SimulcastEncoderAdapter>(env, &software_, nullptr, format);
         }
@@ -103,13 +130,24 @@ namespace driscord::media::detail {
                                           std::optional<std::string> scalability_mode,
                                           std::optional<webrtc::Resolution> resolution) const {
             auto support = software_.QueryCodecSupport(format, scalability_mode, resolution);
-            if (!support.is_supported || !nvenc_encodes(device_, format) ||
+            if (!support.is_supported || !hardware_encodes(found_, format) ||
                 (scalability_mode && *scalability_mode != "L1T1"))
                 return support;
-            const auto& limits =
-                webrtc::PayloadStringToCodecType(format.name) == webrtc::kVideoCodecAV1 ? device_.av1 : device_.h264;
-            if (!resolution || (resolution->width <= limits.max_width && resolution->height <= limits.max_height))
-                support.is_power_efficient = true;
+            switch (found_.backend) {
+                case HardwareBackend::MediaFoundation:
+                    support.is_power_efficient = true;
+                    return support;
+                case HardwareBackend::Nvenc: {
+                    const auto& limits = webrtc::PayloadStringToCodecType(format.name) == webrtc::kVideoCodecAV1
+                                             ? found_.device.av1
+                                             : found_.device.h264;
+                    if (!resolution ||
+                        (resolution->width <= limits.max_width && resolution->height <= limits.max_height))
+                        support.is_power_efficient = true;
+                    return support;
+                }
+            }
+            LOG_ERROR() << "QueryCodecSupport: no backend " << static_cast<int>(found_.backend);
             return support;
         }
 
@@ -131,6 +169,7 @@ namespace driscord::media::detail {
             mutable std::mutex mutex_;
             mutable std::vector<std::unique_ptr<EncoderFactory>> probed_;
             mutable std::shared_ptr<NvencApi> current_api_;
+            mutable std::shared_ptr<D3dDevice> current_d3d_;
         };
 
         SwitchableFactory::SwitchableFactory(std::shared_ptr<HardwareEncoding> hardware)
@@ -142,9 +181,10 @@ namespace driscord::media::detail {
             if (!found)
                 return *software_;
             std::scoped_lock lock(mutex_);
-            if (probed_.empty() || current_api_ != found->api) {
-                probed_.push_back(std::make_unique<EncoderFactory>(found->api, found->device, hardware_));
+            if (probed_.empty() || current_api_ != found->api || current_d3d_ != found->d3d) {
+                probed_.push_back(std::make_unique<EncoderFactory>(*found, hardware_));
                 current_api_ = found->api;
+                current_d3d_ = found->d3d;
             }
             return *probed_.back();
         }
