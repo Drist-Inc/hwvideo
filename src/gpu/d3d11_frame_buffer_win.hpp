@@ -58,7 +58,11 @@ namespace driscord::media::detail {
         [[nodiscard]] const std::shared_ptr<D3dDevice>& d3d() const;
 
     private:
+        using I420Result = std::expected<webrtc::scoped_refptr<webrtc::I420BufferInterface>, HRESULT>;
+
         std::expected<void, HRESULT> prepare_readback(int width, int height);
+        I420Result read_nv12(ID3D11Texture2D& texture, const TextureView& view);
+        I420Result read_bgra(ID3D11Texture2D& texture, const TextureView& view);
 
         const std::shared_ptr<D3dDevice> d3d_;
         const int width_;
@@ -70,6 +74,8 @@ namespace driscord::media::detail {
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> readback_target_;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> readback_staging_;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> bgra_staging_;
+        bool video_processor_failed_ = false;
         int readback_width_ = 0;
         int readback_height_ = 0;
     };

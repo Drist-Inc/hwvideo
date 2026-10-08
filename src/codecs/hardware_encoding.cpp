@@ -1,6 +1,7 @@
 #include "media/video/codecs/hardware_encoding.hpp"
 #include "media/media_config.hpp"
 #include "rtc_base/logging.h"
+#include "utils/log.hpp"
 #if defined(_WIN32)
 #include "media/video/gpu/d3d11_device_win.hpp"
 #else
@@ -174,6 +175,7 @@ namespace driscord::media::detail {
             RTC_LOG(LS_WARNING) << "Unknown video encoder: " << id;
             return;
         }
+        LOG_INFO() << "Video encoder: " << id;
         std::scoped_lock lock(mutex_);
         if (encoder_ == id)
             return;
@@ -236,8 +238,9 @@ namespace driscord::media::detail {
         } else if (*result) {
             found_ = std::move(**result);
             state_ = State::Ready;
+            LOG_INFO() << "Hardware video encoding: " << found_.id << " on " << found_.name;
         } else {
-            RTC_LOG(LS_INFO) << "Hardware video encoding: " << result->error() << "; using software video encoding";
+            LOG_WARNING() << "Hardware video encoding: " << result->error() << "; using software video encoding";
             state_ = State::Unavailable;
         }
     }
