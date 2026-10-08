@@ -9,6 +9,8 @@
 #include <objbase.h>
 
 #include <iterator>
+#include <map>
+#include <sstream>
 #include <utility>
 #include <vector>
 
@@ -33,13 +35,6 @@ namespace driscord::media::detail {
                     MFShutdown();
             }
             bool started = false;
-        };
-
-        struct Probed {
-            AdapterCandidate candidate;
-            std::shared_ptr<D3dDevice> d3d;
-            NvencDevice nvenc;
-            std::string mft_name;
         };
 
         ComPtr<ID3D11Device> create_device(IDXGIAdapter1* adapter) {
@@ -95,12 +90,12 @@ namespace driscord::media::detail {
         return static_cast<int64_t>((static_cast<uint64_t>(static_cast<uint32_t>(luid.HighPart)) << 32) | luid.LowPart);
     }
 
-    ComPtr<IMFActivate> hardware_h264_activate(const LUID& luid) {
+    std::vector<ComPtr<IMFActivate>> hardware_h264_activates(const LUID& luid) {
         MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_NV12};
         MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, MFVideoFormat_H264};
         ComPtr<IMFAttributes> attributes;
         if (FAILED(MFCreateAttributes(&attributes, 1)) ||
-            FAILED(attributes->SetUINT64(MFT_ENUM_ADAPTER_LUID, static_cast<UINT64>(luid_value(luid)))))
+            FAILED(attributes->SetBlob(MFT_ENUM_ADAPTER_LUID, reinterpret_cast<const UINT8*>(&luid), sizeof(luid))))
             return {};
         IMFActivate** activates = nullptr;
         UINT32 count = 0;
@@ -113,24 +108,50 @@ namespace driscord::media::detail {
                                             &count);
         if (FAILED(enumerated) || !activates)
             return {};
-        ComPtr<IMFActivate> first;
-        if (count > 0)
-            first = activates[0];
-        for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
+        std::vector<ComPtr<IMFActivate>> result;
+        for (UINT32 i = 0; i < count; ++i) {
+            activates[i]->SetBlob(MFT_ENUM_ADAPTER_LUID, reinterpret_cast<const UINT8*>(&luid), sizeof(luid));
+            result.emplace_back(activates[i]);
+            activates[i]->Release();
+        }
         CoTaskMemFree(activates);
-        return first;
+        return result;
     }
 
-    std::expected<HardwareAdapter, std::string> select_hardware_adapter(const std::shared_ptr<NvencApi>& nvenc) {
+    ComPtr<IMFActivate> hardware_h264_activate(const LUID& luid) {
+        auto candidates = hardware_h264_activates(luid);
+        return candidates.empty() ? nullptr : candidates.front();
+    }
+
+    std::expected<void, std::string> probe_hardware_h264(const LUID& luid) {
+        ensure_com_mta();
+        auto candidates = hardware_h264_activates(luid);
+        if (candidates.empty())
+            return std::unexpected("No hardware H.264 encoder registered for this GPU");
+        HRESULT status = E_FAIL;
+        for (const auto& candidate : candidates) {
+            ComPtr<IMFTransform> transform;
+            status = candidate->ActivateObject(IID_PPV_ARGS(&transform));
+            transform.Reset();
+            candidate->ShutdownObject();
+            if (SUCCEEDED(status))
+                return {};
+        }
+        std::ostringstream message;
+        message << "GPU driver cannot activate the H.264 encoder (0x" << std::hex << static_cast<uint32_t>(status)
+                << ")";
+        return std::unexpected(message.str());
+    }
+
+    std::vector<HardwareAdapter> enumerate_hardware_adapters(const std::shared_ptr<NvencApi>& nvenc) {
         ensure_com_mta();
         MediaFoundationGuard media_foundation;
         media_foundation.started = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
-        if (!media_foundation.started)
-            return std::unexpected("Media Foundation unavailable");
         ComPtr<IDXGIFactory1> factory;
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
-            return std::unexpected("DXGI unavailable");
-        std::vector<Probed> probed;
+            return {};
+        std::vector<HardwareAdapter> probed;
+        std::map<std::string, unsigned> instances;
         ComPtr<IDXGIAdapter1> adapter;
         for (UINT index = 0; factory->EnumAdapters1(index, &adapter) != DXGI_ERROR_NOT_FOUND; ++index) {
             DXGI_ADAPTER_DESC1 desc{};
@@ -140,39 +161,58 @@ namespace driscord::media::detail {
             auto device = create_device(adapter.Get());
             if (!device)
                 continue;
-            Probed entry;
-            entry.d3d = std::make_shared<D3dDevice>();
-            entry.d3d->device = std::move(device);
-            entry.d3d->vendor = desc.VendorId;
-            entry.d3d->luid = desc.AdapterLuid;
-            entry.d3d->name = wide_to_utf8(desc.Description);
-            entry.candidate.vendor = desc.VendorId;
-            entry.candidate.luid = luid_value(desc.AdapterLuid);
+            auto d3d = std::make_shared<D3dDevice>();
+            d3d->device = std::move(device);
+            d3d->vendor = desc.VendorId;
+            d3d->luid = desc.AdapterLuid;
+            d3d->name = wide_to_utf8(desc.Description);
+            // DXGI LUIDs change across boots. Persist the PCI identity and an
+            // occurrence index for machines with several identical adapters.
+            const auto identity = "pci-" + std::to_string(desc.VendorId) + "-" + std::to_string(desc.DeviceId) + "-" +
+                                  std::to_string(desc.SubSysId) + "-" + std::to_string(desc.Revision);
+            d3d->id = identity + "-" + std::to_string(instances[identity]++);
             if (desc.VendorId == kNvidiaVendor) {
                 if (nvenc) {
-                    if (auto found = find_nvenc_device(nvenc, entry.d3d->device.Get())) {
-                        entry.nvenc = *found;
-                        entry.candidate.nvenc_ok = true;
+                    if (auto found = find_nvenc_device(nvenc, d3d->device.Get())) {
+                        probed.push_back({d3d, HardwareBackend::Nvenc, *found, {}});
                     } else {
-                        RTC_LOG(LS_INFO) << "NVENC on " << entry.d3d->name << ": " << found.error();
+                        RTC_LOG(LS_INFO) << "NVENC on " << d3d->name << ": " << found.error();
                     }
                 }
-            } else if (const auto activate = hardware_h264_activate(desc.AdapterLuid)) {
-                entry.mft_name = friendly_name(activate.Get());
-                entry.candidate.h264_mft_ok = true;
             }
-            probed.push_back(std::move(entry));
+            if (media_foundation.started) {
+                if (const auto activate = hardware_h264_activate(desc.AdapterLuid)) {
+                    d3d->media_foundation_started = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
+                    if (d3d->media_foundation_started)
+                        probed.push_back({d3d, HardwareBackend::MediaFoundation, {}, friendly_name(activate.Get())});
+                }
+            }
         }
+        return probed;
+    }
+
+    std::expected<HardwareAdapter, std::string> select_hardware_adapter(const std::shared_ptr<NvencApi>& nvenc,
+                                                                        std::optional<HardwareBackend> preferred,
+                                                                        std::optional<int64_t> luid,
+                                                                        std::optional<std::string_view> persistent_id) {
+        auto probed = enumerate_hardware_adapters(nvenc);
         std::vector<AdapterCandidate> candidates;
-        for (const auto& entry : probed) candidates.push_back(entry.candidate);
-        const auto choice = choose_adapter(candidates);
+        for (const auto& entry : probed) {
+            const auto id = luid_value(entry.d3d->luid);
+            const bool matches = (!luid || id == *luid) && (!persistent_id || entry.d3d->id == *persistent_id);
+            candidates.push_back({entry.d3d->vendor,
+                                  id,
+                                  matches && entry.backend == HardwareBackend::Nvenc,
+                                  matches && entry.backend == HardwareBackend::MediaFoundation});
+        }
+        const auto choice = choose_adapter(candidates, preferred);
         if (!choice)
             return std::unexpected("No NVENC or hardware H.264 Media Foundation adapter");
         auto& chosen = probed[choice->index];
-        chosen.d3d->media_foundation_started = std::exchange(media_foundation.started, false);
         RTC_LOG(LS_INFO) << "Hardware video encoding on " << chosen.d3d->name
                          << (choice->backend == HardwareBackend::Nvenc ? " (NVENC over Direct3D 11)"
-                                                                       : " (Media Foundation H.264)");
+                                                                       : " (Media Foundation H.264)")
+                         << (chosen.mft_name.empty() ? "" : ": " + chosen.mft_name);
         return HardwareAdapter{chosen.d3d, choice->backend, chosen.nvenc, chosen.mft_name};
     }
 

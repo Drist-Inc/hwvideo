@@ -87,6 +87,7 @@ namespace driscord::media::detail {
         api->init = symbol<tcuInit*>(api->cuda_library, "cuInit");
         api->device_count = symbol<tcuDeviceGetCount*>(api->cuda_library, "cuDeviceGetCount");
         api->device_get = symbol<tcuDeviceGet*>(api->cuda_library, "cuDeviceGet");
+        api->device_name = symbol<tcuDeviceGetName*>(api->cuda_library, "cuDeviceGetName");
         api->context_create = symbol<tcuCtxCreate_v2*>(api->cuda_library, "cuCtxCreate_v2");
         api->context_pop = symbol<tcuCtxPopCurrent_v2*>(api->cuda_library, "cuCtxPopCurrent_v2");
         api->context_destroy = symbol<tcuCtxDestroy_v2*>(api->cuda_library, "cuCtxDestroy_v2");
@@ -207,12 +208,13 @@ namespace driscord::media::detail {
         }
     } // namespace
 
-    std::expected<NvencDevice, std::string> find_nvenc_device(const std::shared_ptr<NvencApi>& api,
-                                                              void* d3d11_device) {
+    std::expected<NvencDevice, std::string>
+    find_nvenc_device(const std::shared_ptr<NvencApi>& api, void* d3d11_device, std::optional<int> ordinal) {
         if (!api)
             return std::unexpected("NVENC unavailable");
         std::string reason = "No NVIDIA device supports AV1 or H.264 with NV12 input";
 #if defined(_WIN32)
+        (void) ordinal;
         if (auto device = query_device(api, 0, d3d11_device, reason))
             return *device;
         return std::unexpected(reason);
@@ -221,6 +223,11 @@ namespace driscord::media::detail {
         int count{};
         if (api->init(0) != CUDA_SUCCESS || api->device_count(&count) != CUDA_SUCCESS || count <= 0)
             return std::unexpected("No usable NVIDIA CUDA device");
+        if (ordinal) {
+            if (*ordinal < 0 || *ordinal >= count)
+                return std::unexpected("NVIDIA device is unavailable");
+            return query_device(api, *ordinal, nullptr, reason);
+        }
         std::optional<NvencDevice> h264_only;
         for (int ordinal = 0; ordinal < count; ++ordinal) {
             auto device = query_device(api, ordinal, nullptr, reason);
@@ -235,5 +242,31 @@ namespace driscord::media::detail {
             return *h264_only;
         return std::unexpected(reason);
 #endif
+    }
+
+    std::vector<NvencDevice> find_nvenc_devices(const std::shared_ptr<NvencApi>& api) {
+        std::vector<NvencDevice> devices;
+#if !defined(_WIN32)
+        int count{};
+        if (!api || !api->init || api->init(0) != CUDA_SUCCESS || api->device_count(&count) != CUDA_SUCCESS)
+            return devices;
+        std::string reason;
+        for (int ordinal = 0; ordinal < count; ++ordinal) {
+            if (auto device = query_device(api, ordinal, nullptr, reason))
+                devices.push_back(*device);
+        }
+#else
+        (void) api;
+#endif
+        return devices;
+    }
+
+    std::string nvenc_device_name(const std::shared_ptr<NvencApi>& api, int ordinal) {
+        char name[256]{};
+        CUdevice device{};
+        if (api && api->device_name && api->device_get(&device, ordinal) == CUDA_SUCCESS &&
+            api->device_name(name, sizeof(name), device) == CUDA_SUCCESS)
+            return name;
+        return "NVIDIA GPU " + std::to_string(ordinal);
     }
 } // namespace driscord::media::detail

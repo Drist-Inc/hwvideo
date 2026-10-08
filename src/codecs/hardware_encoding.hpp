@@ -1,5 +1,6 @@
 #pragma once
 
+#include "media/enums.hpp"
 #include "media/types.hpp"
 #include "media/video/codecs/nvenc_api.hpp"
 #include "media/video/gpu/adapter_choice.hpp"
@@ -11,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace driscord::media::detail {
 
@@ -22,14 +24,20 @@ namespace driscord::media::detail {
         std::shared_ptr<D3dDevice> d3d;
         HardwareBackend backend = HardwareBackend::Nvenc;
         std::string mft_name;
+        std::string id;
+        std::string name;
     };
 
     class HardwareEncoding final {
     public:
         HardwareEncoding(NvencLoader load, bool software_h264);
 
-        void set_enabled(bool enabled);
-        [[nodiscard]] bool enabled() const;
+        void set_mode(VideoEncodingMode mode);
+        [[nodiscard]] VideoEncodingMode mode() const;
+        void set_encoder(std::string id);
+        [[nodiscard]] std::string encoder() const;
+        [[nodiscard]] std::vector<VideoEncoderInfo> available_encoders();
+        void list_encoders(std::function<void(std::vector<VideoEncoderInfo>)> done);
         void new_call();
         void mark_broken(const char* reason);
         [[nodiscard]] bool broken() const;
@@ -52,7 +60,8 @@ namespace driscord::media::detail {
         std::mutex probe_mutex_;
         utils::DeadlineWorker worker_;
         mutable std::mutex mutex_;
-        bool enabled_ = false;
+        std::string encoder_ = "software";
+        utils::DelayedWorker discovery_worker_;
         State state_ = State::Pending;
         HardwareDevice found_;
     };

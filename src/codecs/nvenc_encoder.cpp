@@ -459,8 +459,9 @@ namespace driscord::media::detail {
             bool key = output.pictureType == NV_ENC_PIC_TYPE_IDR || output.pictureType == NV_ENC_PIC_TYPE_I;
             if (bytes && output.bitstreamSizeInBytes && codec_ == VideoCodec::H264)
                 key = h264_has_idr({bytes, output.bitstreamSizeInBytes});
-            if (!bytes || !output.bitstreamSizeInBytes || output.hwEncodeStatus ||
-                output.outputTimeStamp != picture.inputTimeStamp || output.temporalId != 0 || (force_key && !key)) {
+            // hwEncodeStatus is a completion state, not an NVENCSTATUS error code.
+            if (!bytes || !output.bitstreamSizeInBytes || output.outputTimeStamp != picture.inputTimeStamp ||
+                output.temporalId != 0 || (force_key && !key)) {
                 f.nvEncUnlockBitstream(session_.handle(), buffer.output);
                 return std::unexpected(DriverError{"Unexpected encoder output", NV_ENC_ERR_GENERIC});
             }

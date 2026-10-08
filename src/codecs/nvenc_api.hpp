@@ -6,7 +6,9 @@
 #include <cstddef>
 #include <expected>
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace driscord::media::detail {
 
@@ -17,6 +19,7 @@ namespace driscord::media::detail {
         tcuInit* init{};
         tcuDeviceGetCount* device_count{};
         tcuDeviceGet* device_get{};
+        tcuDeviceGetName* device_name{};
         tcuCtxCreate_v2* context_create{};
         tcuCtxPopCurrent_v2* context_pop{};
         tcuCtxDestroy_v2* context_destroy{};
@@ -60,7 +63,10 @@ namespace driscord::media::detail {
     };
 
     std::expected<NvencDevice, std::string> find_nvenc_device(const std::shared_ptr<NvencApi>& api,
-                                                              void* d3d11_device = nullptr);
+                                                              void* d3d11_device = nullptr,
+                                                              std::optional<int> ordinal = std::nullopt);
+    std::vector<NvencDevice> find_nvenc_devices(const std::shared_ptr<NvencApi>& api);
+    std::string nvenc_device_name(const std::shared_ptr<NvencApi>& api, int ordinal);
 
     void abandon_nvenc(std::shared_ptr<void> held);
     size_t abandoned_nvenc_count();

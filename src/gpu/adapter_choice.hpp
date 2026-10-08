@@ -19,7 +19,9 @@ namespace driscord::media::detail {
     enum class HardwareBackend
     {
         Nvenc,
-        MediaFoundation
+        MediaFoundation,
+        Vaapi,
+        VideoToolbox
     };
 
     struct AdapterChoice {
@@ -27,6 +29,7 @@ namespace driscord::media::detail {
         HardwareBackend backend = HardwareBackend::Nvenc;
     };
 
-    std::optional<AdapterChoice> choose_adapter(std::span<const AdapterCandidate> adapters);
+    std::optional<AdapterChoice> choose_adapter(std::span<const AdapterCandidate> adapters,
+                                                std::optional<HardwareBackend> preferred = std::nullopt);
 
 } // namespace driscord::media::detail

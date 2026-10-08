@@ -11,6 +11,8 @@
 #include <expected>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace driscord::media::detail {
 
@@ -24,6 +26,7 @@ namespace driscord::media::detail {
         uint32_t vendor = 0;
         LUID luid{};
         std::string name;
+        std::string id;
         bool media_foundation_started = false;
     };
 
@@ -38,6 +41,13 @@ namespace driscord::media::detail {
     std::string wide_to_utf8(const wchar_t* text);
     int64_t luid_value(const LUID& luid);
     Microsoft::WRL::ComPtr<IMFActivate> hardware_h264_activate(const LUID& luid);
-    std::expected<HardwareAdapter, std::string> select_hardware_adapter(const std::shared_ptr<NvencApi>& nvenc);
+    std::vector<Microsoft::WRL::ComPtr<IMFActivate>> hardware_h264_activates(const LUID& luid);
+    std::expected<void, std::string> probe_hardware_h264(const LUID& luid);
+    std::vector<HardwareAdapter> enumerate_hardware_adapters(const std::shared_ptr<NvencApi>& nvenc);
+    std::expected<HardwareAdapter, std::string>
+    select_hardware_adapter(const std::shared_ptr<NvencApi>& nvenc,
+                            std::optional<HardwareBackend> preferred = std::nullopt,
+                            std::optional<int64_t> luid = std::nullopt,
+                            std::optional<std::string_view> persistent_id = std::nullopt);
 
 } // namespace driscord::media::detail

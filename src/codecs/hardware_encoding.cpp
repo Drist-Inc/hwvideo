@@ -1,31 +1,203 @@
 #include "media/video/codecs/hardware_encoding.hpp"
-
 #include "media/media_config.hpp"
-
 #include "rtc_base/logging.h"
-
 #if defined(_WIN32)
 #include "media/video/gpu/d3d11_device_win.hpp"
+#else
+#include "media/video/codecs/platform_h264.hpp"
 #endif
-
+#include <algorithm>
+#include <charconv>
 #include <utility>
 
 namespace driscord::media::detail {
+    namespace {
+        std::optional<VideoEncodingMode> encoding_mode(std::string_view id) {
+            if (id == "software")
+                return VideoEncodingMode::Software;
+            if (id == "nvenc" || id.starts_with("nvenc:"))
+                return VideoEncodingMode::Nvenc;
+            if (id == "mf" || id.starts_with("mf:"))
+                return VideoEncodingMode::WindowsH264;
+            if (id.starts_with("vaapi:"))
+                return VideoEncodingMode::Vaapi;
+            if (id.starts_with("videotoolbox:"))
+                return VideoEncodingMode::VideoToolbox;
+            return std::nullopt;
+        }
+        template<typename Integer>
+        std::optional<Integer> adapter_id(const std::string& id) {
+            const auto separator = id.find(':');
+            if (separator == std::string::npos)
+                return std::nullopt;
+            Integer value{};
+            const auto end = id.data() + id.size();
+            const auto result = std::from_chars(id.data() + separator + 1, end, value);
+            return result.ec == std::errc{} && result.ptr == end ? std::optional(value) : std::nullopt;
+        }
+        std::string nvenc_label(const NvencDevice& device) {
+            if (device.av1.supported && device.h264.supported)
+                return " / NVENC (AV1, H.264)";
+            return device.av1.supported ? " / NVENC (AV1)" : " / NVENC (H.264)";
+        }
+        std::vector<VideoEncoderInfo> discover(const NvencLoader& load, bool h264) {
+            std::vector<VideoEncoderInfo> result{{"software", "CPU (software)"}};
+#if defined(_WIN32)
+            auto api = load();
+            for (const auto& adapter : enumerate_hardware_adapters(api ? *api : nullptr)) {
+                const auto& id = adapter.d3d->id;
+                if (adapter.backend == HardwareBackend::Nvenc)
+                    result.push_back({"nvenc:" + id, adapter.d3d->name + nvenc_label(adapter.nvenc)});
+                else if (h264) {
+                    const auto usable = probe_hardware_h264(adapter.d3d->luid);
+                    result.push_back({"mf:" + id,
+                                      adapter.d3d->name + " / Windows H.264",
+                                      usable.has_value(),
+                                      usable ? "" : usable.error()});
+                }
+            }
+#else
+#if !defined(__APPLE__)
+            if (auto api = load()) {
+                for (const auto& device : find_nvenc_devices(*api))
+                    result.push_back({"nvenc:" + std::to_string(device.ordinal),
+                                      nvenc_device_name(*api, device.ordinal) + nvenc_label(device)});
+            }
+#else
+            (void) load;
+#endif
+            if (h264) {
+                auto platform = platform_h264_encoders();
+                result.insert(result.end(),
+                              std::make_move_iterator(platform.begin()),
+                              std::make_move_iterator(platform.end()));
+            }
+#endif
+            return result;
+        }
+        std::expected<HardwareDevice, std::string> probe(const NvencLoader& load, const std::string& id) {
+            const auto mode = encoding_mode(id);
+            if (!mode || *mode == VideoEncodingMode::Software)
+                return std::unexpected("No hardware encoder selected");
+#if defined(_WIN32)
+            if (*mode != VideoEncodingMode::Nvenc && *mode != VideoEncodingMode::WindowsH264)
+                return std::unexpected("Selected encoder is unavailable on Windows");
+            const auto separator = id.find(':');
+            const auto suffix =
+                separator == std::string::npos ? std::string_view{} : std::string_view(id).substr(separator + 1);
+            const std::optional<std::string_view> persistent_id =
+                suffix.starts_with("pci-") ? std::optional(suffix) : std::nullopt;
+            if (id.contains(':') && !persistent_id && !adapter_id<int64_t>(id))
+                return std::unexpected("Invalid GPU identifier");
+            std::shared_ptr<NvencApi> api;
+            if (*mode == VideoEncodingMode::Nvenc) {
+                auto loaded = load();
+                if (!loaded)
+                    return std::unexpected(loaded.error());
+                api = *loaded;
+            }
+            auto adapter = select_hardware_adapter(api,
+                                                   *mode == VideoEncodingMode::Nvenc ? HardwareBackend::Nvenc
+                                                                                     : HardwareBackend::MediaFoundation,
+                                                   adapter_id<int64_t>(id),
+                                                   persistent_id);
+            if (!adapter)
+                return std::unexpected(adapter.error());
+            if (adapter->backend == HardwareBackend::MediaFoundation) {
+                if (auto usable = probe_hardware_h264(adapter->d3d->luid); !usable)
+                    return std::unexpected(usable.error());
+            }
+            return HardwareDevice{api,
+                                  adapter->nvenc,
+                                  adapter->d3d,
+                                  adapter->backend,
+                                  adapter->mft_name,
+                                  id,
+                                  adapter->d3d->name};
+#else
+            if (*mode == VideoEncodingMode::Nvenc) {
+                if (id.contains(':') && !adapter_id<int>(id))
+                    return std::unexpected("Invalid NVIDIA GPU identifier");
+                auto api = load();
+                if (!api)
+                    return std::unexpected(api.error());
+                auto device = find_nvenc_device(*api, nullptr, adapter_id<int>(id));
+                if (!device)
+                    return std::unexpected(device.error());
+                return HardwareDevice{*api,
+                                      *device,
+                                      nullptr,
+                                      HardwareBackend::Nvenc,
+                                      {},
+                                      id,
+                                      nvenc_device_name(*api, device->ordinal)};
+            }
+            const auto encoders = platform_h264_encoders();
+            const auto found = std::ranges::find(encoders, id, &VideoEncoderInfo::id);
+            if (found == encoders.end())
+                return std::unexpected("Selected hardware H.264 encoder is unavailable");
+            return HardwareDevice{nullptr,
+                                  {},
+                                  nullptr,
+                                  *mode == VideoEncodingMode::Vaapi ? HardwareBackend::Vaapi
+                                                                    : HardwareBackend::VideoToolbox,
+                                  {},
+                                  id,
+                                  found->name};
+#endif
+        }
+    } // namespace
 
     HardwareEncoding::HardwareEncoding(NvencLoader load, bool software_h264)
         : load_(std::move(load))
         , software_h264_(software_h264) {}
-
-    void HardwareEncoding::set_enabled(bool enabled) {
-        std::scoped_lock lock(mutex_);
-        enabled_ = enabled;
+    void HardwareEncoding::set_mode(VideoEncodingMode mode) {
+        switch (mode) {
+            case VideoEncodingMode::Software:
+                return set_encoder("software");
+            case VideoEncodingMode::Nvenc:
+                return set_encoder("nvenc");
+            case VideoEncodingMode::WindowsH264:
+                return set_encoder("mf");
+            case VideoEncodingMode::Vaapi:
+            case VideoEncodingMode::VideoToolbox:
+                break;
+        }
+        LOG_ERROR() << "Hardware video encoding: a device identifier is required for mode " << static_cast<int>(mode);
     }
-
-    bool HardwareEncoding::enabled() const {
+    VideoEncodingMode HardwareEncoding::mode() const {
         std::scoped_lock lock(mutex_);
-        return enabled_;
+        return encoding_mode(encoder_).value_or(VideoEncodingMode::Software);
     }
-
+    void HardwareEncoding::set_encoder(std::string id) {
+        if (!encoding_mode(id)) {
+            RTC_LOG(LS_WARNING) << "Unknown video encoder: " << id;
+            return;
+        }
+        std::scoped_lock lock(mutex_);
+        if (encoder_ == id)
+            return;
+        encoder_ = std::move(id);
+        state_ = State::Pending;
+        found_ = {};
+    }
+    std::string HardwareEncoding::encoder() const {
+        std::scoped_lock lock(mutex_);
+        return encoder_;
+    }
+    std::vector<VideoEncoderInfo> HardwareEncoding::available_encoders() {
+        utils::DeadlineWorker discovery;
+        auto result = discovery.run(kHardwareInitDeadline * 4,
+                                    [load = load_, h264 = software_h264_] { return discover(load, h264); });
+        return result ? std::move(*result) : std::vector<VideoEncoderInfo>{{"software", "CPU (software)"}};
+    }
+    void HardwareEncoding::list_encoders(std::function<void(std::vector<VideoEncoderInfo>)> done) {
+        discovery_worker_.schedule([load = load_, h264 = software_h264_, done = std::move(done)] {
+            utils::DeadlineWorker discovery;
+            auto result = discovery.run(kHardwareInitDeadline * 4, [load, h264] { return discover(load, h264); });
+            done(result ? std::move(*result) : std::vector<VideoEncoderInfo>{{"software", "CPU (software)"}});
+        });
+    }
     void HardwareEncoding::new_call() {
         std::scoped_lock lock(mutex_);
         if (state_ != State::Broken)
@@ -33,7 +205,6 @@ namespace driscord::media::detail {
         state_ = State::Pending;
         found_ = {};
     }
-
     void HardwareEncoding::mark_broken(const char* reason) {
         std::scoped_lock lock(mutex_);
         if (state_ != State::Broken)
@@ -41,80 +212,58 @@ namespace driscord::media::detail {
                                 << "; software video encoding until the next call";
         state_ = State::Broken;
     }
-
     bool HardwareEncoding::broken() const {
         std::scoped_lock lock(mutex_);
         return state_ == State::Broken;
     }
-
     void HardwareEncoding::probe_if_pending() {
         std::scoped_lock probe_lock(probe_mutex_);
+        std::string selected;
         {
             std::scoped_lock lock(mutex_);
-            if (state_ != State::Pending)
+            if (state_ != State::Pending || encoder_ == "software")
                 return;
+            selected = encoder_;
         }
-        auto probed =
-            worker_.run(kHardwareInitDeadline, [load = load_]() -> std::expected<HardwareDevice, std::string> {
-                auto api = load();
-#if defined(_WIN32)
-                auto adapter = select_hardware_adapter(api ? *api : nullptr);
-                if (!adapter)
-                    return std::unexpected(api ? adapter.error() : api.error());
-                return HardwareDevice{api ? *api : nullptr,
-                                      adapter->nvenc,
-                                      adapter->d3d,
-                                      adapter->backend,
-                                      adapter->mft_name};
-#else
-                if (!api)
-                    return std::unexpected(api.error());
-                auto device = find_nvenc_device(*api);
-                if (!device)
-                    return std::unexpected(device.error());
-                return HardwareDevice{*api, *device, nullptr, HardwareBackend::Nvenc, {}};
-#endif
-            });
-        if (!probed) {
-            mark_broken("probe timed out");
-            return;
-        }
+        auto result = worker_.run(kHardwareInitDeadline, [load = load_, selected] { return probe(load, selected); });
         std::scoped_lock lock(mutex_);
-        if (state_ != State::Pending)
+        if (state_ != State::Pending || encoder_ != selected)
             return;
-        if (*probed) {
-            found_ = std::move(**probed);
+        if (!result) {
+            RTC_LOG(LS_WARNING)
+                << "Hardware video encoding: probe timed out; software video encoding until the next call";
+            state_ = State::Broken;
+        } else if (*result) {
+            found_ = std::move(**result);
             state_ = State::Ready;
-            return;
+        } else {
+            RTC_LOG(LS_INFO) << "Hardware video encoding: " << result->error() << "; using software video encoding";
+            state_ = State::Unavailable;
         }
-        RTC_LOG(LS_INFO) << "Hardware video encoding: " << probed->error() << "; using software video encoding";
-        state_ = State::Unavailable;
     }
-
     std::optional<HardwareDevice> HardwareEncoding::device() {
-        if (!enabled())
+        if (mode() == VideoEncodingMode::Software)
             return std::nullopt;
         probe_if_pending();
         std::scoped_lock lock(mutex_);
-        if (state_ != State::Ready)
-            return std::nullopt;
-        return found_;
+        return state_ == State::Ready ? std::optional(found_) : std::nullopt;
     }
-
     VideoCodec HardwareEncoding::screen_codec() {
-        const auto hardware = device();
-        if (!hardware)
-            return VideoCodec::Av1;
-        switch (hardware->backend) {
-            case HardwareBackend::MediaFoundation:
+        switch (mode()) {
+            case VideoEncodingMode::WindowsH264:
+            case VideoEncodingMode::Vaapi:
+            case VideoEncodingMode::VideoToolbox:
                 return software_h264_ ? VideoCodec::H264 : VideoCodec::Av1;
-            case HardwareBackend::Nvenc:
-                return !hardware->device.av1.supported && software_h264_ && hardware->device.h264.supported
+            case VideoEncodingMode::Software:
+                return VideoCodec::Av1;
+            case VideoEncodingMode::Nvenc: {
+                const auto hardware = device();
+                return hardware && !hardware->device.av1.supported && software_h264_ && hardware->device.h264.supported
                            ? VideoCodec::H264
                            : VideoCodec::Av1;
+            }
         }
-        LOG_ERROR() << "screen_codec: no backend " << static_cast<int>(hardware->backend);
+        LOG_ERROR() << "screen_codec: invalid encoding mode";
         return VideoCodec::Av1;
     }
-
 } // namespace driscord::media::detail

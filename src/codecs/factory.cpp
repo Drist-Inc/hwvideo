@@ -6,6 +6,8 @@
 
 #if defined(_WIN32)
 #include "media/video/codecs/mf_encoder_win.hpp"
+#else
+#include "media/video/codecs/platform_h264.hpp"
 #endif
 
 #include "api/video_codecs/av1_profile.h"
@@ -58,6 +60,8 @@ namespace driscord::media::detail {
                 case HardwareBackend::Nvenc:
                     return nvenc_encodes(found.device, format);
                 case HardwareBackend::MediaFoundation:
+                case HardwareBackend::Vaapi:
+                case HardwareBackend::VideoToolbox:
                     return mf_encodes(format);
             }
             LOG_ERROR() << "hardware_encodes: no backend " << static_cast<int>(found.backend);
@@ -89,6 +93,13 @@ namespace driscord::media::detail {
                 case HardwareBackend::MediaFoundation:
 #if defined(_WIN32)
                     return create_mf_encoder(found_.d3d, found_.mft_name, format, hardware_);
+#else
+                    return nullptr;
+#endif
+                case HardwareBackend::Vaapi:
+                case HardwareBackend::VideoToolbox:
+#if !defined(_WIN32)
+                    return create_platform_h264_encoder(found_.id, format, hardware_);
 #else
                     return nullptr;
 #endif
@@ -135,6 +146,8 @@ namespace driscord::media::detail {
                 return support;
             switch (found_.backend) {
                 case HardwareBackend::MediaFoundation:
+                case HardwareBackend::Vaapi:
+                case HardwareBackend::VideoToolbox:
                     support.is_power_efficient = true;
                     return support;
                 case HardwareBackend::Nvenc: {
@@ -170,6 +183,7 @@ namespace driscord::media::detail {
             mutable std::vector<std::unique_ptr<EncoderFactory>> probed_;
             mutable std::shared_ptr<NvencApi> current_api_;
             mutable std::shared_ptr<D3dDevice> current_d3d_;
+            mutable std::string current_id_;
         };
 
         SwitchableFactory::SwitchableFactory(std::shared_ptr<HardwareEncoding> hardware)
@@ -181,10 +195,12 @@ namespace driscord::media::detail {
             if (!found)
                 return *software_;
             std::scoped_lock lock(mutex_);
-            if (probed_.empty() || current_api_ != found->api || current_d3d_ != found->d3d) {
+            if (probed_.empty() || current_api_ != found->api || current_d3d_ != found->d3d ||
+                current_id_ != found->id) {
                 probed_.push_back(std::make_unique<EncoderFactory>(*found, hardware_));
                 current_api_ = found->api;
                 current_d3d_ = found->d3d;
+                current_id_ = found->id;
             }
             return *probed_.back();
         }
@@ -219,7 +235,7 @@ namespace driscord::media::detail {
                 return api;
             },
             builtin_offers_h264());
-        hardware->set_enabled(true);
+        hardware->set_mode(VideoEncodingMode::Nvenc);
         return create_video_encoder_factory(std::move(hardware));
     }
 } // namespace driscord::media::detail

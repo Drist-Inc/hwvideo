@@ -33,6 +33,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -91,9 +92,12 @@ namespace driscord::media::detail {
         }
 
         void set_optional(const char* name, HRESULT status) {
-            if (FAILED(status))
-                RTC_LOG(LS_INFO) << "Media Foundation H.264: " << name << " not applied (0x" << std::hex
-                                 << static_cast<unsigned long>(status) << ")";
+            if (FAILED(status)) {
+                std::ostringstream message;
+                message << "Media Foundation H.264: " << name << " not applied (0x" << std::hex
+                        << static_cast<uint32_t>(status) << ")";
+                RTC_LOG(LS_INFO) << message.str();
+            }
         }
 
         bool has_parameter_sets(std::span<const uint8_t> annex_b) {
@@ -251,10 +255,19 @@ namespace driscord::media::detail {
             height_ = params.height;
             frame_duration_ = static_cast<int64_t>(std::llround(kHundredNanosecondsPerSecond / params.fps));
             frame_index_ = 0;
-            activate_ = hardware_h264_activate(d3d_->luid);
-            if (!activate_)
+            auto candidates = hardware_h264_activates(d3d_->luid);
+            if (candidates.empty())
                 return failure("hardware H.264 MFT", MF_E_TOPO_CODEC_NOT_FOUND);
-            HRESULT status = activate_->ActivateObject(IID_PPV_ARGS(&transform_));
+            HRESULT status = MF_E_TOPO_CODEC_NOT_FOUND;
+            for (auto& candidate : candidates) {
+                status = candidate->ActivateObject(IID_PPV_ARGS(&transform_));
+                if (SUCCEEDED(status)) {
+                    activate_ = std::move(candidate);
+                    break;
+                }
+                candidate->ShutdownObject();
+                transform_.Reset();
+            }
             if (FAILED(status))
                 return failure("ActivateObject", status);
             ComPtr<IMFAttributes> attributes;
@@ -572,9 +585,12 @@ namespace driscord::media::detail {
         }
 
         int MfEncoder::fail(const std::string& operation, HRESULT status) {
-            if (state_ != State::Failed)
-                RTC_LOG(LS_WARNING) << "Media Foundation H.264: " << operation << " (0x" << std::hex
-                                    << static_cast<unsigned long>(status) << "); falling back to software";
+            if (state_ != State::Failed) {
+                std::ostringstream message;
+                message << "Media Foundation H.264: " << operation << " (0x" << std::hex
+                        << static_cast<uint32_t>(status) << "); falling back to software";
+                RTC_LOG(LS_WARNING) << message.str();
+            }
             if (device_fault(status))
                 hardware_->mark_broken(operation.c_str());
             close();
