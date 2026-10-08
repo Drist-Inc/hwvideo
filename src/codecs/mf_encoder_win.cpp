@@ -4,6 +4,7 @@
 #include "media/video/codecs/hardware_encoding.hpp"
 #include "media/video/codecs/nvenc_api.hpp"
 #include "media/video/gpu/d3d11_device_win.hpp"
+#include "media/video/gpu/d3d11_frame_buffer_win.hpp"
 
 #include "api/video/i420_buffer.h"
 #include "api/video_codecs/h264_profile_level_id.h"
@@ -60,6 +61,7 @@ namespace driscord::media::detail {
             int height;
             uint32_t bitrate;
             double fps;
+            bool textures;
         };
 
         std::unexpected<MfError> failure(const char* operation, HRESULT status) {
@@ -129,9 +131,12 @@ namespace driscord::media::detail {
             std::expected<void, MfError> open(const OpenParams& params);
             std::expected<void, MfError> set_bitrate(uint32_t bitrate);
             std::expected<Encoded, MfError> encode(const webrtc::I420BufferInterface& i420, bool force_key);
+            std::expected<Encoded, MfError> encode_texture(const D3d11FrameBuffer& frame, bool force_key);
             void shutdown();
 
         private:
+            std::expected<Encoded, MfError> encode_sample(IMFSample& sample, bool force_key);
+            std::expected<ComPtr<IMFSample>, MfError> make_sample(ID3D11Texture2D& texture);
             std::expected<void, MfError> create_textures(int width, int height);
             std::expected<void, MfError> negotiate(const OpenParams& params);
             std::expected<ComPtr<IMFSample>, MfError> upload(const webrtc::I420BufferInterface& i420);
@@ -146,6 +151,7 @@ namespace driscord::media::detail {
             ComPtr<ID3D11DeviceContext> context_;
             ComPtr<ID3D11Texture2D> staging_;
             std::array<ComPtr<ID3D11Texture2D>, 4> ring_;
+            std::unique_ptr<D3d11EncoderInput> textures_;
             ComPtr<IMFSample> output_sample_;
             std::vector<uint8_t> sequence_header_;
             bool provides_samples_{};
@@ -164,6 +170,7 @@ namespace driscord::media::detail {
             ensure_com_mta();
             output_sample_.Reset();
             for (auto& texture : ring_) texture.Reset();
+            textures_.reset();
             staging_.Reset();
             context_.Reset();
             codec_api_.Reset();
@@ -309,8 +316,14 @@ namespace driscord::media::detail {
                         sequence_header_.clear();
                 }
             }
-            if (auto textures = create_textures(params.width, params.height); !textures)
+            if (params.textures) {
+                d3d_->device->GetImmediateContext(&context_);
+                textures_ = std::make_unique<D3d11EncoderInput>(d3d_, params.width, params.height);
+                if (auto created = textures_->create(); !created)
+                    return failure("NV12 texture ring", created.error());
+            } else if (auto textures = create_textures(params.width, params.height); !textures) {
                 return textures;
+            }
             status = transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
             if (FAILED(status))
                 return failure("NOTIFY_BEGIN_STREAMING", status);
@@ -353,8 +366,12 @@ namespace driscord::media::detail {
                 return failure("I420ToNV12", E_INVALIDARG);
             auto& texture = ring_[static_cast<size_t>(frame_index_) % ring_.size()];
             context_->CopyResource(texture.Get(), staging_.Get());
+            return make_sample(*texture.Get());
+        }
+
+        std::expected<ComPtr<IMFSample>, MfError> Core::make_sample(ID3D11Texture2D& texture) {
             ComPtr<IMFMediaBuffer> buffer;
-            status = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), texture.Get(), 0, FALSE, &buffer);
+            HRESULT status = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), &texture, 0, FALSE, &buffer);
             if (FAILED(status))
                 return failure("MFCreateDXGISurfaceBuffer", status);
             ComPtr<IMF2DBuffer> flat;
@@ -423,12 +440,29 @@ namespace driscord::media::detail {
             auto sample = upload(i420);
             if (!sample)
                 return std::unexpected(sample.error());
+            return encode_sample(*sample->Get(), force_key);
+        }
+
+        std::expected<Encoded, MfError> Core::encode_texture(const D3d11FrameBuffer& frame, bool force_key) {
+            ensure_com_mta();
+            if (!transform_ || !textures_)
+                return failure("encoder closed", MF_E_SHUTDOWN);
+            auto nv12 = textures_->convert(frame);
+            if (!nv12)
+                return failure("BGRA to NV12 video processor", nv12.error());
+            auto sample = make_sample(*nv12->texture);
+            if (!sample)
+                return std::unexpected(sample.error());
+            return encode_sample(*sample->Get(), force_key);
+        }
+
+        std::expected<Encoded, MfError> Core::encode_sample(IMFSample& sample, bool force_key) {
             if (force_key)
                 set_optional("key frame", set_uint32(*codec_api_.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1));
             bool fed = false;
             for (;;) {
                 if (!fed && credits_ > 0) {
-                    const HRESULT status = transform_->ProcessInput(0, sample->Get(), 0);
+                    const HRESULT status = transform_->ProcessInput(0, &sample, 0);
                     if (FAILED(status))
                         return failure("ProcessInput", status);
                     fed = true;
@@ -499,6 +533,7 @@ namespace driscord::media::detail {
             webrtc::EncodedImageCallback* callback_{};
             int width_{};
             int height_{};
+            bool textures_{};
             uint32_t sent_{};
             uint32_t bitrate_{};
             double fps_{};
@@ -559,7 +594,7 @@ namespace driscord::media::detail {
         int MfEncoder::initialize(int width, int height) {
             close();
             core_ = std::make_shared<Core>(d3d_);
-            const OpenParams params{main_profile_, width, height, std::max(1U, bitrate_), fps_};
+            const OpenParams params{main_profile_, width, height, std::max(1U, bitrate_), fps_, textures_};
             auto opened = worker_.run(kHardwareInitDeadline, [core = core_, params] { return core->open(params); });
             if (!opened)
                 return timed_out("open");
@@ -568,6 +603,9 @@ namespace driscord::media::detail {
             width_ = width;
             height_ = height;
             sent_ = 0;
+            if (textures_)
+                RTC_LOG(LS_INFO) << "Media Foundation H.264: encoding Direct3D 11 textures (zero-copy) at " << width
+                                 << "x" << height;
             state_ = bitrate_ ? State::Encoding : State::Paused;
             return WEBRTC_VIDEO_CODEC_OK;
         }
@@ -591,6 +629,7 @@ namespace driscord::media::detail {
             if (codec_.maxBitrate)
                 bitrate_ = std::min(bitrate_, codec_.maxBitrate * 1000);
             fps_ = codec_.maxFramerate;
+            textures_ = false;
             return initialize(codec_.width, codec_.height);
         }
 
@@ -645,21 +684,32 @@ namespace driscord::media::detail {
             if (!frame.video_frame_buffer() || frame.width() < 2 || frame.height() < 2 || frame.width() % 2 ||
                 frame.height() % 2)
                 return fail("Invalid input dimensions", E_INVALIDARG);
-            if (frame.width() != width_ || frame.height() != height_) {
+            const auto buffer = frame.video_frame_buffer();
+            const auto* native = D3d11FrameBuffer::from(*buffer);
+            const bool textures = native && native->device() == d3d_->device.Get();
+            if (frame.width() != width_ || frame.height() != height_ || textures != textures_) {
+                textures_ = textures;
                 const int result = initialize(frame.width(), frame.height());
                 if (result != WEBRTC_VIDEO_CODEC_OK)
                     return result;
             }
-            const auto i420 = frame.video_frame_buffer()->ToI420();
-            if (!i420)
-                return fail("I420 conversion failed", E_INVALIDARG);
+            webrtc::scoped_refptr<webrtc::I420BufferInterface> i420;
+            if (!textures) {
+                i420 = buffer->ToI420();
+                if (!i420)
+                    return fail("I420 conversion failed", E_INVALIDARG);
+            }
             const bool requested_key =
                 frame_types &&
                 std::ranges::find(*frame_types, webrtc::VideoFrameType::kVideoFrameKey) != frame_types->end();
             const bool force_key = requested_key || sent_ == 0;
             const bool first = sent_ == 0;
-            auto result = worker_.run(first ? kHardwareInitDeadline : kHardwareFrameDeadline,
-                                      [core = core_, i420, force_key] { return core->encode(*i420, force_key); });
+            auto result =
+                worker_.run(first ? kHardwareInitDeadline : kHardwareFrameDeadline,
+                            [core = core_, i420, buffer, force_key] {
+                                return i420 ? core->encode(*i420, force_key)
+                                            : core->encode_texture(*D3d11FrameBuffer::from(*buffer), force_key);
+                            });
             if (!result)
                 return timed_out("encode");
             if (!*result)

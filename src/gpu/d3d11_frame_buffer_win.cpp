@@ -1,0 +1,353 @@
+#include "media/video/gpu/d3d11_frame_buffer_win.hpp"
+
+#include "media/media_config.hpp"
+
+#include "api/make_ref_counted.h"
+#include "rtc_base/logging.h"
+#include "third_party/libyuv/include/libyuv/convert.h"
+
+#include <mferror.h>
+
+#include <algorithm>
+#include <array>
+#include <span>
+#include <string_view>
+#include <utility>
+
+namespace driscord::media::detail {
+    using Microsoft::WRL::ComPtr;
+
+    namespace {
+        constexpr DXGI_FORMAT kBgra = DXGI_FORMAT_B8G8R8A8_UNORM;
+        constexpr DXGI_FORMAT kNv12 = DXGI_FORMAT_NV12;
+        constexpr std::string_view kStorage = "D3D11";
+
+        int even(int value) { return (value + 1) & ~1; }
+
+        std::unexpected<HRESULT> failed(HRESULT status) { return std::unexpected(status); }
+
+        void set_colour_spaces(ID3D11VideoContext& context, ID3D11VideoProcessor& processor) {
+            ComPtr<ID3D11VideoContext1> context1;
+            if (SUCCEEDED(context.QueryInterface(IID_PPV_ARGS(&context1)))) {
+                context1->VideoProcessorSetStreamColorSpace1(&processor, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+                context1->VideoProcessorSetOutputColorSpace1(&processor, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+                return;
+            }
+            D3D11_VIDEO_PROCESSOR_COLOR_SPACE input{};
+            input.YCbCr_Matrix = 1;
+            input.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+            D3D11_VIDEO_PROCESSOR_COLOR_SPACE output{};
+            output.YCbCr_Matrix = 1;
+            output.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+            context.VideoProcessorSetStreamColorSpace(&processor, 0, &input);
+            context.VideoProcessorSetOutputColorSpace(&processor, &output);
+        }
+
+        std::expected<ComPtr<ID3D11VideoProcessorEnumerator>, HRESULT>
+        create_enumerator(ID3D11VideoDevice& video_device, int source_width, int source_height, int width, int height) {
+            D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
+            content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+            content.InputFrameRate = {60, 1};
+            content.InputWidth = static_cast<UINT>(source_width);
+            content.InputHeight = static_cast<UINT>(source_height);
+            content.OutputFrameRate = {60, 1};
+            content.OutputWidth = static_cast<UINT>(width);
+            content.OutputHeight = static_cast<UINT>(height);
+            content.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+            ComPtr<ID3D11VideoProcessorEnumerator> enumerator;
+            const HRESULT status = video_device.CreateVideoProcessorEnumerator(&content, &enumerator);
+            if (FAILED(status))
+                return failed(status);
+            UINT input = 0;
+            UINT output = 0;
+            enumerator->CheckVideoProcessorFormat(kBgra, &input);
+            enumerator->CheckVideoProcessorFormat(kNv12, &output);
+            if (!(input & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT) ||
+                !(output & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT))
+                return failed(MF_E_UNSUPPORTED_D3D_TYPE);
+            return enumerator;
+        }
+    } // namespace
+
+    std::expected<ComPtr<ID3D11Texture2D>, HRESULT>
+    create_nv12_texture(ID3D11Device& device, int width, int height, D3D11_USAGE usage, UINT bind, UINT cpu_access) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = static_cast<UINT>(even(width));
+        desc.Height = static_cast<UINT>(even(height));
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = kNv12;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = usage;
+        desc.BindFlags = bind;
+        desc.CPUAccessFlags = cpu_access;
+        ComPtr<ID3D11Texture2D> texture;
+        const HRESULT status = device.CreateTexture2D(&desc, nullptr, &texture);
+        if (FAILED(status))
+            return failed(status);
+        return texture;
+    }
+
+    D3d11Converter::D3d11Converter(std::shared_ptr<D3dDevice> d3d)
+        : d3d_(std::move(d3d)) {
+        d3d_->device->GetImmediateContext(&context_);
+        d3d_->device.As(&video_device_);
+        context_.As(&video_context_);
+    }
+
+    bool D3d11Converter::supported(const D3dDevice& d3d) {
+        ComPtr<ID3D11VideoDevice> video_device;
+        if (FAILED(d3d.device.As(&video_device)))
+            return false;
+        return create_enumerator(*video_device.Get(), 64, 64, 64, 64).has_value();
+    }
+
+    std::expected<void, HRESULT> D3d11Converter::prepare(int source_width, int source_height, int width, int height) {
+        if (processor_ && source_width_ == source_width && source_height_ == source_height && width_ == width &&
+            height_ == height)
+            return {};
+        processor_.Reset();
+        enumerator_.Reset();
+        if (!video_device_ || !video_context_)
+            return failed(E_NOINTERFACE);
+        auto enumerator = create_enumerator(*video_device_.Get(), source_width, source_height, width, height);
+        if (!enumerator)
+            return failed(enumerator.error());
+        enumerator_ = std::move(*enumerator);
+        const HRESULT status = video_device_->CreateVideoProcessor(enumerator_.Get(), 0, &processor_);
+        if (FAILED(status))
+            return failed(status);
+        video_context_->VideoProcessorSetStreamFrameFormat(processor_.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+        video_context_->VideoProcessorSetStreamAutoProcessingMode(processor_.Get(), 0, FALSE);
+        set_colour_spaces(*video_context_.Get(), *processor_.Get());
+        source_width_ = source_width;
+        source_height_ = source_height;
+        width_ = width;
+        height_ = height;
+        return {};
+    }
+
+    std::expected<void, HRESULT>
+    D3d11Converter::convert(ID3D11Texture2D& source, const TextureView& view, ID3D11Texture2D& target) {
+        D3D11_TEXTURE2D_DESC source_desc{};
+        source.GetDesc(&source_desc);
+        if (auto prepared = prepare(static_cast<int>(source_desc.Width),
+                                    static_cast<int>(source_desc.Height),
+                                    view.width,
+                                    view.height);
+            !prepared)
+            return prepared;
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_desc{};
+        input_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        ComPtr<ID3D11VideoProcessorInputView> input;
+        HRESULT status = video_device_->CreateVideoProcessorInputView(&source, enumerator_.Get(), &input_desc, &input);
+        if (FAILED(status))
+            return failed(status);
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC output_desc{};
+        output_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        ComPtr<ID3D11VideoProcessorOutputView> output;
+        status = video_device_->CreateVideoProcessorOutputView(&target, enumerator_.Get(), &output_desc, &output);
+        if (FAILED(status))
+            return failed(status);
+        const RECT from{view.source.x,
+                        view.source.y,
+                        view.source.x + view.source.width,
+                        view.source.y + view.source.height};
+        const RECT to{0, 0, view.width, view.height};
+        video_context_->VideoProcessorSetStreamSourceRect(processor_.Get(), 0, TRUE, &from);
+        video_context_->VideoProcessorSetStreamDestRect(processor_.Get(), 0, TRUE, &to);
+        video_context_->VideoProcessorSetOutputTargetRect(processor_.Get(), TRUE, &to);
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = input.Get();
+        status = video_context_->VideoProcessorBlt(processor_.Get(), output.Get(), 0, 1, &stream);
+        if (FAILED(status))
+            return failed(status);
+        return {};
+    }
+
+    D3d11TexturePool::D3d11TexturePool(std::shared_ptr<D3dDevice> d3d, int width, int height)
+        : d3d_(std::move(d3d))
+        , width_(width)
+        , height_(height)
+        , readback_(d3d_) {
+        d3d_->device->GetImmediateContext(&context_);
+    }
+
+    const std::shared_ptr<D3dDevice>& D3d11TexturePool::d3d() const { return d3d_; }
+
+    std::expected<void, HRESULT> D3d11TexturePool::create_slots(size_t count) {
+        if (count > kCaptureTextureSlots)
+            return failed(E_INVALIDARG);
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = static_cast<UINT>(width_);
+        desc.Height = static_cast<UINT>(height_);
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = kBgra;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        for (size_t i = 0; i < count; ++i) {
+            auto slot = std::make_shared<D3d11Slot>();
+            const HRESULT status = d3d_->device->CreateTexture2D(&desc, nullptr, &slot->texture);
+            if (FAILED(status))
+                return failed(status);
+            slots_.push_back(std::move(slot));
+        }
+        return {};
+    }
+
+    std::shared_ptr<D3d11Slot> D3d11TexturePool::acquire() {
+        std::array<bool, kCaptureTextureSlots> busy{};
+        for (size_t i = 0; i < slots_.size(); ++i) busy[i] = slots_[i].use_count() > 1;
+        const auto index = next_free_slot(std::span<const bool>(busy.data(), slots_.size()), cursor_);
+        if (!index)
+            return nullptr;
+        cursor_ = (*index + 1) % slots_.size();
+        return slots_[*index];
+    }
+
+    std::expected<void, HRESULT> D3d11TexturePool::prepare_readback(int width, int height) {
+        if (readback_target_ && readback_width_ == width && readback_height_ == height)
+            return {};
+        readback_target_.Reset();
+        readback_staging_.Reset();
+        auto target =
+            create_nv12_texture(*d3d_->device.Get(), width, height, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0);
+        if (!target)
+            return failed(target.error());
+        auto staging =
+            create_nv12_texture(*d3d_->device.Get(), width, height, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ);
+        if (!staging)
+            return failed(staging.error());
+        readback_target_ = std::move(*target);
+        readback_staging_ = std::move(*staging);
+        readback_width_ = width;
+        readback_height_ = height;
+        return {};
+    }
+
+    webrtc::scoped_refptr<webrtc::I420BufferInterface> D3d11TexturePool::read(ID3D11Texture2D& texture,
+                                                                              const TextureView& view) {
+        std::scoped_lock lock(readback_mutex_);
+        if (auto prepared = prepare_readback(view.width, view.height); !prepared) {
+            RTC_LOG(LS_WARNING) << "D3D11 readback: texture 0x" << std::hex
+                                << static_cast<unsigned long>(prepared.error());
+            return nullptr;
+        }
+        if (auto converted = readback_.convert(texture, view, *readback_target_.Get()); !converted) {
+            RTC_LOG(LS_WARNING) << "D3D11 readback: convert 0x" << std::hex
+                                << static_cast<unsigned long>(converted.error());
+            return nullptr;
+        }
+        context_->CopyResource(readback_staging_.Get(), readback_target_.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        const HRESULT status = context_->Map(readback_staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+        if (FAILED(status)) {
+            RTC_LOG(LS_WARNING) << "D3D11 readback: Map 0x" << std::hex << static_cast<unsigned long>(status);
+            return nullptr;
+        }
+        auto i420 = webrtc::I420Buffer::Create(view.width, view.height);
+        const auto* y = static_cast<const uint8_t*>(mapped.pData);
+        const int copied = libyuv::NV12ToI420(y,
+                                              static_cast<int>(mapped.RowPitch),
+                                              y + static_cast<size_t>(mapped.RowPitch) * even(view.height),
+                                              static_cast<int>(mapped.RowPitch),
+                                              i420->MutableDataY(),
+                                              i420->StrideY(),
+                                              i420->MutableDataU(),
+                                              i420->StrideU(),
+                                              i420->MutableDataV(),
+                                              i420->StrideV(),
+                                              view.width,
+                                              view.height);
+        context_->Unmap(readback_staging_.Get(), 0);
+        if (copied)
+            return nullptr;
+        return i420;
+    }
+
+    D3d11FrameBuffer::D3d11FrameBuffer(std::shared_ptr<D3d11TexturePool> pool,
+                                       std::shared_ptr<D3d11Slot> slot,
+                                       TextureView view)
+        : pool_(std::move(pool))
+        , slot_(std::move(slot))
+        , view_(view) {}
+
+    const D3d11FrameBuffer* D3d11FrameBuffer::from(const webrtc::VideoFrameBuffer& buffer) {
+        return buffer.type() == Type::kNative && buffer.storage_representation() == kStorage
+                   ? static_cast<const D3d11FrameBuffer*>(&buffer)
+                   : nullptr;
+    }
+
+    webrtc::VideoFrameBuffer::Type D3d11FrameBuffer::type() const { return Type::kNative; }
+
+    int D3d11FrameBuffer::width() const { return view_.width; }
+
+    int D3d11FrameBuffer::height() const { return view_.height; }
+
+    ID3D11Texture2D& D3d11FrameBuffer::texture() const { return *slot_->texture.Get(); }
+
+    const TextureView& D3d11FrameBuffer::view() const { return view_; }
+
+    ID3D11Device* D3d11FrameBuffer::device() const { return pool_->d3d()->device.Get(); }
+
+    std::string D3d11FrameBuffer::storage_representation() const { return std::string(kStorage); }
+
+    webrtc::scoped_refptr<webrtc::I420BufferInterface> D3d11FrameBuffer::ToI420() {
+        return pool_->read(*slot_->texture.Get(), view_);
+    }
+
+    webrtc::scoped_refptr<webrtc::VideoFrameBuffer> D3d11FrameBuffer::CropAndScale(int offset_x,
+                                                                                   int offset_y,
+                                                                                   int crop_width,
+                                                                                   int crop_height,
+                                                                                   int scaled_width,
+                                                                                   int scaled_height) {
+        const auto next =
+            crop_and_scale(view_, {offset_x, offset_y, crop_width, crop_height}, scaled_width, scaled_height);
+        if (!next)
+            return nullptr;
+        return webrtc::make_ref_counted<D3d11FrameBuffer>(pool_, slot_, *next);
+    }
+
+    D3d11EncoderInput::D3d11EncoderInput(std::shared_ptr<D3dDevice> d3d, int width, int height)
+        : d3d_(std::move(d3d))
+        , width_(width)
+        , height_(height)
+        , converter_(d3d_) {
+        d3d_->device->GetImmediateContext(&context_);
+    }
+
+    std::expected<void, HRESULT> D3d11EncoderInput::create() {
+        constexpr std::array<UINT, 2> binds{D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                                            D3D11_BIND_RENDER_TARGET};
+        ring_.clear();
+        for (size_t i = 0; i < kEncoderTextureRing; ++i) {
+            std::expected<ComPtr<ID3D11Texture2D>, HRESULT> texture = failed(E_FAIL);
+            for (const UINT bind : binds) {
+                texture = create_nv12_texture(*d3d_->device.Get(), width_, height_, D3D11_USAGE_DEFAULT, bind, 0);
+                if (texture)
+                    break;
+            }
+            if (!texture)
+                return failed(texture.error());
+            ring_.push_back(std::move(*texture));
+        }
+        return {};
+    }
+
+    std::expected<D3d11EncoderInput::Nv12, HRESULT> D3d11EncoderInput::convert(const D3d11FrameBuffer& frame) {
+        if (ring_.empty() || frame.view().width != width_ || frame.view().height != height_ ||
+            frame.device() != d3d_->device.Get())
+            return failed(E_INVALIDARG);
+        const size_t index = cursor_;
+        cursor_ = (cursor_ + 1) % ring_.size();
+        if (auto converted = converter_.convert(frame.texture(), frame.view(), *ring_[index].Get()); !converted)
+            return failed(converted.error());
+        context_->Flush();
+        return Nv12{index, ring_[index].Get()};
+    }
+
+} // namespace driscord::media::detail

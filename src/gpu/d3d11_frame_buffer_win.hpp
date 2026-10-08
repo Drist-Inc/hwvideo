@@ -1,0 +1,130 @@
+#pragma once
+
+#include "media/video/gpu/d3d11_device_win.hpp"
+#include "media/video/gpu/frame_geometry.hpp"
+
+#include "api/scoped_refptr.h"
+#include "api/video/i420_buffer.h"
+#include "api/video/video_frame_buffer.h"
+
+#include <d3d11.h>
+#include <d3d11_1.h>
+#include <wrl/client.h>
+
+#include <cstddef>
+#include <expected>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace driscord::media::detail {
+
+    class D3d11Converter final {
+    public:
+        explicit D3d11Converter(std::shared_ptr<D3dDevice> d3d);
+
+        [[nodiscard]] static bool supported(const D3dDevice& d3d);
+        [[nodiscard]] std::expected<void, HRESULT>
+        convert(ID3D11Texture2D& source, const TextureView& view, ID3D11Texture2D& target);
+
+    private:
+        std::expected<void, HRESULT> prepare(int source_width, int source_height, int width, int height);
+
+        std::shared_ptr<D3dDevice> d3d_;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+        Microsoft::WRL::ComPtr<ID3D11VideoDevice> video_device_;
+        Microsoft::WRL::ComPtr<ID3D11VideoContext> video_context_;
+        Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> enumerator_;
+        Microsoft::WRL::ComPtr<ID3D11VideoProcessor> processor_;
+        int source_width_ = 0;
+        int source_height_ = 0;
+        int width_ = 0;
+        int height_ = 0;
+    };
+
+    struct D3d11Slot {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    };
+
+    class D3d11TexturePool final {
+    public:
+        D3d11TexturePool(std::shared_ptr<D3dDevice> d3d, int width, int height);
+
+        [[nodiscard]] std::expected<void, HRESULT> create_slots(size_t count);
+        [[nodiscard]] std::shared_ptr<D3d11Slot> acquire();
+        [[nodiscard]] webrtc::scoped_refptr<webrtc::I420BufferInterface> read(ID3D11Texture2D& texture,
+                                                                              const TextureView& view);
+        [[nodiscard]] const std::shared_ptr<D3dDevice>& d3d() const;
+
+    private:
+        std::expected<void, HRESULT> prepare_readback(int width, int height);
+
+        const std::shared_ptr<D3dDevice> d3d_;
+        const int width_;
+        const int height_;
+        std::vector<std::shared_ptr<D3d11Slot>> slots_;
+        size_t cursor_ = 0;
+        std::mutex readback_mutex_;
+        D3d11Converter readback_;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> readback_target_;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> readback_staging_;
+        int readback_width_ = 0;
+        int readback_height_ = 0;
+    };
+
+    class D3d11FrameBuffer : public webrtc::VideoFrameBuffer {
+    public:
+        D3d11FrameBuffer(std::shared_ptr<D3d11TexturePool> pool, std::shared_ptr<D3d11Slot> slot, TextureView view);
+
+        [[nodiscard]] static const D3d11FrameBuffer* from(const webrtc::VideoFrameBuffer& buffer);
+
+        Type type() const override;
+        int width() const override;
+        int height() const override;
+        webrtc::scoped_refptr<webrtc::I420BufferInterface> ToI420() override;
+        webrtc::scoped_refptr<webrtc::VideoFrameBuffer> CropAndScale(int offset_x,
+                                                                     int offset_y,
+                                                                     int crop_width,
+                                                                     int crop_height,
+                                                                     int scaled_width,
+                                                                     int scaled_height) override;
+        std::string storage_representation() const override;
+
+        [[nodiscard]] ID3D11Texture2D& texture() const;
+        [[nodiscard]] const TextureView& view() const;
+        [[nodiscard]] ID3D11Device* device() const;
+
+    private:
+        const std::shared_ptr<D3d11TexturePool> pool_;
+        const std::shared_ptr<D3d11Slot> slot_;
+        const TextureView view_;
+    };
+
+    class D3d11EncoderInput final {
+    public:
+        struct Nv12 {
+            size_t index = 0;
+            ID3D11Texture2D* texture = nullptr;
+        };
+
+        D3d11EncoderInput(std::shared_ptr<D3dDevice> d3d, int width, int height);
+
+        [[nodiscard]] std::expected<void, HRESULT> create();
+        [[nodiscard]] std::expected<Nv12, HRESULT> convert(const D3d11FrameBuffer& frame);
+
+    private:
+        const std::shared_ptr<D3dDevice> d3d_;
+        const int width_;
+        const int height_;
+        D3d11Converter converter_;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+        std::vector<Microsoft::WRL::ComPtr<ID3D11Texture2D>> ring_;
+        size_t cursor_ = 0;
+    };
+
+    [[nodiscard]] std::expected<Microsoft::WRL::ComPtr<ID3D11Texture2D>, HRESULT>
+    create_nv12_texture(ID3D11Device& device, int width, int height, D3D11_USAGE usage, UINT bind, UINT cpu_access);
+
+} // namespace driscord::media::detail

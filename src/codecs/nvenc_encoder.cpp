@@ -6,6 +6,7 @@
 
 #if defined(_WIN32)
 #include "media/video/gpu/d3d11_device_win.hpp"
+#include "media/video/gpu/d3d11_frame_buffer_win.hpp"
 #endif
 
 #include "api/video/color_space.h"
@@ -23,10 +24,12 @@
 #include <cmath>
 #include <expected>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace driscord::media::detail {
     namespace {
@@ -74,7 +77,25 @@ namespace driscord::media::detail {
             uint32_t bitrate;
             double fps;
             Colour colour;
+            bool textures;
         };
+
+#if defined(_WIN32)
+        int nvenc_status(HRESULT status) {
+            if (status == E_OUTOFMEMORY)
+                return NV_ENC_ERR_OUT_OF_MEMORY;
+            if (status == E_INVALIDARG)
+                return NV_ENC_ERR_INVALID_PARAM;
+            return NV_ENC_ERR_DEVICE_NOT_EXIST;
+        }
+
+        bool texture_frame(const webrtc::VideoFrameBuffer& buffer, const std::shared_ptr<D3dDevice>& d3d) {
+            const auto* native = D3d11FrameBuffer::from(buffer);
+            return native && d3d && native->device() == d3d->device.Get();
+        }
+#else
+        bool texture_frame(const webrtc::VideoFrameBuffer&, const std::shared_ptr<D3dDevice>&) { return false; }
+#endif
 
         struct Encoded {
             webrtc::scoped_refptr<webrtc::EncodedImageBuffer> data;
@@ -168,6 +189,8 @@ namespace driscord::media::detail {
             std::expected<void, DriverError> reconfigure(uint32_t bitrate, double fps, bool force_idr);
             std::expected<Encoded, DriverError>
             encode(const webrtc::I420BufferInterface& i420, uint32_t rtp_timestamp, bool force_key);
+            std::expected<Encoded, DriverError>
+            encode_texture(const webrtc::VideoFrameBuffer& frame, uint32_t rtp_timestamp, bool force_key);
             void shutdown();
 
         private:
@@ -176,6 +199,11 @@ namespace driscord::media::detail {
                 NV_ENC_OUTPUT_PTR output{};
             };
             void set_rate_config(uint32_t bitrate, double fps);
+            std::expected<Encoded, DriverError> submit(NV_ENC_INPUT_PTR input,
+                                                       NV_ENC_BUFFER_FORMAT format,
+                                                       uint32_t pitch,
+                                                       uint32_t rtp_timestamp,
+                                                       bool force_key);
 
             std::shared_ptr<NvencApi> api_;
             std::shared_ptr<D3dDevice> d3d_;
@@ -185,6 +213,10 @@ namespace driscord::media::detail {
             NV_ENC_CONFIG config_{};
             std::array<Buffer, 4> buffers_{};
             uint32_t frame_index_{};
+#if defined(_WIN32)
+            std::unique_ptr<D3d11EncoderInput> textures_;
+            std::vector<NV_ENC_REGISTERED_PTR> registered_;
+#endif
         };
 
         Core::Core(std::shared_ptr<NvencApi> api, std::shared_ptr<D3dDevice> d3d)
@@ -194,6 +226,14 @@ namespace driscord::media::detail {
         Core::~Core() { shutdown(); }
 
         void Core::shutdown() {
+#if defined(_WIN32)
+            for (auto& resource : registered_) {
+                if (resource)
+                    api_->functions.nvEncUnregisterResource(session_.handle(), resource);
+            }
+            registered_.clear();
+            textures_.reset();
+#endif
             for (auto& buffer : buffers_) {
                 if (buffer.input)
                     api_->functions.nvEncDestroyInputBuffer(session_.handle(), buffer.input);
@@ -258,15 +298,17 @@ namespace driscord::media::detail {
             if (status != NV_ENC_SUCCESS)
                 return std::unexpected(DriverError{"nvEncInitializeEncoder", status});
             for (auto& buffer : buffers_) {
-                NV_ENC_CREATE_INPUT_BUFFER input{};
-                input.version = NV_ENC_CREATE_INPUT_BUFFER_VER;
-                input.width = open_params.width;
-                input.height = open_params.height;
-                input.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12;
-                status = f.nvEncCreateInputBuffer(session_.handle(), &input);
-                if (status != NV_ENC_SUCCESS)
-                    return std::unexpected(DriverError{"nvEncCreateInputBuffer", status});
-                buffer.input = input.inputBuffer;
+                if (!open_params.textures) {
+                    NV_ENC_CREATE_INPUT_BUFFER input{};
+                    input.version = NV_ENC_CREATE_INPUT_BUFFER_VER;
+                    input.width = open_params.width;
+                    input.height = open_params.height;
+                    input.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12;
+                    status = f.nvEncCreateInputBuffer(session_.handle(), &input);
+                    if (status != NV_ENC_SUCCESS)
+                        return std::unexpected(DriverError{"nvEncCreateInputBuffer", status});
+                    buffer.input = input.inputBuffer;
+                }
                 NV_ENC_CREATE_BITSTREAM_BUFFER output{};
                 output.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
                 status = f.nvEncCreateBitstreamBuffer(session_.handle(), &output);
@@ -323,20 +365,88 @@ namespace driscord::media::detail {
                 return std::unexpected(DriverError{"nvEncUnlockInputBuffer", status});
             if (copied)
                 return std::unexpected(DriverError{"I420ToNV12", NV_ENC_ERR_INVALID_PARAM});
+            return submit(buffer.input, NV_ENC_BUFFER_FORMAT_NV12, input.pitch, rtp_timestamp, force_key);
+        }
+
+        std::expected<Encoded, DriverError>
+        Core::encode_texture(const webrtc::VideoFrameBuffer& frame, uint32_t rtp_timestamp, bool force_key) {
+#if defined(_WIN32)
+            const auto* native = D3d11FrameBuffer::from(frame);
+            if (!native)
+                return std::unexpected(DriverError{"Not a Direct3D 11 frame", NV_ENC_ERR_INVALID_PARAM});
+            const auto& f = api_->functions;
+            if (!textures_) {
+                textures_ = std::make_unique<D3d11EncoderInput>(d3d_,
+                                                                static_cast<int>(params_.encodeWidth),
+                                                                static_cast<int>(params_.encodeHeight));
+                if (auto created = textures_->create(); !created)
+                    return std::unexpected(DriverError{"NV12 texture ring", nvenc_status(created.error())});
+                registered_.assign(kEncoderTextureRing, nullptr);
+            }
+            auto nv12 = textures_->convert(*native);
+            if (!nv12)
+                return std::unexpected(DriverError{"BGRA to NV12 video processor", nvenc_status(nv12.error())});
+            auto& resource = registered_[nv12->index];
+            if (!resource) {
+                NV_ENC_REGISTER_RESOURCE registration{};
+                registration.version = NV_ENC_REGISTER_RESOURCE_VER;
+                registration.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
+                registration.width = params_.encodeWidth;
+                registration.height = params_.encodeHeight;
+                registration.resourceToRegister = nv12->texture;
+                registration.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+                registration.bufferUsage = NV_ENC_INPUT_IMAGE;
+                const auto registered = f.nvEncRegisterResource(session_.handle(), &registration);
+                if (registered != NV_ENC_SUCCESS)
+                    return std::unexpected(DriverError{"nvEncRegisterResource", registered});
+                resource = registration.registeredResource;
+            }
+            NV_ENC_MAP_INPUT_RESOURCE mapping{};
+            mapping.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
+            mapping.registeredResource = resource;
+            const auto status = f.nvEncMapInputResource(session_.handle(), &mapping);
+            if (status != NV_ENC_SUCCESS)
+                return std::unexpected(DriverError{"nvEncMapInputResource", status});
+            struct Mapped {
+                const NV_ENCODE_API_FUNCTION_LIST& functions;
+                void* session;
+                NV_ENC_INPUT_PTR input;
+                ~Mapped() { functions.nvEncUnmapInputResource(session, input); }
+            } mapped{f, session_.handle(), mapping.mappedResource};
+            return submit(mapping.mappedResource,
+                          mapping.mappedBufferFmt,
+                          params_.encodeWidth,
+                          rtp_timestamp,
+                          force_key);
+#else
+            (void) frame;
+            (void) rtp_timestamp;
+            (void) force_key;
+            return std::unexpected(DriverError{"Direct3D 11 frames are Windows only", NV_ENC_ERR_UNSUPPORTED_PARAM});
+#endif
+        }
+
+        std::expected<Encoded, DriverError> Core::submit(NV_ENC_INPUT_PTR input,
+                                                         NV_ENC_BUFFER_FORMAT format,
+                                                         uint32_t pitch,
+                                                         uint32_t rtp_timestamp,
+                                                         bool force_key) {
+            const auto& f = api_->functions;
+            const auto& buffer = buffers_[frame_index_ % buffers_.size()];
             NV_ENC_PIC_PARAMS picture{};
             picture.version = NV_ENC_PIC_PARAMS_VER;
-            picture.inputBuffer = buffer.input;
+            picture.inputBuffer = input;
             picture.outputBitstream = buffer.output;
-            picture.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12;
+            picture.bufferFmt = format;
             picture.inputWidth = params_.encodeWidth;
             picture.inputHeight = params_.encodeHeight;
-            picture.inputPitch = input.pitch;
+            picture.inputPitch = pitch;
             picture.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
             picture.inputTimeStamp = rtp_timestamp;
             picture.frameIdx = frame_index_++;
             if (force_key)
                 picture.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
-            status = f.nvEncEncodePicture(session_.handle(), &picture);
+            auto status = f.nvEncEncodePicture(session_.handle(), &picture);
             if (status != NV_ENC_SUCCESS)
                 return std::unexpected(DriverError{"nvEncEncodePicture", status});
             NV_ENC_LOCK_BITSTREAM output{};
@@ -409,6 +519,7 @@ namespace driscord::media::detail {
             int width_{};
             int height_{};
             Colour colour_;
+            bool textures_{};
             uint32_t sent_{};
             uint32_t bitrate_{};
             double fps_{};
@@ -484,7 +595,8 @@ namespace driscord::media::detail {
         int NvencEncoder::initialize(int width, int height) {
             close();
             core_ = std::make_shared<Core>(api_, d3d_);
-            const OpenParams params{codec_type_, h264_main_, width, height, std::max(1U, bitrate_), fps_, colour_};
+            const OpenParams
+                params{codec_type_, h264_main_, width, height, std::max(1U, bitrate_), fps_, colour_, textures_};
             auto opened = worker_.run(kHardwareInitDeadline, [core = core_, ordinal = device_, params] {
                 return core->open(ordinal, params);
             });
@@ -495,6 +607,8 @@ namespace driscord::media::detail {
             width_ = width;
             height_ = height;
             sent_ = 0;
+            if (textures_)
+                RTC_LOG(LS_INFO) << "NVENC: encoding Direct3D 11 textures (zero-copy) at " << width << "x" << height;
             if (codec_type_ == VideoCodec::Av1)
                 controller_ = webrtc::CreateScalabilityStructure(webrtc::ScalabilityMode::kL1T1);
             state_ = bitrate_ ? State::Encoding : State::Paused;
@@ -524,6 +638,7 @@ namespace driscord::media::detail {
                 bitrate_ = std::min(bitrate_, codec_.maxBitrate * 1000);
             fps_ = codec_.maxFramerate;
             colour_ = {};
+            textures_ = false;
             return initialize(codec_.width, codec_.height);
         }
 
@@ -612,15 +727,21 @@ namespace driscord::media::detail {
                 frame.height() % 2)
                 return fail("Invalid input dimensions", NV_ENC_ERR_INVALID_PARAM);
             const Colour colour = colour_of(frame.color_space());
-            if (frame.width() != width_ || frame.height() != height_ || colour != colour_) {
+            const auto buffer = frame.video_frame_buffer();
+            const bool textures = texture_frame(*buffer, d3d_);
+            if (frame.width() != width_ || frame.height() != height_ || colour != colour_ || textures != textures_) {
                 colour_ = colour;
+                textures_ = textures;
                 const int result = initialize(frame.width(), frame.height());
                 if (result != WEBRTC_VIDEO_CODEC_OK)
                     return result;
             }
-            const auto i420 = frame.video_frame_buffer()->ToI420();
-            if (!i420)
-                return fail("I420 conversion failed", NV_ENC_ERR_INVALID_PARAM);
+            webrtc::scoped_refptr<webrtc::I420BufferInterface> i420;
+            if (!textures) {
+                i420 = buffer->ToI420();
+                if (!i420)
+                    return fail("I420 conversion failed", NV_ENC_ERR_INVALID_PARAM);
+            }
             const bool requested_key =
                 frame_types &&
                 std::ranges::find(*frame_types, webrtc::VideoFrameType::kVideoFrameKey) != frame_types->end();
@@ -628,10 +749,11 @@ namespace driscord::media::detail {
             if (controller_)
                 layer = controller_->NextFrameConfig(requested_key).front();
             const bool force_key = layer ? layer->IsKeyframe() : requested_key || sent_ == 0;
-            auto result =
-                worker_.run(kHardwareFrameDeadline, [core = core_, i420, timestamp = frame.rtp_timestamp(), force_key] {
-                    return core->encode(*i420, timestamp, force_key);
-                });
+            auto result = worker_.run(kHardwareFrameDeadline,
+                                      [core = core_, i420, buffer, timestamp = frame.rtp_timestamp(), force_key] {
+                                          return i420 ? core->encode(*i420, timestamp, force_key)
+                                                      : core->encode_texture(*buffer, timestamp, force_key);
+                                      });
             if (!result)
                 return timed_out("encode");
             if (!*result)
