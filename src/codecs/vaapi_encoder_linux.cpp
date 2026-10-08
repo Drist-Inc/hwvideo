@@ -31,8 +31,10 @@ namespace driscord::media::detail {
     X(av_frame_get_buffer)                                                                                             \
     X(av_frame_make_writable)                                                                                          \
     X(av_buffer_ref)                                                                                                   \
-    X(av_buffer_unref) X(av_hwdevice_ctx_create) X(av_hwframe_ctx_alloc) X(av_hwframe_ctx_init)                        \
-        X(av_hwframe_get_buffer) X(av_hwframe_transfer_data) X(av_opt_set_int) X(av_opt_set)
+    X(av_buffer_unref)                                                                                                 \
+    X(av_hwdevice_ctx_create)                                                                                          \
+    X(av_hwframe_ctx_alloc) X(av_hwframe_ctx_init) X(av_hwframe_get_buffer) X(av_hwframe_transfer_data)                \
+        X(av_opt_set_int) X(av_opt_set)
         struct Api {
             ~Api();
             void* codec = nullptr;
