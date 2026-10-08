@@ -3,6 +3,7 @@
 #include <ffnvcodec/dynlink_cuda.h>
 #include <ffnvcodec/nvEncodeAPI.h>
 
+#include <cstddef>
 #include <expected>
 #include <memory>
 #include <string>
@@ -23,13 +24,18 @@ namespace driscord::media::detail {
 
     std::expected<std::shared_ptr<NvencApi>, std::string> load_nvenc_api(const char* encode_library = nullptr);
 
+    struct NvencError {
+        std::string message;
+        NVENCSTATUS status;
+    };
+
     class NvencSession {
     public:
         explicit NvencSession(std::shared_ptr<NvencApi> api);
         ~NvencSession();
         NvencSession(const NvencSession&) = delete;
         NvencSession& operator=(const NvencSession&) = delete;
-        std::expected<void, std::string> open(int ordinal);
+        std::expected<void, NvencError> open(int ordinal);
         void close();
         void* handle() const;
 
@@ -39,12 +45,21 @@ namespace driscord::media::detail {
         void* encoder_{};
     };
 
-    struct NvencDevice {
-        int ordinal;
-        int max_width;
-        int max_height;
+    struct NvencCodecSupport {
+        bool supported = false;
+        int max_width = 0;
+        int max_height = 0;
     };
 
-    std::expected<NvencDevice, std::string> find_nvenc_av1_device(const std::shared_ptr<NvencApi>& api);
+    struct NvencDevice {
+        int ordinal = 0;
+        NvencCodecSupport av1;
+        NvencCodecSupport h264;
+    };
+
+    std::expected<NvencDevice, std::string> find_nvenc_device(const std::shared_ptr<NvencApi>& api);
+
+    void abandon_nvenc(std::shared_ptr<void> held);
+    size_t abandoned_nvenc_count();
 
 } // namespace driscord::media::detail

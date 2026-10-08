@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -15,21 +17,19 @@
 namespace driscord::media::detail {
     namespace {
         std::shared_ptr<void> open_library(const char* name) {
+            void* handle = nullptr;
 #if defined(_WIN32)
-            return {LoadLibraryExA(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32), [](void* handle) {
-                        if (handle)
-                            FreeLibrary(static_cast<HMODULE>(handle));
-                    }};
+            handle = LoadLibraryExA(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
 #elif defined(__linux__)
-            return {dlopen(name, RTLD_NOW | RTLD_LOCAL), [](void* handle) {
-                        if (handle)
-                            dlclose(handle);
-                    }};
+            handle = dlopen(name, RTLD_NOW | RTLD_LOCAL);
 #else
             (void) name;
-            return {};
 #endif
+            return {handle, [](void*) {}};
         }
+
+        std::mutex abandoned_mutex;
+        std::vector<std::shared_ptr<void>>& abandoned = *new std::vector<std::shared_ptr<void>>;
 
         template<typename T>
         T symbol(const std::shared_ptr<void>& library, const char* name) {
@@ -106,16 +106,16 @@ namespace driscord::media::detail {
             api_->context_destroy(std::exchange(context_, nullptr));
     }
 
-    std::expected<void, std::string> NvencSession::open(int ordinal) {
+    std::expected<void, NvencError> NvencSession::open(int ordinal) {
         close();
         CUdevice device{};
         if (api_->device_get(&device, ordinal) != CUDA_SUCCESS ||
             api_->context_create(&context_, CU_CTX_SCHED_BLOCKING_SYNC, device) != CUDA_SUCCESS)
-            return std::unexpected("CUDA context creation failed");
+            return std::unexpected(NvencError{"CUDA context creation failed", NV_ENC_ERR_GENERIC});
         CUcontext popped{};
         if (api_->context_pop(&popped) != CUDA_SUCCESS) {
             close();
-            return std::unexpected("CUDA context detach failed");
+            return std::unexpected(NvencError{"CUDA context detach failed", NV_ENC_ERR_GENERIC});
         }
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS params{};
         params.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
@@ -125,54 +125,83 @@ namespace driscord::media::detail {
         const auto status = api_->functions.nvEncOpenEncodeSessionEx(&params, &encoder_);
         if (status != NV_ENC_SUCCESS) {
             close();
-            return std::unexpected("NvEncOpenEncodeSessionEx failed: " + std::to_string(status));
+            return std::unexpected(NvencError{"NvEncOpenEncodeSessionEx failed: " + std::to_string(status), status});
         }
         return {};
     }
 
-    std::expected<NvencDevice, std::string> find_nvenc_av1_device(const std::shared_ptr<NvencApi>& api) {
+    void abandon_nvenc(std::shared_ptr<void> held) {
+        std::scoped_lock lock(abandoned_mutex);
+        abandoned.push_back(std::move(held));
+    }
+
+    size_t abandoned_nvenc_count() {
+        std::scoped_lock lock(abandoned_mutex);
+        return abandoned.size();
+    }
+
+    namespace {
+        std::expected<NvencCodecSupport, std::string> query_codec(const NV_ENCODE_API_FUNCTION_LIST& f,
+                                                                  void* encoder,
+                                                                  const std::vector<GUID>& guids,
+                                                                  const GUID& codec) {
+            if (std::ranges::none_of(guids, [&codec](const GUID& guid) {
+                    return std::memcmp(&guid, &codec, sizeof(GUID)) == 0;
+                }))
+                return std::unexpected("codec not offered");
+            uint32_t size{};
+            if (f.nvEncGetInputFormatCount(encoder, codec, &size) != NV_ENC_SUCCESS)
+                return std::unexpected("input formats unavailable");
+            std::vector<NV_ENC_BUFFER_FORMAT> formats(size);
+            if (f.nvEncGetInputFormats(encoder, codec, formats.data(), size, &size) != NV_ENC_SUCCESS ||
+                std::ranges::find(formats, NV_ENC_BUFFER_FORMAT_NV12) == formats.end())
+                return std::unexpected("NV12 input unavailable");
+            NvencCodecSupport support{true, 0, 0};
+            NV_ENC_CAPS_PARAM cap{};
+            cap.version = NV_ENC_CAPS_PARAM_VER;
+            cap.capsToQuery = NV_ENC_CAPS_WIDTH_MAX;
+            if (f.nvEncGetEncodeCaps(encoder, codec, &cap, &support.max_width) != NV_ENC_SUCCESS)
+                return std::unexpected("width limit unavailable");
+            cap.capsToQuery = NV_ENC_CAPS_HEIGHT_MAX;
+            if (f.nvEncGetEncodeCaps(encoder, codec, &cap, &support.max_height) != NV_ENC_SUCCESS)
+                return std::unexpected("height limit unavailable");
+            return support;
+        }
+    } // namespace
+
+    std::expected<NvencDevice, std::string> find_nvenc_device(const std::shared_ptr<NvencApi>& api) {
         if (!api)
             return std::unexpected("NVENC unavailable");
         int count{};
         if (api->init(0) != CUDA_SUCCESS || api->device_count(&count) != CUDA_SUCCESS || count <= 0)
             return std::unexpected("No usable NVIDIA CUDA device");
-        std::string reason = "No NVIDIA device supports AV1 with NV12 input";
+        std::string reason = "No NVIDIA device supports AV1 or H.264 with NV12 input";
         const auto& f = api->functions;
+        std::optional<NvencDevice> h264_only;
         for (int ordinal = 0; ordinal < count; ++ordinal) {
             NvencSession session(api);
             if (auto opened = session.open(ordinal); !opened) {
-                reason = opened.error();
+                reason = opened.error().message;
                 continue;
             }
             uint32_t size{};
             if (f.nvEncGetEncodeGUIDCount(session.handle(), &size) != NV_ENC_SUCCESS)
                 continue;
             std::vector<GUID> guids(size);
-            if (f.nvEncGetEncodeGUIDs(session.handle(), guids.data(), size, &size) != NV_ENC_SUCCESS ||
-                std::ranges::none_of(guids, [](const GUID& guid) {
-                    return std::memcmp(&guid, &NV_ENC_CODEC_AV1_GUID, sizeof(GUID)) == 0;
-                }))
+            if (f.nvEncGetEncodeGUIDs(session.handle(), guids.data(), size, &size) != NV_ENC_SUCCESS)
                 continue;
-            if (f.nvEncGetInputFormatCount(session.handle(), NV_ENC_CODEC_AV1_GUID, &size) != NV_ENC_SUCCESS)
-                continue;
-            std::vector<NV_ENC_BUFFER_FORMAT> formats(size);
-            if (f.nvEncGetInputFormats(session.handle(), NV_ENC_CODEC_AV1_GUID, formats.data(), size, &size) !=
-                    NV_ENC_SUCCESS ||
-                std::ranges::find(formats, NV_ENC_BUFFER_FORMAT_NV12) == formats.end())
-                continue;
-            NvencDevice device{ordinal, 0, 0};
-            NV_ENC_CAPS_PARAM cap{};
-            cap.version = NV_ENC_CAPS_PARAM_VER;
-            cap.capsToQuery = NV_ENC_CAPS_WIDTH_MAX;
-            if (f.nvEncGetEncodeCaps(session.handle(), NV_ENC_CODEC_AV1_GUID, &cap, &device.max_width) !=
-                NV_ENC_SUCCESS)
-                continue;
-            cap.capsToQuery = NV_ENC_CAPS_HEIGHT_MAX;
-            if (f.nvEncGetEncodeCaps(session.handle(), NV_ENC_CODEC_AV1_GUID, &cap, &device.max_height) !=
-                NV_ENC_SUCCESS)
-                continue;
-            return device;
+            NvencDevice device{ordinal, {}, {}};
+            if (auto av1 = query_codec(f, session.handle(), guids, NV_ENC_CODEC_AV1_GUID))
+                device.av1 = *av1;
+            if (auto h264 = query_codec(f, session.handle(), guids, NV_ENC_CODEC_H264_GUID))
+                device.h264 = *h264;
+            if (device.av1.supported)
+                return device;
+            if (device.h264.supported && !h264_only)
+                h264_only = device;
         }
+        if (h264_only)
+            return *h264_only;
         return std::unexpected(reason);
     }
 } // namespace driscord::media::detail
