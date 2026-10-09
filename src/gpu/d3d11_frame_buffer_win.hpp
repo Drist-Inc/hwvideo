@@ -1,5 +1,6 @@
 #pragma once
 
+#include "media/types.hpp"
 #include "media/video/gpu/d3d11_device_win.hpp"
 #include "media/video/gpu/frame_geometry.hpp"
 
@@ -15,6 +16,7 @@
 #include <expected>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -128,6 +130,22 @@ namespace driscord::media::detail {
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
         std::vector<Microsoft::WRL::ComPtr<ID3D11Texture2D>> ring_;
         size_t cursor_ = 0;
+    };
+
+    class D3d11PreviewReader final {
+    public:
+        explicit D3d11PreviewReader(std::shared_ptr<D3dDevice> d3d);
+        ~D3d11PreviewReader();
+        D3d11PreviewReader(const D3d11PreviewReader&) = delete;
+        D3d11PreviewReader& operator=(const D3d11PreviewReader&) = delete;
+
+        [[nodiscard]] std::expected<std::optional<BgraVideoFrameView>, HRESULT> poll(const D3d11FrameBuffer& frame,
+                                                                                     int64_t timestamp_us);
+        [[nodiscard]] std::expected<std::optional<BgraVideoFrameView>, HRESULT> collect();
+
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
     };
 
     [[nodiscard]] std::expected<Microsoft::WRL::ComPtr<ID3D11Texture2D>, HRESULT>

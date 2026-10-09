@@ -11,7 +11,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <format>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
@@ -48,8 +50,27 @@ namespace driscord::media::detail {
             context.VideoProcessorSetOutputColorSpace(&processor, &output);
         }
 
+        void set_rgb_colour_spaces(ID3D11VideoContext& context, ID3D11VideoProcessor& processor) {
+            ComPtr<ID3D11VideoContext1> context1;
+            if (SUCCEEDED(context.QueryInterface(IID_PPV_ARGS(&context1)))) {
+                context1->VideoProcessorSetStreamColorSpace1(&processor, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+                context1->VideoProcessorSetOutputColorSpace1(&processor, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+                return;
+            }
+            D3D11_VIDEO_PROCESSOR_COLOR_SPACE colour{};
+            colour.YCbCr_Matrix = 1;
+            colour.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+            context.VideoProcessorSetStreamColorSpace(&processor, 0, &colour);
+            context.VideoProcessorSetOutputColorSpace(&processor, &colour);
+        }
+
         std::expected<ComPtr<ID3D11VideoProcessorEnumerator>, HRESULT>
-        create_enumerator(ID3D11VideoDevice& video_device, int source_width, int source_height, int width, int height) {
+        create_enumerator(ID3D11VideoDevice& video_device,
+                          int source_width,
+                          int source_height,
+                          int width,
+                          int height,
+                          DXGI_FORMAT output_format = kNv12) {
             D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
             content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
             content.InputFrameRate = {60, 1};
@@ -66,7 +87,7 @@ namespace driscord::media::detail {
             UINT input = 0;
             UINT output = 0;
             enumerator->CheckVideoProcessorFormat(kBgra, &input);
-            enumerator->CheckVideoProcessorFormat(kNv12, &output);
+            enumerator->CheckVideoProcessorFormat(output_format, &output);
             if (!(input & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT) ||
                 !(output & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT))
                 return failed(MF_E_UNSUPPORTED_D3D_TYPE);
@@ -407,6 +428,228 @@ namespace driscord::media::detail {
             return failed(converted.error());
         context_->Flush();
         return Nv12{index, ring_[index].Get()};
+    }
+
+    struct D3d11PreviewReader::Impl {
+        enum class SlotState
+        {
+            Free,
+            Pending
+        };
+
+        struct Slot {
+            ComPtr<ID3D11Texture2D> staging;
+            SlotState state = SlotState::Free;
+            uint64_t sequence = 0;
+            int64_t timestamp_us = 0;
+        };
+
+        explicit Impl(std::shared_ptr<D3dDevice> device);
+        std::expected<void, HRESULT> prepare(const D3D11_TEXTURE2D_DESC& source, const FrameSize& size);
+        std::expected<std::optional<BgraVideoFrameView>, HRESULT> collect();
+        std::expected<void, HRESULT> enqueue(const D3d11FrameBuffer& frame, int64_t timestamp_us);
+
+        const std::shared_ptr<D3dDevice> d3d;
+        ComPtr<ID3D11DeviceContext> context;
+        ComPtr<ID3D11VideoDevice> video_device;
+        ComPtr<ID3D11VideoContext> video_context;
+        ComPtr<ID3D11VideoProcessorEnumerator> enumerator;
+        ComPtr<ID3D11VideoProcessor> processor;
+        ComPtr<ID3D11Texture2D> target;
+        ComPtr<ID3D11VideoProcessorOutputView> output;
+        std::map<ID3D11Texture2D*, ComPtr<ID3D11VideoProcessorInputView>> inputs;
+        std::array<Slot, kLocalPreviewStagingSlots> slots;
+        int source_width = 0;
+        int source_height = 0;
+        int width = 0;
+        int height = 0;
+        size_t cursor = 0;
+        uint64_t sequence = 0;
+    };
+
+    D3d11PreviewReader::Impl::Impl(std::shared_ptr<D3dDevice> device)
+        : d3d(std::move(device)) {
+        if (d3d && d3d->device) {
+            d3d->device->GetImmediateContext(&context);
+            d3d->device.As(&video_device);
+            context.As(&video_context);
+        }
+    }
+
+    std::expected<void, HRESULT> D3d11PreviewReader::Impl::prepare(const D3D11_TEXTURE2D_DESC& source,
+                                                                   const FrameSize& size) {
+        if (output && slots.front().staging && source_width == static_cast<int>(source.Width) &&
+            source_height == static_cast<int>(source.Height) && width == size.width && height == size.height)
+            return {};
+        if (!video_device || !video_context)
+            return failed(E_NOINTERFACE);
+        output.Reset();
+        target.Reset();
+        inputs.clear();
+        slots = {};
+        cursor = 0;
+        auto fresh = create_enumerator(*video_device.Get(),
+                                       static_cast<int>(source.Width),
+                                       static_cast<int>(source.Height),
+                                       size.width,
+                                       size.height,
+                                       kBgra);
+        if (!fresh)
+            return failed(fresh.error());
+        enumerator = std::move(*fresh);
+        HRESULT status = video_device->CreateVideoProcessor(enumerator.Get(), 0, &processor);
+        if (FAILED(status))
+            return failed(status);
+        video_context->VideoProcessorSetStreamFrameFormat(processor.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+        video_context->VideoProcessorSetStreamAutoProcessingMode(processor.Get(), 0, FALSE);
+        set_rgb_colour_spaces(*video_context.Get(), *processor.Get());
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = static_cast<UINT>(size.width);
+        desc.Height = static_cast<UINT>(size.height);
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = kBgra;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        status = d3d->device->CreateTexture2D(&desc, nullptr, &target);
+        if (FAILED(status))
+            return failed(status);
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC view{};
+        view.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        status = video_device->CreateVideoProcessorOutputView(target.Get(), enumerator.Get(), &view, &output);
+        if (FAILED(status))
+            return failed(status);
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        for (auto& slot : slots) {
+            status = d3d->device->CreateTexture2D(&desc, nullptr, &slot.staging);
+            if (FAILED(status)) {
+                output.Reset();
+                return failed(status);
+            }
+        }
+        source_width = static_cast<int>(source.Width);
+        source_height = static_cast<int>(source.Height);
+        width = size.width;
+        height = size.height;
+        return {};
+    }
+
+    std::expected<std::optional<BgraVideoFrameView>, HRESULT> D3d11PreviewReader::Impl::collect() {
+        std::array<size_t, kLocalPreviewStagingSlots> order{};
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::ranges::sort(order,
+                          [this](size_t left, size_t right) { return slots[left].sequence > slots[right].sequence; });
+        for (const size_t index : order) {
+            auto& slot = slots[index];
+            if (slot.state == SlotState::Free)
+                continue;
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            const HRESULT status =
+                context->Map(slot.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+            if (status == DXGI_ERROR_WAS_STILL_DRAWING)
+                continue;
+            if (FAILED(status))
+                return failed(status);
+            struct Unmap {
+                ID3D11DeviceContext& context;
+                ID3D11Texture2D& texture;
+                ~Unmap() { context.Unmap(&texture, 0); }
+            } unmap{*context.Get(), *slot.staging.Get()};
+            const int stride = width * 4;
+            if (mapped.RowPitch < static_cast<UINT>(stride))
+                return failed(E_UNEXPECTED);
+            auto pixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(stride) * height);
+            for (int row = 0; row < height; ++row)
+                std::memcpy(pixels->data() + static_cast<size_t>(row) * stride,
+                            static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(row) * mapped.RowPitch,
+                            static_cast<size_t>(stride));
+            const uint64_t completed = slot.sequence;
+            const int64_t timestamp_us = slot.timestamp_us;
+            // These copies precede the mapped copy on the same immediate context,
+            // so older staging slots are also finished and can be reused.
+            for (auto& old : slots)
+                if (old.sequence <= completed)
+                    old.state = SlotState::Free;
+            return BgraVideoFrameView{.data = pixels->data(),
+                                      .stride = stride,
+                                      .width = width,
+                                      .height = height,
+                                      .timestamp_us = timestamp_us,
+                                      .keep_alive = std::move(pixels)};
+        }
+        return std::nullopt;
+    }
+
+    std::expected<void, HRESULT> D3d11PreviewReader::Impl::enqueue(const D3d11FrameBuffer& frame,
+                                                                   int64_t timestamp_us) {
+        std::array<bool, kLocalPreviewStagingSlots> busy{};
+        for (size_t i = 0; i < slots.size(); ++i) busy[i] = slots[i].state == SlotState::Pending;
+        const auto index = next_free_slot(busy, cursor);
+        if (!index)
+            return {};
+        auto found = inputs.find(&frame.texture());
+        if (found == inputs.end()) {
+            if (inputs.size() >= kCaptureTextureSlots)
+                inputs.clear();
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC desc{};
+            desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            ComPtr<ID3D11VideoProcessorInputView> input;
+            const HRESULT status =
+                video_device->CreateVideoProcessorInputView(&frame.texture(), enumerator.Get(), &desc, &input);
+            if (FAILED(status))
+                return failed(status);
+            found = inputs.emplace(&frame.texture(), std::move(input)).first;
+        }
+        const auto& source = frame.view().source;
+        const RECT from{source.x, source.y, source.x + source.width, source.y + source.height};
+        const RECT to{0, 0, width, height};
+        video_context->VideoProcessorSetStreamSourceRect(processor.Get(), 0, TRUE, &from);
+        video_context->VideoProcessorSetStreamDestRect(processor.Get(), 0, TRUE, &to);
+        video_context->VideoProcessorSetOutputTargetRect(processor.Get(), TRUE, &to);
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = found->second.Get();
+        const HRESULT status = video_context->VideoProcessorBlt(processor.Get(), output.Get(), 0, 1, &stream);
+        if (FAILED(status))
+            return failed(status);
+        auto& slot = slots[*index];
+        context->CopyResource(slot.staging.Get(), target.Get());
+        // Submit the copy even when dynacast has paused the hardware encoder.
+        // Flush submits commands without waiting for the GPU to finish them.
+        context->Flush();
+        slot.state = SlotState::Pending;
+        slot.sequence = ++sequence;
+        slot.timestamp_us = timestamp_us;
+        cursor = (*index + 1) % slots.size();
+        return {};
+    }
+
+    D3d11PreviewReader::D3d11PreviewReader(std::shared_ptr<D3dDevice> d3d)
+        : impl_(std::make_unique<Impl>(std::move(d3d))) {}
+
+    D3d11PreviewReader::~D3d11PreviewReader() = default;
+
+    std::expected<std::optional<BgraVideoFrameView>, HRESULT> D3d11PreviewReader::collect() { return impl_->collect(); }
+
+    std::expected<std::optional<BgraVideoFrameView>, HRESULT> D3d11PreviewReader::poll(const D3d11FrameBuffer& frame,
+                                                                                       int64_t timestamp_us) {
+        if (!impl_->d3d || frame.device() != impl_->d3d->device.Get() || frame.width() <= 0 || frame.height() <= 0 ||
+            timestamp_us < 0)
+            return failed(E_INVALIDARG);
+        D3D11_TEXTURE2D_DESC source{};
+        frame.texture().GetDesc(&source);
+        const auto size = fit_within(frame.width(), frame.height(), kLocalPreviewMaxWidth, kLocalPreviewMaxHeight);
+        if (auto prepared = impl_->prepare(source, size); !prepared)
+            return failed(prepared.error());
+        auto ready = impl_->collect();
+        if (!ready)
+            return ready;
+        if (auto queued = impl_->enqueue(frame, timestamp_us); !queued)
+            return failed(queued.error());
+        return ready;
     }
 
 } // namespace driscord::media::detail
