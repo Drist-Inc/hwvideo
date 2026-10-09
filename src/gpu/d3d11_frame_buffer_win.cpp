@@ -634,14 +634,16 @@ namespace driscord::media::detail {
 
     std::expected<std::optional<BgraVideoFrameView>, HRESULT> D3d11PreviewReader::collect() { return impl_->collect(); }
 
-    std::expected<std::optional<BgraVideoFrameView>, HRESULT> D3d11PreviewReader::poll(const D3d11FrameBuffer& frame,
-                                                                                       int64_t timestamp_us) {
+    std::expected<std::optional<BgraVideoFrameView>, HRESULT>
+    D3d11PreviewReader::poll(const D3d11FrameBuffer& frame, int64_t timestamp_us, bool full_resolution) {
         if (!impl_->d3d || frame.device() != impl_->d3d->device.Get() || frame.width() <= 0 || frame.height() <= 0 ||
             timestamp_us < 0)
             return failed(E_INVALIDARG);
         D3D11_TEXTURE2D_DESC source{};
         frame.texture().GetDesc(&source);
-        const auto size = fit_within(frame.width(), frame.height(), kLocalPreviewMaxWidth, kLocalPreviewMaxHeight);
+        const auto size =
+            full_resolution ? FrameSize{frame.width(), frame.height()}
+                            : fit_within(frame.width(), frame.height(), kLocalPreviewMaxWidth, kLocalPreviewMaxHeight);
         if (auto prepared = impl_->prepare(source, size); !prepared)
             return failed(prepared.error());
         auto ready = impl_->collect();

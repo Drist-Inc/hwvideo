@@ -42,6 +42,7 @@ namespace driscord::media::detail {
         void mark_broken(const char* reason);
         [[nodiscard]] bool broken() const;
         [[nodiscard]] std::optional<HardwareDevice> device();
+        [[nodiscard]] std::optional<HardwareDevice> decoding_device();
         [[nodiscard]] VideoCodec screen_codec();
 
     private:

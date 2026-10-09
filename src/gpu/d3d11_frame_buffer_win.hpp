@@ -139,8 +139,8 @@ namespace driscord::media::detail {
         D3d11PreviewReader(const D3d11PreviewReader&) = delete;
         D3d11PreviewReader& operator=(const D3d11PreviewReader&) = delete;
 
-        [[nodiscard]] std::expected<std::optional<BgraVideoFrameView>, HRESULT> poll(const D3d11FrameBuffer& frame,
-                                                                                     int64_t timestamp_us);
+        [[nodiscard]] std::expected<std::optional<BgraVideoFrameView>, HRESULT>
+        poll(const D3d11FrameBuffer& frame, int64_t timestamp_us, bool full_resolution = false);
         [[nodiscard]] std::expected<std::optional<BgraVideoFrameView>, HRESULT> collect();
 
     private:

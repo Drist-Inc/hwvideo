@@ -1,6 +1,7 @@
 #pragma once
 
 #include "api/video_codecs/sdp_video_format.h"
+#include "api/video_codecs/video_decoder_factory.h"
 #include "api/video_codecs/video_encoder_factory.h"
 
 #include <memory>
@@ -14,5 +15,7 @@ namespace driscord::media::detail {
     bool builtin_offers_h264();
     std::unique_ptr<webrtc::VideoEncoderFactory>
     create_video_encoder_factory(std::shared_ptr<HardwareEncoding> hardware);
+    std::unique_ptr<webrtc::VideoDecoderFactory>
+    create_video_decoder_factory(std::shared_ptr<HardwareEncoding> hardware);
     std::unique_ptr<webrtc::VideoEncoderFactory> create_video_encoder_factory(std::shared_ptr<NvencApi> api);
 } // namespace driscord::media::detail
