@@ -163,13 +163,20 @@ namespace driscord::media::detail {
 
     class D3d11PreviewReader final {
     public:
+        enum class Mode
+        {
+            Remote,
+            Bounded,
+            FullResolution,
+        };
+
         explicit D3d11PreviewReader(std::shared_ptr<D3dDevice> d3d);
         ~D3d11PreviewReader();
         D3d11PreviewReader(const D3d11PreviewReader&) = delete;
         D3d11PreviewReader& operator=(const D3d11PreviewReader&) = delete;
 
         [[nodiscard]] std::expected<std::optional<BgraVideoFrameView>, HRESULT>
-        poll(const D3d11FrameBuffer& frame, int64_t timestamp_us, bool full_resolution = false);
+        poll(const D3d11FrameBuffer& frame, int64_t timestamp_us, Mode mode = Mode::Bounded);
         [[nodiscard]] std::expected<std::optional<BgraVideoFrameView>, HRESULT> collect();
 
     private:
