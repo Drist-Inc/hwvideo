@@ -238,15 +238,15 @@ namespace driscord::media::detail {
             (void) release_shared_registrations();
             for (auto& resource : registered_) {
                 if (resource)
-                    api_->functions.nvEncUnregisterResource(session_.handle(), resource);
+                    session_.functions().nvEncUnregisterResource(session_.handle(), resource);
             }
             registered_.clear();
 #endif
             for (auto& buffer : buffers_) {
                 if (buffer.input)
-                    api_->functions.nvEncDestroyInputBuffer(session_.handle(), buffer.input);
+                    session_.functions().nvEncDestroyInputBuffer(session_.handle(), buffer.input);
                 if (buffer.output)
-                    api_->functions.nvEncDestroyBitstreamBuffer(session_.handle(), buffer.output);
+                    session_.functions().nvEncDestroyBitstreamBuffer(session_.handle(), buffer.output);
                 buffer = {};
             }
             session_.close();
@@ -264,7 +264,7 @@ namespace driscord::media::detail {
             for (auto& registration : shared_registered_) {
                 if (registration.resource) {
                     const auto status =
-                        api_->functions.nvEncUnregisterResource(session_.handle(), registration.resource);
+                        session_.functions().nvEncUnregisterResource(session_.handle(), registration.resource);
                     if (status != NV_ENC_SUCCESS)
                         return std::unexpected(DriverError{"nvEncUnregisterResource", status});
                 }
@@ -289,7 +289,7 @@ namespace driscord::media::detail {
             codec_ = open_params.codec;
             if (auto opened = session_.open(ordinal, native_device(d3d_)); !opened)
                 return std::unexpected(DriverError{opened.error().message, opened.error().status});
-            const auto& f = api_->functions;
+            const auto& f = session_.functions();
             const GUID& guid = codec_guid(codec_);
             NV_ENC_PRESET_CONFIG preset{};
             preset.version = NV_ENC_PRESET_CONFIG_VER;
@@ -356,7 +356,7 @@ namespace driscord::media::detail {
             reconfigure.version = NV_ENC_RECONFIGURE_PARAMS_VER;
             reconfigure.reInitEncodeParams = params_;
             reconfigure.forceIDR = force_idr;
-            const auto status = api_->functions.nvEncReconfigureEncoder(session_.handle(), &reconfigure);
+            const auto status = session_.functions().nvEncReconfigureEncoder(session_.handle(), &reconfigure);
             if (status != NV_ENC_SUCCESS)
                 return std::unexpected(DriverError{"nvEncReconfigureEncoder", status});
             return {};
@@ -364,7 +364,7 @@ namespace driscord::media::detail {
 
         std::expected<Encoded, DriverError>
         Core::encode(const webrtc::I420BufferInterface& i420, uint32_t rtp_timestamp, bool force_key) {
-            const auto& f = api_->functions;
+            const auto& f = session_.functions();
             const auto& buffer = buffers_[frame_index_ % buffers_.size()];
             NV_ENC_LOCK_INPUT_BUFFER input{};
             input.version = NV_ENC_LOCK_INPUT_BUFFER_VER;
@@ -404,7 +404,7 @@ namespace driscord::media::detail {
             const auto* native = D3d11FrameBuffer::from(frame);
             if (!native)
                 return std::unexpected(DriverError{"Not a Direct3D 11 frame", NV_ENC_ERR_INVALID_PARAM});
-            const auto& f = api_->functions;
+            const auto& f = session_.functions();
             if (shared_pool_revision_ != native->pool_revision()) {
                 if (auto released = release_shared_registrations(); !released)
                     return std::unexpected(released.error());
@@ -496,7 +496,7 @@ namespace driscord::media::detail {
                                                          uint32_t pitch,
                                                          uint32_t rtp_timestamp,
                                                          bool force_key) {
-            const auto& f = api_->functions;
+            const auto& f = session_.functions();
             const auto& buffer = buffers_[frame_index_ % buffers_.size()];
             NV_ENC_PIC_PARAMS picture{};
             picture.version = NV_ENC_PIC_PARAMS_VER;

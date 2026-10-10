@@ -44,6 +44,15 @@ namespace driscord::media::detail {
             return nullptr;
 #endif
         }
+
+        bool complete_functions(const NV_ENCODE_API_FUNCTION_LIST& f) {
+            return f.nvEncOpenEncodeSessionEx && f.nvEncGetEncodeGUIDCount && f.nvEncGetEncodeGUIDs &&
+                   f.nvEncGetEncodeCaps && f.nvEncGetInputFormatCount && f.nvEncGetInputFormats &&
+                   f.nvEncGetEncodePresetConfigEx && f.nvEncInitializeEncoder && f.nvEncCreateInputBuffer &&
+                   f.nvEncDestroyInputBuffer && f.nvEncLockInputBuffer && f.nvEncUnlockInputBuffer &&
+                   f.nvEncCreateBitstreamBuffer && f.nvEncDestroyBitstreamBuffer && f.nvEncEncodePicture &&
+                   f.nvEncLockBitstream && f.nvEncUnlockBitstream && f.nvEncReconfigureEncoder && f.nvEncDestroyEncoder;
+        }
     } // namespace
 
     std::expected<std::shared_ptr<NvencApi>, std::string> load_nvenc_api(const char* encode_library) {
@@ -62,10 +71,11 @@ namespace driscord::media::detail {
 #endif
         auto version =
             symbol<NVENCSTATUS(NVENCAPI*)(uint32_t*)>(api->encode_library, "NvEncodeAPIGetMaxSupportedVersion");
-        auto create = symbol<NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*)>(api->encode_library,
-                                                                                   "NvEncodeAPICreateInstance");
+        api->create_instance =
+            symbol<NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*)>(api->encode_library,
+                                                                         "NvEncodeAPICreateInstance");
         uint32_t supported{};
-        if (!version || !create)
+        if (!version || !api->create_instance)
             return std::unexpected("NVENC library entry points unavailable");
         const auto status = version(&supported);
         if (status != NV_ENC_SUCCESS)
@@ -73,15 +83,9 @@ namespace driscord::media::detail {
         if (supported < ((NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION))
             return std::unexpected("NVENC API 12.2 requires a newer NVIDIA driver");
         api->functions.version = NV_ENCODE_API_FUNCTION_LIST_VER;
-        if (create(&api->functions) != NV_ENC_SUCCESS)
+        if (api->create_instance(&api->functions) != NV_ENC_SUCCESS)
             return std::unexpected("NvEncodeAPICreateInstance failed");
-        auto& f = api->functions;
-        if (!f.nvEncOpenEncodeSessionEx || !f.nvEncGetEncodeGUIDCount || !f.nvEncGetEncodeGUIDs ||
-            !f.nvEncGetEncodeCaps || !f.nvEncGetInputFormatCount || !f.nvEncGetInputFormats ||
-            !f.nvEncGetEncodePresetConfigEx || !f.nvEncInitializeEncoder || !f.nvEncCreateInputBuffer ||
-            !f.nvEncDestroyInputBuffer || !f.nvEncLockInputBuffer || !f.nvEncUnlockInputBuffer ||
-            !f.nvEncCreateBitstreamBuffer || !f.nvEncDestroyBitstreamBuffer || !f.nvEncEncodePicture ||
-            !f.nvEncLockBitstream || !f.nvEncUnlockBitstream || !f.nvEncReconfigureEncoder || !f.nvEncDestroyEncoder)
+        if (!complete_functions(api->functions))
             return std::unexpected("NVENC function table incomplete");
 #if !defined(_WIN32)
         api->init = symbol<tcuInit*>(api->cuda_library, "cuInit");
@@ -99,13 +103,15 @@ namespace driscord::media::detail {
     }
 
     NvencSession::NvencSession(std::shared_ptr<NvencApi> api)
-        : api_(std::move(api)) {}
+        : api_(std::move(api))
+        , functions_(api_->functions) {}
     NvencSession::~NvencSession() { close(); }
     void* NvencSession::handle() const { return encoder_; }
+    const NV_ENCODE_API_FUNCTION_LIST& NvencSession::functions() const { return functions_; }
 
     void NvencSession::close() {
         if (encoder_)
-            api_->functions.nvEncDestroyEncoder(std::exchange(encoder_, nullptr));
+            functions_.nvEncDestroyEncoder(std::exchange(encoder_, nullptr));
         if (context_)
             api_->context_destroy(std::exchange(context_, nullptr));
     }
@@ -135,7 +141,27 @@ namespace driscord::media::detail {
         params.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
         params.device = context_;
 #endif
-        const auto status = api_->functions.nvEncOpenEncodeSessionEx(&params, &encoder_);
+        auto status = functions_.nvEncOpenEncodeSessionEx(&params, &encoder_);
+        if (status == NV_ENC_ERR_INVALID_VERSION && api_->create_instance) {
+            if (encoder_)
+                functions_.nvEncDestroyEncoder(std::exchange(encoder_, nullptr));
+            // NVIDIA's Media Foundation MFT can initialize this DLL for another API version.
+            // Refresh only this session's dispatch table, keeping shared and live sessions intact.
+            NV_ENCODE_API_FUNCTION_LIST refreshed{};
+            refreshed.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+            status = api_->create_instance(&refreshed);
+            if (status != NV_ENC_SUCCESS) {
+                close();
+                return std::unexpected(
+                    NvencError{"NvEncodeAPICreateInstance failed: " + std::to_string(status), status});
+            }
+            if (!complete_functions(refreshed)) {
+                close();
+                return std::unexpected(NvencError{"NVENC function table incomplete", NV_ENC_ERR_INVALID_VERSION});
+            }
+            functions_ = refreshed;
+            status = functions_.nvEncOpenEncodeSessionEx(&params, &encoder_);
+        }
         if (status != NV_ENC_SUCCESS) {
             close();
             return std::unexpected(NvencError{"NvEncOpenEncodeSessionEx failed: " + std::to_string(status), status});
@@ -185,12 +211,12 @@ namespace driscord::media::detail {
     namespace {
         std::expected<NvencDevice, std::string>
         query_device(const std::shared_ptr<NvencApi>& api, int ordinal, void* d3d11_device, std::string& reason) {
-            const auto& f = api->functions;
             NvencSession session(api);
             if (auto opened = session.open(ordinal, d3d11_device); !opened) {
                 reason = opened.error().message;
                 return std::unexpected(reason);
             }
+            const auto& f = session.functions();
             uint32_t size{};
             if (f.nvEncGetEncodeGUIDCount(session.handle(), &size) != NV_ENC_SUCCESS)
                 return std::unexpected(reason);

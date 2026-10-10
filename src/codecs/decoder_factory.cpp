@@ -51,7 +51,9 @@ namespace driscord::media::detail {
             if (!software)
                 return nullptr;
             const auto device = hardware_->decoding_device();
-            auto hardware = device && nvdec_decodes(*device, format) ? create_nvdec_decoder(*device, format) : nullptr;
+            auto hardware = device && nvdec_decodes(*device, format)
+                                ? create_nvdec_decoder(*device, format, hardware_->decode_resolution_limit())
+                                : nullptr;
             if (!hardware)
                 return software;
             return webrtc::CreateVideoDecoderSoftwareFallbackWrapper(env, std::move(software), std::move(hardware));
@@ -61,12 +63,18 @@ namespace driscord::media::detail {
     bool prefers_h264_receive(bool hardware_av1, bool hardware_h264) { return hardware_h264 && !hardware_av1; }
 
     bool prefers_h264_receive(HardwareEncoding& hardware) {
+        if (hardware.mode() == VideoEncodingMode::WindowsH264)
+            return true;
         const auto device = hardware.decoding_device();
         if (!device)
             return false;
         const auto av1 = nvdec_decodes(*device, webrtc::SdpVideoFormat::AV1Profile0());
         const auto h264 = !av1 && nvdec_decodes(*device, webrtc::SdpVideoFormat("H264"));
         return prefers_h264_receive(av1, h264);
+    }
+
+    void set_decode_resolution(HardwareEncoding& hardware, int width, int height, const void* owner) {
+        hardware.set_decode_resolution(width, height, owner);
     }
 
     std::unique_ptr<webrtc::VideoDecoderFactory>

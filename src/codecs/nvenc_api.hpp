@@ -16,6 +16,7 @@ namespace driscord::media::detail {
 
     struct NvencApi {
         NV_ENCODE_API_FUNCTION_LIST functions{};
+        NVENCSTATUS(NVENCAPI* create_instance)(NV_ENCODE_API_FUNCTION_LIST*) {};
         tcuInit* init{};
         tcuDeviceGetCount* device_count{};
         tcuDeviceGet* device_get{};
@@ -43,9 +44,11 @@ namespace driscord::media::detail {
         std::expected<void, NvencError> open(int ordinal, void* d3d11_device = nullptr);
         void close();
         void* handle() const;
+        const NV_ENCODE_API_FUNCTION_LIST& functions() const;
 
     private:
         std::shared_ptr<NvencApi> api_;
+        NV_ENCODE_API_FUNCTION_LIST functions_{};
         CUcontext context_{};
         void* encoder_{};
     };

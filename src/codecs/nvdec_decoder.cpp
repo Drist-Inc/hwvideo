@@ -3,6 +3,7 @@
 #include "media/video/codecs/hardware_encoding.hpp"
 
 #include "absl/strings/match.h"
+#include "api/make_ref_counted.h"
 #include "api/video/nv12_buffer.h"
 #include "modules/video_coding/include/video_error_codes.h"
 #include "third_party/dav1d/libdav1d/include/dav1d/dav1d.h"
@@ -32,8 +33,45 @@
 namespace driscord::media::detail {
     namespace {
         using Clock = std::chrono::steady_clock;
-        using AllocateHost = CUresult(CUDAAPI*)(void**, size_t);
-        using FreeHost = CUresult(CUDAAPI*)(void*);
+        using AllocateHost = NvdecApi::AllocateHost;
+        using FreeHost = NvdecApi::FreeHost;
+
+        constexpr char kNvdecFrameStorage[] = "Driscord NVDEC";
+
+        class NvdecFrameBuffer : public webrtc::NV12BufferInterface {
+        public:
+            NvdecFrameBuffer(webrtc::scoped_refptr<webrtc::NV12Buffer> pixels, webrtc::Resolution source)
+                : pixels_(std::move(pixels))
+                , source_(source) {}
+            int width() const override { return pixels_->width(); }
+            int height() const override { return pixels_->height(); }
+            int StrideY() const override { return pixels_->StrideY(); }
+            int StrideUV() const override { return pixels_->StrideUV(); }
+            const uint8_t* DataY() const override { return pixels_->DataY(); }
+            const uint8_t* DataUV() const override { return pixels_->DataUV(); }
+            webrtc::scoped_refptr<webrtc::I420BufferInterface> ToI420() override { return pixels_->ToI420(); }
+            std::string storage_representation() const override { return kNvdecFrameStorage; }
+            webrtc::Resolution source_resolution() const { return source_; }
+
+        private:
+            const webrtc::scoped_refptr<webrtc::NV12Buffer> pixels_;
+            const webrtc::Resolution source_;
+        };
+
+        webrtc::Resolution output_resolution(const CUVIDEOFORMAT& format,
+                                             const std::shared_ptr<const DecodeResolutionLimit>& control) {
+            const int width = format.display_area.right - format.display_area.left;
+            const int height = format.display_area.bottom - format.display_area.top;
+            const auto limit = control ? control->get() : webrtc::Resolution{0, 0};
+            if (limit.width < 2 || limit.height < 2 || (width <= limit.width && height <= limit.height))
+                return {width, height};
+            const int max_width = limit.width & ~1;
+            const int max_height = limit.height & ~1;
+            if (static_cast<int64_t>(width) * max_height > static_cast<int64_t>(height) * max_width)
+                return {max_width,
+                        std::max(2, static_cast<int>(static_cast<int64_t>(height) * max_width / width) & ~1)};
+            return {std::max(2, static_cast<int>(static_cast<int64_t>(width) * max_height / height) & ~1), max_height};
+        }
 
         struct StageTiming {
             Clock::duration total{};
@@ -83,31 +121,6 @@ namespace driscord::media::detail {
 #endif
         }
 
-        struct NvdecApi {
-            std::shared_ptr<void> cuda;
-            std::shared_ptr<void> cuvid;
-            tcuInit* init{};
-            tcuDeviceGetCount* device_count{};
-            tcuDeviceGet* device_get{};
-            tcuDeviceGetLuid* device_luid{};
-            tcuCtxCreate_v2* context_create{};
-            tcuCtxPushCurrent_v2* context_push{};
-            tcuCtxPopCurrent_v2* context_pop{};
-            tcuCtxDestroy_v2* context_destroy{};
-            tcuMemcpy2D_v2* copy{};
-            AllocateHost host_allocate{};
-            FreeHost host_free{};
-            tcuvidGetDecoderCaps* caps{};
-            tcuvidCreateVideoParser* parser_create{};
-            tcuvidParseVideoData* parse{};
-            tcuvidDestroyVideoParser* parser_destroy{};
-            tcuvidCreateDecoder* decoder_create{};
-            tcuvidDestroyDecoder* decoder_destroy{};
-            tcuvidDecodePicture* decode{};
-            tcuvidMapVideoFrame64* map{};
-            tcuvidUnmapVideoFrame64* unmap{};
-        };
-
         std::shared_ptr<NvdecApi> load_api() {
             auto api = std::make_shared<NvdecApi>();
 #if defined(_WIN32)
@@ -134,6 +147,7 @@ namespace driscord::media::detail {
             api->parser_destroy = symbol<tcuvidDestroyVideoParser*>(api->cuvid, "cuvidDestroyVideoParser");
             api->decoder_create = symbol<tcuvidCreateDecoder*>(api->cuvid, "cuvidCreateDecoder");
             api->decoder_destroy = symbol<tcuvidDestroyDecoder*>(api->cuvid, "cuvidDestroyDecoder");
+            api->decoder_reconfigure = symbol<tcuvidReconfigureDecoder*>(api->cuvid, "cuvidReconfigureDecoder");
             api->decode = symbol<tcuvidDecodePicture*>(api->cuvid, "cuvidDecodePicture");
             api->map = symbol<tcuvidMapVideoFrame64*>(api->cuvid, "cuvidMapVideoFrame64");
             api->unmap = symbol<tcuvidUnmapVideoFrame64*>(api->cuvid, "cuvidUnmapVideoFrame64");
@@ -156,11 +170,21 @@ namespace driscord::media::detail {
             return std::nullopt;
         }
 
+        bool nvdec_adapter(const HardwareDevice& hardware) {
+#if defined(_WIN32)
+            return (hardware.backend == HardwareBackend::Nvenc ||
+                    hardware.backend == HardwareBackend::MediaFoundation) &&
+                   hardware.d3d && hardware.d3d->vendor == kNvidiaVendor;
+#else
+            return hardware.backend == HardwareBackend::Nvenc;
+#endif
+        }
+
         std::optional<CUdevice> selected_device(const NvdecApi& api, const HardwareDevice& hardware) {
-            if (hardware.backend != HardwareBackend::Nvenc)
+            if (!nvdec_adapter(hardware))
                 return std::nullopt;
 #if defined(_WIN32)
-            if (!hardware.d3d || hardware.d3d->vendor != kNvidiaVendor || !api.device_luid)
+            if (!api.device_luid)
                 return std::nullopt;
             int count{};
             if (api.device_count(&count) != CUDA_SUCCESS)
@@ -252,10 +276,14 @@ namespace driscord::media::detail {
 
         class NvdecDecoder final : public webrtc::VideoDecoder {
         public:
-            NvdecDecoder(std::shared_ptr<NvdecApi> api, CUdevice device, cudaVideoCodec codec)
+            NvdecDecoder(std::shared_ptr<NvdecApi> api,
+                         CUdevice device,
+                         cudaVideoCodec codec,
+                         std::shared_ptr<const DecodeResolutionLimit> limit)
                 : api_(std::move(api))
                 , device_(device)
-                , codec_(codec) {}
+                , codec_(codec)
+                , output_limit_(std::move(limit)) {}
             ~NvdecDecoder() override { Release(); }
             bool Configure(const Settings& settings) override;
             int32_t Decode(const webrtc::EncodedImage& image, int64_t render_time_ms) override;
@@ -304,6 +332,7 @@ namespace driscord::media::detail {
                 StageTiming total;
                 uint64_t output_frames{};
                 uint64_t sequence_changes{};
+                uint64_t output_size_changes{};
                 uint64_t pinned_frames{};
                 uint64_t pageable_frames{};
             };
@@ -322,6 +351,7 @@ namespace driscord::media::detail {
             int sequence(CUVIDEOFORMAT& format);
             int picture(CUVIDPICPARAMS& picture);
             int display(const CUVIDPARSERDISPINFO* display);
+            void update_output_resolution();
             bool free_host_readback();
             void prepare_host_readback();
             void report_readback_warning();
@@ -354,6 +384,7 @@ namespace driscord::media::detail {
             std::shared_ptr<NvdecApi> api_;
             const CUdevice device_;
             const cudaVideoCodec codec_;
+            const std::shared_ptr<const DecodeResolutionLimit> output_limit_;
             CUcontext context_{};
             CUvideoparser parser_{};
             CUvideodecoder decoder_{};
@@ -363,6 +394,7 @@ namespace driscord::media::detail {
             CUVIDEOFORMAT format_{};
             int width_{};
             int height_{};
+            std::optional<webrtc::Resolution> rejected_output_;
             unsigned int surfaces_ = 1;
             int64_t next_timestamp_{};
             State state_ = State::Unconfigured;
@@ -438,6 +470,7 @@ namespace driscord::media::detail {
             format_ = {};
             width_ = 0;
             height_ = 0;
+            rejected_output_.reset();
             surfaces_ = 1;
             state_ = State::Unconfigured;
             if (!host_pixels_) {
@@ -548,10 +581,11 @@ namespace driscord::media::detail {
                                                          static_cast<int>(format.coded_width),
                                                          static_cast<int>(format.coded_height)))
                 return reject_sequence(reason, format, caps);
-            width_ = format.display_area.right - format.display_area.left;
-            height_ = format.display_area.bottom - format.display_area.top;
-            if (width_ <= 0 || height_ <= 0 || width_ % 2 || height_ % 2 || format.display_area.left < 0 ||
-                format.display_area.top < 0 || static_cast<unsigned>(format.display_area.right) > format.coded_width ||
+            const int display_width = format.display_area.right - format.display_area.left;
+            const int display_height = format.display_area.bottom - format.display_area.top;
+            if (display_width <= 0 || display_height <= 0 || display_width % 2 || display_height % 2 ||
+                format.display_area.left < 0 || format.display_area.top < 0 ||
+                static_cast<unsigned>(format.display_area.right) > format.coded_width ||
                 static_cast<unsigned>(format.display_area.bottom) > format.coded_height)
                 return reject_sequence("display_area", format, caps);
             const auto& signal = format.video_signal_description;
@@ -570,6 +604,10 @@ namespace driscord::media::detail {
             if (decoder_)
                 api_->decoder_destroy(std::exchange(decoder_, nullptr));
             surfaces_ = surfaces;
+            const auto output = output_resolution(format, output_limit_);
+            width_ = output.width;
+            height_ = output.height;
+            rejected_output_.reset();
             CUVIDDECODECREATEINFO decoder{};
             decoder.CodecType = codec_;
             decoder.ChromaFormat = cudaVideoChromaFormat_420;
@@ -597,9 +635,50 @@ namespace driscord::media::detail {
             return static_cast<int>(surfaces_);
         }
 
+        void NvdecDecoder::update_output_resolution() {
+            const auto output = output_resolution(format_, output_limit_);
+            if ((output.width == width_ && output.height == height_) ||
+                (rejected_output_ && rejected_output_->width == output.width &&
+                 rejected_output_->height == output.height))
+                return;
+            CUresult status = CUDA_ERROR_UNKNOWN;
+            if (api_->decoder_reconfigure) {
+                CUVIDRECONFIGUREDECODERINFO reconfigure{};
+                reconfigure.ulWidth = format_.coded_width;
+                reconfigure.ulHeight = format_.coded_height;
+                reconfigure.ulTargetWidth = output.width;
+                reconfigure.ulTargetHeight = output.height;
+                reconfigure.ulNumDecodeSurfaces = surfaces_;
+                reconfigure.display_area.left = static_cast<short>(format_.display_area.left);
+                reconfigure.display_area.top = static_cast<short>(format_.display_area.top);
+                reconfigure.display_area.right = static_cast<short>(format_.display_area.right);
+                reconfigure.display_area.bottom = static_cast<short>(format_.display_area.bottom);
+                status = api_->decoder_reconfigure(decoder_, &reconfigure);
+            }
+            if (status != CUDA_SUCCESS) {
+                rejected_output_ = output;
+                LOG_WARNING() << "NVDEC output resize unavailable: " << static_cast<int>(status)
+                              << " reconfigure_api=" << (api_->decoder_reconfigure != nullptr)
+                              << " requested=" << output.width << "x" << output.height << " output=" << width_ << "x"
+                              << height_ << "; preserving hardware decoder";
+                return;
+            }
+            // No output surface is mapped here. Keep the decoder and its reference
+            // pictures; only replace the host staging buffer for the new target.
+            free_host_readback();
+            width_ = output.width;
+            height_ = output.height;
+            rejected_output_.reset();
+            prepare_host_readback();
+            ++timings_.output_size_changes;
+        }
+
         int NvdecDecoder::picture(CUVIDPICPARAMS& picture) {
             if (!decoder_)
                 return failed("missing sequence");
+            // Reconfigure before decoding: H.264 may invalidate the current
+            // output surface if its target changes between decode and display.
+            update_output_resolution();
             const auto started = Clock::now();
             const auto status = api_->decode(decoder_, &picture);
             timings_.picture.add(Clock::now() - started);
@@ -678,8 +757,10 @@ namespace driscord::media::detail {
                 ++timings_.pageable_frames;
             }
             const auto& stamp = metadata->second;
+            const webrtc::Resolution source{format_.display_area.right - format_.display_area.left,
+                                            format_.display_area.bottom - format_.display_area.top};
             auto frame = webrtc::VideoFrame::Builder()
-                             .set_video_frame_buffer(nv12)
+                             .set_video_frame_buffer(webrtc::make_ref_counted<NvdecFrameBuffer>(nv12, source))
                              .set_rtp_timestamp(stamp.rtp_timestamp)
                              .set_ntp_time_ms(stamp.ntp_time_ms)
                              .set_color_space(stamp.colour.value_or(colour_))
@@ -770,6 +851,7 @@ namespace driscord::media::detail {
                        << " output_frames=" << timings_.output_frames
                        << " output_fps=" << timings_.output_frames / seconds
                        << " sequence_changes=" << timings_.sequence_changes
+                       << " output_size_changes=" << timings_.output_size_changes
                        << " decode_ms_per_frame=" << timings_.decode.average_ms(timings_.output_frames)
                        << " decode_ms_max=" << timings_.decode.maximum_ms()
                        << " total_ms_per_frame=" << timings_.total.average_ms(timings_.output_frames)
@@ -794,11 +876,18 @@ namespace driscord::media::detail {
         }
     } // namespace
 
+    std::optional<webrtc::Resolution> nvdec_source_resolution(const webrtc::VideoFrameBuffer& buffer) {
+        if (buffer.type() != webrtc::VideoFrameBuffer::Type::kNV12 ||
+            buffer.storage_representation() != kNvdecFrameStorage)
+            return std::nullopt;
+        return static_cast<const NvdecFrameBuffer&>(buffer).source_resolution();
+    }
+
     bool nvdec_decodes(const HardwareDevice& hardware,
                        const webrtc::SdpVideoFormat& format,
                        std::optional<webrtc::Resolution> resolution) {
         const auto codec = codec_for(format);
-        if (!codec || hardware.backend != HardwareBackend::Nvenc)
+        if (!codec || !nvdec_adapter(hardware))
             return false;
         const auto api = load_api();
         const auto device = api ? selected_device(*api, hardware) : std::nullopt;
@@ -815,14 +904,25 @@ namespace driscord::media::detail {
     }
 
     std::unique_ptr<webrtc::VideoDecoder> create_nvdec_decoder(const HardwareDevice& hardware,
-                                                               const webrtc::SdpVideoFormat& format) {
+                                                               const webrtc::SdpVideoFormat& format,
+                                                               std::shared_ptr<const DecodeResolutionLimit> limit) {
         const auto codec = codec_for(format);
-        if (!codec || hardware.backend != HardwareBackend::Nvenc)
+        if (!codec || !nvdec_adapter(hardware))
             return nullptr;
         auto api = load_api();
         const auto device = api ? selected_device(*api, hardware) : std::nullopt;
         if (!device)
             return nullptr;
-        return std::make_unique<NvdecDecoder>(std::move(api), *device, *codec);
+        return std::make_unique<NvdecDecoder>(std::move(api), *device, *codec, std::move(limit));
+    }
+
+    std::unique_ptr<webrtc::VideoDecoder> create_nvdec_decoder(std::shared_ptr<NvdecApi> api,
+                                                               int device,
+                                                               const webrtc::SdpVideoFormat& format,
+                                                               std::shared_ptr<const DecodeResolutionLimit> limit) {
+        const auto codec = codec_for(format);
+        if (!api || !codec)
+            return nullptr;
+        return std::make_unique<NvdecDecoder>(std::move(api), device, *codec, std::move(limit));
     }
 } // namespace driscord::media::detail
