@@ -38,10 +38,7 @@ namespace driscord::media::detail {
             int status;
         };
 
-        bool device_fault(int status) {
-            return status != NV_ENC_ERR_OUT_OF_MEMORY && status != NV_ENC_ERR_ENCODER_BUSY &&
-                   status != NV_ENC_ERR_INVALID_PARAM && status != NV_ENC_ERR_UNSUPPORTED_PARAM;
-        }
+        bool device_fault(int status) { return status == NV_ENC_ERR_DEVICE_NOT_EXIST; }
 
         struct Colour {
             int primaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
@@ -81,12 +78,15 @@ namespace driscord::media::detail {
         };
 
 #if defined(_WIN32)
-        int nvenc_status(HRESULT status) {
+        int nvenc_status(HRESULT status, const std::shared_ptr<D3dDevice>& d3d) {
             if (status == E_OUTOFMEMORY)
                 return NV_ENC_ERR_OUT_OF_MEMORY;
             if (status == E_INVALIDARG)
                 return NV_ENC_ERR_INVALID_PARAM;
-            return NV_ENC_ERR_DEVICE_NOT_EXIST;
+            if (status == DXGI_ERROR_DEVICE_REMOVED || status == DXGI_ERROR_DEVICE_RESET ||
+                status == DXGI_ERROR_DEVICE_HUNG || (d3d && FAILED(d3d->device->GetDeviceRemovedReason())))
+                return NV_ENC_ERR_DEVICE_NOT_EXIST;
+            return NV_ENC_ERR_GENERIC;
         }
 
         bool texture_frame(const webrtc::VideoFrameBuffer& buffer, const std::shared_ptr<D3dDevice>& d3d) {
@@ -214,6 +214,14 @@ namespace driscord::media::detail {
             std::array<Buffer, 4> buffers_{};
             uint32_t frame_index_{};
 #if defined(_WIN32)
+            struct SharedRegistration {
+                NV_ENC_REGISTERED_PTR resource{};
+                Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+                uint64_t allocation_revision = 0;
+            };
+            std::expected<void, DriverError> release_shared_registrations();
+            std::array<SharedRegistration, kCaptureTextureSlots> shared_registered_{};
+            uint64_t shared_pool_revision_ = 0;
             std::unique_ptr<D3d11EncoderInput> textures_;
             std::vector<NV_ENC_REGISTERED_PTR> registered_;
 #endif
@@ -227,12 +235,12 @@ namespace driscord::media::detail {
 
         void Core::shutdown() {
 #if defined(_WIN32)
+            (void) release_shared_registrations();
             for (auto& resource : registered_) {
                 if (resource)
                     api_->functions.nvEncUnregisterResource(session_.handle(), resource);
             }
             registered_.clear();
-            textures_.reset();
 #endif
             for (auto& buffer : buffers_) {
                 if (buffer.input)
@@ -242,7 +250,29 @@ namespace driscord::media::detail {
                 buffer = {};
             }
             session_.close();
+#if defined(_WIN32)
+            // A failed unregister must keep the texture alive until the
+            // encoder session has released its remaining resource handles.
+            shared_registered_ = {};
+            shared_pool_revision_ = 0;
+            textures_.reset();
+#endif
         }
+
+#if defined(_WIN32)
+        std::expected<void, DriverError> Core::release_shared_registrations() {
+            for (auto& registration : shared_registered_) {
+                if (registration.resource) {
+                    const auto status =
+                        api_->functions.nvEncUnregisterResource(session_.handle(), registration.resource);
+                    if (status != NV_ENC_SUCCESS)
+                        return std::unexpected(DriverError{"nvEncUnregisterResource", status});
+                }
+                registration = {};
+            }
+            return {};
+        }
+#endif
 
         void Core::set_rate_config(uint32_t bitrate, double fps) {
             params_.frameRateNum = static_cast<uint32_t>(std::llround(fps * 1000));
@@ -375,35 +405,70 @@ namespace driscord::media::detail {
             if (!native)
                 return std::unexpected(DriverError{"Not a Direct3D 11 frame", NV_ENC_ERR_INVALID_PARAM});
             const auto& f = api_->functions;
-            if (!textures_) {
-                textures_ = std::make_unique<D3d11EncoderInput>(d3d_,
-                                                                static_cast<int>(params_.encodeWidth),
-                                                                static_cast<int>(params_.encodeHeight));
-                if (auto created = textures_->create(); !created)
-                    return std::unexpected(DriverError{"NV12 texture ring", nvenc_status(created.error())});
-                registered_.assign(kEncoderTextureRing, nullptr);
+            if (shared_pool_revision_ != native->pool_revision()) {
+                if (auto released = release_shared_registrations(); !released)
+                    return std::unexpected(released.error());
+                shared_pool_revision_ = native->pool_revision();
             }
-            auto nv12 = textures_->convert(*native);
-            if (!nv12)
-                return std::unexpected(DriverError{"BGRA to NV12 video processor", nvenc_status(nv12.error())});
-            auto& resource = registered_[nv12->index];
-            if (!resource) {
+            auto shared = native->shared_nv12();
+            if (!shared)
+                return std::unexpected(
+                    DriverError{"Shared BGRA to NV12 video processor", nvenc_status(shared.error(), d3d_)});
+            NV_ENC_REGISTERED_PTR* resource = nullptr;
+            ID3D11Texture2D* texture = nullptr;
+            SharedRegistration* shared_registration = nullptr;
+            if (*shared) {
+                const auto& nv12 = **shared;
+                if (nv12.slot_index >= shared_registered_.size())
+                    return std::unexpected(DriverError{"Invalid shared NV12 slot", NV_ENC_ERR_INVALID_PARAM});
+                auto& registration = shared_registered_[nv12.slot_index];
+                if (registration.resource && (registration.texture.Get() != nv12.texture.Get() ||
+                                              registration.allocation_revision != nv12.allocation_revision)) {
+                    const auto status = f.nvEncUnregisterResource(session_.handle(), registration.resource);
+                    if (status != NV_ENC_SUCCESS)
+                        return std::unexpected(DriverError{"nvEncUnregisterResource", status});
+                    registration = {};
+                }
+                shared_registration = &registration;
+                resource = &registration.resource;
+                texture = nv12.texture.Get();
+            } else {
+                if (!textures_) {
+                    textures_ = std::make_unique<D3d11EncoderInput>(d3d_,
+                                                                    static_cast<int>(params_.encodeWidth),
+                                                                    static_cast<int>(params_.encodeHeight));
+                    if (auto created = textures_->create(); !created)
+                        return std::unexpected(DriverError{"NV12 texture ring", nvenc_status(created.error(), d3d_)});
+                    registered_.assign(kEncoderTextureRing, nullptr);
+                }
+                auto nv12 = textures_->convert(*native);
+                if (!nv12)
+                    return std::unexpected(
+                        DriverError{"BGRA to NV12 video processor", nvenc_status(nv12.error(), d3d_)});
+                resource = &registered_[nv12->index];
+                texture = nv12->texture;
+            }
+            if (!*resource) {
                 NV_ENC_REGISTER_RESOURCE registration{};
                 registration.version = NV_ENC_REGISTER_RESOURCE_VER;
                 registration.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
                 registration.width = params_.encodeWidth;
                 registration.height = params_.encodeHeight;
-                registration.resourceToRegister = nv12->texture;
+                registration.resourceToRegister = texture;
                 registration.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
                 registration.bufferUsage = NV_ENC_INPUT_IMAGE;
                 const auto registered = f.nvEncRegisterResource(session_.handle(), &registration);
                 if (registered != NV_ENC_SUCCESS)
                     return std::unexpected(DriverError{"nvEncRegisterResource", registered});
-                resource = registration.registeredResource;
+                *resource = registration.registeredResource;
+                if (shared_registration) {
+                    shared_registration->texture = (**shared).texture;
+                    shared_registration->allocation_revision = (**shared).allocation_revision;
+                }
             }
             NV_ENC_MAP_INPUT_RESOURCE mapping{};
             mapping.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
-            mapping.registeredResource = resource;
+            mapping.registeredResource = *resource;
             const auto status = f.nvEncMapInputResource(session_.handle(), &mapping);
             if (status != NV_ENC_SUCCESS)
                 return std::unexpected(DriverError{"nvEncMapInputResource", status});
@@ -595,6 +660,8 @@ namespace driscord::media::detail {
 
         int NvencEncoder::initialize(int width, int height) {
             close();
+            if (hardware_->broken())
+                return fail("hardware device unavailable", NV_ENC_ERR_DEVICE_NOT_EXIST);
             core_ = std::make_shared<Core>(api_, d3d_);
             const OpenParams
                 params{codec_type_, h264_main_, width, height, std::max(1U, bitrate_), fps_, colour_, textures_};
@@ -640,7 +707,13 @@ namespace driscord::media::detail {
             fps_ = codec_.maxFramerate;
             colour_ = {};
             textures_ = false;
-            return initialize(codec_.width, codec_.height);
+            width_ = codec_.width;
+            height_ = codec_.height;
+            sent_ = 0;
+            // The first requested frame selects the native input path and opens
+            // the session. Inactive simulcast layers need no encoder resources.
+            state_ = bitrate_ ? State::Encoding : State::Paused;
+            return WEBRTC_VIDEO_CODEC_OK;
         }
 
         int32_t NvencEncoder::RegisterEncodeCompleteCallback(webrtc::EncodedImageCallback* callback) {
@@ -654,6 +727,8 @@ namespace driscord::media::detail {
             uint32_t bitrate = rates.bitrate.get_sum_bps();
             if (!bitrate) {
                 bitrate_ = 0;
+                close();
+                sent_ = 0;
                 state_ = State::Paused;
                 return;
             }
@@ -668,10 +743,15 @@ namespace driscord::media::detail {
                 bitrate = std::min(bitrate, codec_.maxBitrate * 1000);
             if (state_ == State::Encoding && bitrate_ == bitrate && fps_ == rates.framerate_fps)
                 return;
-            const bool resume = state_ == State::Paused;
+            if (!core_) {
+                bitrate_ = bitrate;
+                fps_ = rates.framerate_fps;
+                state_ = State::Encoding;
+                return;
+            }
             const double fps = rates.framerate_fps;
-            auto reconfigured = worker_.run(kHardwareFrameDeadline, [core = core_, bitrate, fps, resume] {
-                return core->reconfigure(bitrate, fps, resume);
+            auto reconfigured = worker_.run(kHardwareFrameDeadline, [core = core_, bitrate, fps] {
+                return core->reconfigure(bitrate, fps, false);
             });
             if (!reconfigured) {
                 timed_out("nvEncReconfigureEncoder");
@@ -683,11 +763,6 @@ namespace driscord::media::detail {
             }
             bitrate_ = bitrate;
             fps_ = fps;
-            if (resume) {
-                sent_ = 0;
-                if (codec_type_ == VideoCodec::Av1)
-                    controller_ = webrtc::CreateScalabilityStructure(webrtc::ScalabilityMode::kL1T1);
-            }
             state_ = State::Encoding;
         }
 
@@ -730,7 +805,8 @@ namespace driscord::media::detail {
             const Colour colour = colour_of(frame.color_space());
             const auto buffer = frame.video_frame_buffer();
             const bool textures = texture_frame(*buffer, d3d_);
-            if (frame.width() != width_ || frame.height() != height_ || colour != colour_ || textures != textures_) {
+            if (!core_ || frame.width() != width_ || frame.height() != height_ || colour != colour_ ||
+                textures != textures_) {
                 colour_ = colour;
                 textures_ = textures;
                 const int result = initialize(frame.width(), frame.height());

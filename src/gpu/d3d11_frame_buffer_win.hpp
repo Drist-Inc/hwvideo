@@ -13,6 +13,7 @@
 #include <wrl/client.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <memory>
 #include <mutex>
@@ -46,7 +47,28 @@ namespace driscord::media::detail {
     };
 
     struct D3d11Slot {
+        D3d11Slot();
+        ~D3d11Slot();
+        D3d11Slot(const D3d11Slot&) = delete;
+        D3d11Slot& operator=(const D3d11Slot&) = delete;
+
         Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+
+    private:
+        friend class D3d11TexturePool;
+        struct Nv12Cache;
+        std::unique_ptr<Nv12Cache> nv12_;
+        size_t index_ = 0;
+    };
+
+    struct D3d11SharedNv12 {
+        uint64_t pool_revision = 0;
+        size_t slot_index = 0;
+        uint64_t allocation_revision = 0;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        // Keep this lease until NVENC has completed and unmapped the input.
+        // Persistent NVENC registrations retain only texture, never this lease.
+        std::shared_ptr<D3d11Slot> keep_alive;
     };
 
     class D3d11TexturePool final {
@@ -60,13 +82,17 @@ namespace driscord::media::detail {
         [[nodiscard]] const std::shared_ptr<D3dDevice>& d3d() const;
 
     private:
+        friend class D3d11FrameBuffer;
         using I420Result = std::expected<webrtc::scoped_refptr<webrtc::I420BufferInterface>, HRESULT>;
 
+        std::expected<std::optional<D3d11SharedNv12>, HRESULT> shared_nv12(const std::shared_ptr<D3d11Slot>& slot,
+                                                                           const TextureView& view);
         std::expected<void, HRESULT> prepare_readback(int width, int height);
         I420Result read_nv12(ID3D11Texture2D& texture, const TextureView& view);
         I420Result read_bgra(ID3D11Texture2D& texture, const TextureView& view);
 
         const std::shared_ptr<D3dDevice> d3d_;
+        const uint64_t revision_;
         const int width_;
         const int height_;
         std::vector<std::shared_ptr<D3d11Slot>> slots_;
@@ -103,6 +129,9 @@ namespace driscord::media::detail {
         [[nodiscard]] ID3D11Texture2D& texture() const;
         [[nodiscard]] const TextureView& view() const;
         [[nodiscard]] ID3D11Device* device() const;
+        [[nodiscard]] uint64_t pool_revision() const;
+        // nullopt leaves uncommon extra views to the encoder's private texture ring.
+        [[nodiscard]] std::expected<std::optional<D3d11SharedNv12>, HRESULT> shared_nv12() const;
 
     private:
         const std::shared_ptr<D3d11TexturePool> pool_;

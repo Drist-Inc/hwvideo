@@ -51,12 +51,23 @@ namespace driscord::media::detail {
             if (!software)
                 return nullptr;
             const auto device = hardware_->decoding_device();
-            auto hardware = device ? create_nvdec_decoder(*device, format) : nullptr;
+            auto hardware = device && nvdec_decodes(*device, format) ? create_nvdec_decoder(*device, format) : nullptr;
             if (!hardware)
                 return software;
             return webrtc::CreateVideoDecoderSoftwareFallbackWrapper(env, std::move(software), std::move(hardware));
         }
     } // namespace
+
+    bool prefers_h264_receive(bool hardware_av1, bool hardware_h264) { return hardware_h264 && !hardware_av1; }
+
+    bool prefers_h264_receive(HardwareEncoding& hardware) {
+        const auto device = hardware.decoding_device();
+        if (!device)
+            return false;
+        const auto av1 = nvdec_decodes(*device, webrtc::SdpVideoFormat::AV1Profile0());
+        const auto h264 = !av1 && nvdec_decodes(*device, webrtc::SdpVideoFormat("H264"));
+        return prefers_h264_receive(av1, h264);
+    }
 
     std::unique_ptr<webrtc::VideoDecoderFactory>
     create_video_decoder_factory(std::shared_ptr<HardwareEncoding> hardware) {

@@ -1,9 +1,9 @@
 #include "media/video/codecs/nvdec_decoder.hpp"
+#include "media/media_config.hpp"
 #include "media/video/codecs/hardware_encoding.hpp"
 
 #include "absl/strings/match.h"
-#include "api/video/i420_buffer.h"
-#include "libyuv/convert.h"
+#include "api/video/nv12_buffer.h"
 #include "modules/video_coding/include/video_error_codes.h"
 #include "third_party/dav1d/libdav1d/include/dav1d/dav1d.h"
 #include "utils/log.hpp"
@@ -31,6 +31,27 @@
 
 namespace driscord::media::detail {
     namespace {
+        using Clock = std::chrono::steady_clock;
+        using AllocateHost = CUresult(CUDAAPI*)(void**, size_t);
+        using FreeHost = CUresult(CUDAAPI*)(void*);
+
+        struct StageTiming {
+            Clock::duration total{};
+            Clock::duration maximum{};
+            uint64_t samples{};
+
+            void add(Clock::duration elapsed) {
+                total += elapsed;
+                maximum = std::max(maximum, elapsed);
+                ++samples;
+            }
+            double average_ms(uint64_t count) const {
+                return count ? std::chrono::duration<double, std::milli>(total).count() / count : 0;
+            }
+            double average_ms() const { return average_ms(samples); }
+            double maximum_ms() const { return std::chrono::duration<double, std::milli>(maximum).count(); }
+        };
+
         std::shared_ptr<void> open_library(const char* name) {
 #if defined(_WIN32)
             return {LoadLibraryExA(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32), [](void* handle) {
@@ -74,6 +95,8 @@ namespace driscord::media::detail {
             tcuCtxPopCurrent_v2* context_pop{};
             tcuCtxDestroy_v2* context_destroy{};
             tcuMemcpy2D_v2* copy{};
+            AllocateHost host_allocate{};
+            FreeHost host_free{};
             tcuvidGetDecoderCaps* caps{};
             tcuvidCreateVideoParser* parser_create{};
             tcuvidParseVideoData* parse{};
@@ -103,6 +126,8 @@ namespace driscord::media::detail {
             api->context_pop = symbol<tcuCtxPopCurrent_v2*>(api->cuda, "cuCtxPopCurrent_v2");
             api->context_destroy = symbol<tcuCtxDestroy_v2*>(api->cuda, "cuCtxDestroy_v2");
             api->copy = symbol<tcuMemcpy2D_v2*>(api->cuda, "cuMemcpy2D_v2");
+            api->host_allocate = symbol<AllocateHost>(api->cuda, "cuMemAllocHost_v2");
+            api->host_free = symbol<FreeHost>(api->cuda, "cuMemFreeHost");
             api->caps = symbol<tcuvidGetDecoderCaps*>(api->cuvid, "cuvidGetDecoderCaps");
             api->parser_create = symbol<tcuvidCreateVideoParser*>(api->cuvid, "cuvidCreateVideoParser");
             api->parse = symbol<tcuvidParseVideoData*>(api->cuvid, "cuvidParseVideoData");
@@ -184,14 +209,25 @@ namespace driscord::media::detail {
             return caps;
         }
 
-        bool supports(const CUVIDDECODECAPS& caps, int width = 0, int height = 0) {
-            if (!caps.bIsSupported || !(caps.nOutputFormatMask & (1u << cudaVideoSurfaceFormat_NV12)))
-                return false;
+        const char* capability_rejection(const CUVIDDECODECAPS& caps, int width = 0, int height = 0) {
+            if (!caps.bIsSupported)
+                return "hardware_support";
+            if (!(caps.nOutputFormatMask & (1u << cudaVideoSurfaceFormat_NV12)))
+                return "output_format";
             if (width == 0 && height == 0)
-                return true;
-            return width >= caps.nMinWidth && height >= caps.nMinHeight &&
-                   static_cast<unsigned>(width) <= caps.nMaxWidth && static_cast<unsigned>(height) <= caps.nMaxHeight &&
-                   static_cast<uint64_t>((width + 15) / 16) * ((height + 15) / 16) <= caps.nMaxMBCount;
+                return nullptr;
+            if (width < caps.nMinWidth || height < caps.nMinHeight)
+                return "min_dimensions";
+            if (static_cast<unsigned>(width) > caps.nMaxWidth || static_cast<unsigned>(height) > caps.nMaxHeight)
+                return "max_dimensions";
+            if (((static_cast<uint64_t>(width) + 15) / 16) * ((static_cast<uint64_t>(height) + 15) / 16) >
+                caps.nMaxMBCount)
+                return "macroblocks";
+            return nullptr;
+        }
+
+        bool supports(const CUVIDDECODECAPS& caps, int width = 0, int height = 0) {
+            return !capability_rejection(caps, width, height);
         }
 
         webrtc::ColorSpace colour_from_codes(uint8_t primaries, uint8_t transfer, uint8_t matrix, bool full_range) {
@@ -244,21 +280,54 @@ namespace driscord::media::detail {
                 Decoding,
                 Failed
             };
+            enum class HostState
+            {
+                Unprepared,
+                Ready,
+                Unavailable,
+                Failed
+            };
+            struct SequenceRejection {
+                const char* reason;
+                CUVIDEOFORMAT format;
+                CUVIDDECODECAPS caps;
+            };
+            struct Timings {
+                StageTiming picture;
+                StageTiming map;
+                StageTiming readback;
+                StageTiming output_allocation;
+                StageTiming output_copy;
+                StageTiming parse;
+                StageTiming callback;
+                StageTiming decode;
+                StageTiming total;
+                uint64_t output_frames{};
+                uint64_t sequence_changes{};
+                uint64_t pinned_frames{};
+                uint64_t pageable_frames{};
+            };
             static int CUDAAPI on_sequence(void* self, CUVIDEOFORMAT* format) {
                 auto& decoder = *static_cast<NvdecDecoder*>(self);
-                return decoder.guarded([&] { return decoder.sequence(*format); });
+                return decoder.parser_callback([&] { return decoder.sequence(*format); });
             }
             static int CUDAAPI on_picture(void* self, CUVIDPICPARAMS* picture) {
                 auto& decoder = *static_cast<NvdecDecoder*>(self);
-                return decoder.guarded([&] { return decoder.picture(*picture); });
+                return decoder.parser_callback([&] { return decoder.picture(*picture); });
             }
             static int CUDAAPI on_display(void* self, CUVIDPARSERDISPINFO* display) {
                 auto& decoder = *static_cast<NvdecDecoder*>(self);
-                return decoder.guarded([&] { return decoder.display(display); });
+                return decoder.parser_callback([&] { return decoder.display(display); });
             }
             int sequence(CUVIDEOFORMAT& format);
             int picture(CUVIDPICPARAMS& picture);
             int display(const CUVIDPARSERDISPINFO* display);
+            bool free_host_readback();
+            void prepare_host_readback();
+            void report_readback_warning();
+            void report_sequence_rejection();
+            int reject_sequence(const char* reason, const CUVIDEOFORMAT& format, const CUVIDDECODECAPS& caps);
+            void record_timings(Clock::time_point started, Clock::time_point decoded, uint64_t output_frames);
             int failed(const char* operation, std::optional<CUresult> status = std::nullopt) {
                 if (state_ != State::Failed) {
                     if (status)
@@ -271,12 +340,16 @@ namespace driscord::media::detail {
                 return 0;
             }
             template<class Callback>
-            int guarded(Callback&& callback) {
+            int parser_callback(Callback&& callback) {
+                const auto started = Clock::now();
+                int result;
                 try {
-                    return callback();
+                    result = callback();
                 } catch (...) {
-                    return failed("frame allocation");
+                    result = failed("frame allocation");
                 }
+                parser_callback_time_ += Clock::now() - started;
+                return result;
             }
             std::shared_ptr<NvdecApi> api_;
             const CUdevice device_;
@@ -293,9 +366,17 @@ namespace driscord::media::detail {
             unsigned int surfaces_ = 1;
             int64_t next_timestamp_{};
             State state_ = State::Unconfigured;
+            HostState host_state_ = HostState::Unprepared;
+            void* host_pixels_{};
+            size_t host_bytes_{};
+            std::optional<CUresult> host_error_;
+            bool host_warning_reported_ = false;
+            std::optional<SequenceRejection> rejected_sequence_;
             std::map<CUvideotimestamp, Metadata> pending_;
             std::vector<webrtc::VideoFrame> ready_;
-            std::vector<uint8_t> nv12_;
+            Timings timings_;
+            std::optional<Clock::time_point> timings_started_;
+            Clock::duration parser_callback_time_{};
         };
 
         bool NvdecDecoder::Configure(const Settings& settings) {
@@ -337,6 +418,7 @@ namespace driscord::media::detail {
                 {
                     CurrentContext current(*api_, context_);
                     if (current) {
+                        free_host_readback();
                         if (parser_)
                             api_->parser_destroy(std::exchange(parser_, nullptr));
                         if (decoder_)
@@ -347,33 +429,131 @@ namespace driscord::media::detail {
                 }
                 api_->context_destroy(std::exchange(context_, nullptr));
             }
+            report_readback_warning();
             parser_ = nullptr;
             decoder_ = nullptr;
             pending_.clear();
             ready_.clear();
-            nv12_.clear();
             av1_colour_.reset();
             format_ = {};
             width_ = 0;
             height_ = 0;
             surfaces_ = 1;
             state_ = State::Unconfigured;
+            if (!host_pixels_) {
+                host_state_ = HostState::Unprepared;
+                host_error_.reset();
+            }
+            rejected_sequence_.reset();
+            timings_ = {};
+            timings_started_.reset();
+            parser_callback_time_ = {};
             return WEBRTC_VIDEO_CODEC_OK;
         }
 
+        bool NvdecDecoder::free_host_readback() {
+            if (host_pixels_) {
+                const auto status = api_->host_free(host_pixels_);
+                if (status != CUDA_SUCCESS) {
+                    host_state_ = HostState::Unavailable;
+                    host_error_ = status;
+                    return false;
+                }
+                host_pixels_ = nullptr;
+                host_bytes_ = 0;
+            }
+            if (host_state_ != HostState::Unavailable)
+                host_state_ = HostState::Unprepared;
+            return true;
+        }
+
+        void NvdecDecoder::prepare_host_readback() {
+            if (host_state_ != HostState::Unprepared)
+                return;
+            if (!api_->host_allocate || !api_->host_free) {
+                host_state_ = HostState::Unavailable;
+                return;
+            }
+            const size_t rows = static_cast<size_t>(height_) + height_ / 2;
+            if (static_cast<size_t>(width_) > std::numeric_limits<size_t>::max() / rows) {
+                host_state_ = HostState::Failed;
+                host_error_ = CUDA_ERROR_UNKNOWN;
+                return;
+            }
+            const size_t bytes = static_cast<size_t>(width_) * rows;
+            void* pixels{};
+            const auto status = api_->host_allocate(&pixels, bytes);
+            if (status != CUDA_SUCCESS || !pixels) {
+                host_state_ = HostState::Failed;
+                host_error_ = status == CUDA_SUCCESS ? CUDA_ERROR_UNKNOWN : status;
+                return;
+            }
+            host_pixels_ = pixels;
+            host_bytes_ = bytes;
+            host_state_ = HostState::Ready;
+        }
+
+        void NvdecDecoder::report_readback_warning() {
+            if (host_warning_reported_ || (!host_error_ && host_state_ != HostState::Unavailable))
+                return;
+            if (host_error_)
+                LOG_WARNING() << "NVDEC pinned readback unavailable: " << static_cast<int>(*host_error_)
+                              << "; continuing hardware decoding with pageable memory";
+            else
+                LOG_WARNING() << "NVDEC pinned readback functions unavailable; continuing hardware decoding with "
+                                 "pageable memory";
+            host_warning_reported_ = true;
+        }
+
+        int
+        NvdecDecoder::reject_sequence(const char* reason, const CUVIDEOFORMAT& format, const CUVIDDECODECAPS& caps) {
+            if (!rejected_sequence_)
+                rejected_sequence_ = SequenceRejection{reason, format, caps};
+            return failed("unsupported sequence");
+        }
+
+        void NvdecDecoder::report_sequence_rejection() {
+            if (!rejected_sequence_)
+                return;
+            const auto rejected = std::exchange(rejected_sequence_, std::nullopt);
+            const auto& format = rejected->format;
+            const auto& caps = rejected->caps;
+            LOG_WARNING() << "NVDEC sequence rejected reason=" << rejected->reason
+                          << " selected_codec=" << static_cast<int>(codec_)
+                          << " codec=" << static_cast<int>(format.codec)
+                          << " chroma=" << static_cast<int>(format.chroma_format)
+                          << " luma_depth=" << static_cast<int>(format.bit_depth_luma_minus8) + 8
+                          << " chroma_depth=" << static_cast<int>(format.bit_depth_chroma_minus8) + 8
+                          << " progressive=" << static_cast<int>(format.progressive_sequence)
+                          << " coded=" << format.coded_width << "x" << format.coded_height
+                          << " display=" << format.display_area.left << "," << format.display_area.top << ","
+                          << format.display_area.right << "," << format.display_area.bottom
+                          << " caps_supported=" << static_cast<int>(caps.bIsSupported)
+                          << " caps_output_mask=" << caps.nOutputFormatMask << " caps_min=" << caps.nMinWidth << "x"
+                          << caps.nMinHeight << " caps_max=" << caps.nMaxWidth << "x" << caps.nMaxHeight
+                          << " caps_max_macroblocks=" << caps.nMaxMBCount;
+        }
+
         int NvdecDecoder::sequence(CUVIDEOFORMAT& format) {
-            if (format.codec != codec_ || format.chroma_format != cudaVideoChromaFormat_420 ||
-                format.bit_depth_luma_minus8 || format.bit_depth_chroma_minus8 || !format.progressive_sequence ||
-                !supports(decoder_caps(*api_, codec_),
-                          static_cast<int>(format.coded_width),
-                          static_cast<int>(format.coded_height)))
-                return failed("unsupported sequence");
+            const auto caps = decoder_caps(*api_, codec_);
+            if (format.codec != codec_)
+                return reject_sequence("codec", format, caps);
+            if (format.chroma_format != cudaVideoChromaFormat_420)
+                return reject_sequence("chroma", format, caps);
+            if (format.bit_depth_luma_minus8 || format.bit_depth_chroma_minus8)
+                return reject_sequence("bit_depth", format, caps);
+            if (!format.progressive_sequence)
+                return reject_sequence("progressive", format, caps);
+            if (const auto reason = capability_rejection(caps,
+                                                         static_cast<int>(format.coded_width),
+                                                         static_cast<int>(format.coded_height)))
+                return reject_sequence(reason, format, caps);
             width_ = format.display_area.right - format.display_area.left;
             height_ = format.display_area.bottom - format.display_area.top;
             if (width_ <= 0 || height_ <= 0 || width_ % 2 || height_ % 2 || format.display_area.left < 0 ||
                 format.display_area.top < 0 || static_cast<unsigned>(format.display_area.right) > format.coded_width ||
                 static_cast<unsigned>(format.display_area.bottom) > format.coded_height)
-                return failed("unsupported display area");
+                return reject_sequence("display_area", format, caps);
             const auto& signal = format.video_signal_description;
             colour_ = colour_from_codes(signal.color_primaries,
                                         signal.transfer_characteristics,
@@ -386,6 +566,7 @@ namespace driscord::media::detail {
                 format_.display_area.right == format.display_area.right &&
                 format_.display_area.bottom == format.display_area.bottom && surfaces_ == surfaces)
                 return static_cast<int>(surfaces_);
+            free_host_readback();
             if (decoder_)
                 api_->decoder_destroy(std::exchange(decoder_, nullptr));
             surfaces_ = surfaces;
@@ -411,14 +592,17 @@ namespace driscord::media::detail {
             if (status != CUDA_SUCCESS)
                 return failed("decoder creation", status);
             format_ = format;
-            nv12_.resize(static_cast<size_t>(width_) * height_ * 3 / 2);
+            prepare_host_readback();
+            ++timings_.sequence_changes;
             return static_cast<int>(surfaces_);
         }
 
         int NvdecDecoder::picture(CUVIDPICPARAMS& picture) {
             if (!decoder_)
                 return failed("missing sequence");
+            const auto started = Clock::now();
             const auto status = api_->decode(decoder_, &picture);
+            timings_.picture.add(Clock::now() - started);
             return status == CUDA_SUCCESS ? 1 : failed("picture decoding", status);
         }
 
@@ -432,9 +616,14 @@ namespace driscord::media::detail {
             process.progressive_frame = display->progressive_frame;
             process.top_field_first = display->top_field_first;
             process.unpaired_field = display->repeat_first_field < 0;
+            const auto allocation_started = Clock::now();
+            auto nv12 = webrtc::NV12Buffer::Create(width_, height_);
+            timings_.output_allocation.add(Clock::now() - allocation_started);
             unsigned long long device_pixels{};
             unsigned int pitch{};
+            const auto map_started = Clock::now();
             auto status = api_->map(decoder_, display->picture_index, &device_pixels, &pitch, &process);
+            timings_.map.add(Clock::now() - map_started);
             if (status != CUDA_SUCCESS)
                 return failed("frame mapping", status);
             CUDA_MEMCPY2D copy{};
@@ -442,31 +631,55 @@ namespace driscord::media::detail {
             copy.srcDevice = static_cast<CUdeviceptr>(device_pixels);
             copy.srcPitch = pitch;
             copy.dstMemoryType = CU_MEMORYTYPE_HOST;
-            copy.dstHost = nv12_.data();
-            copy.dstPitch = width_;
+            copy.dstHost = nv12->MutableDataY();
+            copy.dstPitch = nv12->StrideY();
             copy.WidthInBytes = width_;
-            copy.Height = height_ * 3 / 2;
+            const bool contiguous =
+                nv12->StrideUV() == nv12->StrideY() &&
+                nv12->MutableDataUV() == nv12->MutableDataY() + static_cast<size_t>(nv12->StrideY()) * height_;
+            const bool pinned = host_state_ == HostState::Ready;
+            if (pinned) {
+                copy.dstHost = host_pixels_;
+                copy.dstPitch = width_;
+            }
+            copy.Height = pinned || contiguous ? height_ * 3 / 2 : height_;
+            const auto copy_started = Clock::now();
             status = api_->copy(&copy);
+            if (status == CUDA_SUCCESS && !pinned && !contiguous) {
+                copy.srcDevice += static_cast<size_t>(pitch) * height_;
+                copy.dstHost = nv12->MutableDataUV();
+                copy.dstPitch = nv12->StrideUV();
+                copy.Height = height_ / 2;
+                status = api_->copy(&copy);
+            }
             const auto unmapped = api_->unmap(decoder_, device_pixels);
+            timings_.readback.add(Clock::now() - copy_started);
             if (status != CUDA_SUCCESS || unmapped != CUDA_SUCCESS)
                 return failed("frame readback", status != CUDA_SUCCESS ? status : unmapped);
-            auto i420 = webrtc::I420Buffer::Create(width_, height_);
-            if (libyuv::NV12ToI420(nv12_.data(),
-                                   width_,
-                                   nv12_.data() + static_cast<size_t>(width_) * height_,
-                                   width_,
-                                   i420->MutableDataY(),
-                                   i420->StrideY(),
-                                   i420->MutableDataU(),
-                                   i420->StrideU(),
-                                   i420->MutableDataV(),
-                                   i420->StrideV(),
-                                   width_,
-                                   height_) != 0)
-                return failed("NV12 conversion");
+            if (pinned) {
+                const auto output_copy_started = Clock::now();
+                const auto* host = static_cast<const uint8_t*>(host_pixels_);
+                if (contiguous && nv12->StrideY() == width_)
+                    std::memcpy(nv12->MutableDataY(), host, host_bytes_);
+                else {
+                    for (int y = 0; y < height_; ++y)
+                        std::memcpy(nv12->MutableDataY() + static_cast<size_t>(y) * nv12->StrideY(),
+                                    host + static_cast<size_t>(y) * width_,
+                                    width_);
+                    host += static_cast<size_t>(width_) * height_;
+                    for (int y = 0; y < height_ / 2; ++y)
+                        std::memcpy(nv12->MutableDataUV() + static_cast<size_t>(y) * nv12->StrideUV(),
+                                    host + static_cast<size_t>(y) * width_,
+                                    width_);
+                }
+                timings_.output_copy.add(Clock::now() - output_copy_started);
+                ++timings_.pinned_frames;
+            } else {
+                ++timings_.pageable_frames;
+            }
             const auto& stamp = metadata->second;
             auto frame = webrtc::VideoFrame::Builder()
-                             .set_video_frame_buffer(i420)
+                             .set_video_frame_buffer(nv12)
                              .set_rtp_timestamp(stamp.rtp_timestamp)
                              .set_ntp_time_ms(stamp.ntp_time_ms)
                              .set_color_space(stamp.colour.value_or(colour_))
@@ -490,7 +703,9 @@ namespace driscord::media::detail {
                 failed("parser output queue");
                 return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
             }
-            const auto started = std::chrono::steady_clock::now();
+            const auto started = Clock::now();
+            if (!timings_started_)
+                timings_started_ = started;
             if (codec_ == cudaVideoCodec_AV1 && image.IsKey()) {
                 if (const auto colour = av1_sequence_colour(image))
                     av1_colour_ = colour;
@@ -509,21 +724,73 @@ namespace driscord::media::detail {
                 CurrentContext current(*api_, context_);
                 if (!current)
                     failed("CUDA context");
-                else if (const auto status = api_->parse(parser_, &packet); status != CUDA_SUCCESS)
-                    failed("bitstream parsing", status);
+                else {
+                    parser_callback_time_ = {};
+                    const auto parse_started = Clock::now();
+                    const auto status = api_->parse(parser_, &packet);
+                    timings_.parse.add(
+                        std::max(Clock::duration{}, Clock::now() - parse_started - parser_callback_time_));
+                    if (status != CUDA_SUCCESS)
+                        failed("bitstream parsing", status);
+                }
             }
+            report_readback_warning();
+            report_sequence_rejection();
             if (state_ == State::Failed) {
                 ready_.clear();
+                record_timings(started, Clock::now(), 0);
                 return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
             }
             auto ready = std::exchange(ready_, {});
-            const auto elapsed =
-                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started)
-                    .count();
+            const auto decoded = Clock::now();
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(decoded - started).count();
             const auto per_frame =
                 static_cast<int32_t>(std::min<int64_t>(elapsed / std::max<size_t>(1, ready.size()), INT32_MAX));
-            for (auto& frame : ready) callback_->Decoded(frame, std::optional<int32_t>(per_frame), std::nullopt);
+            for (auto& frame : ready) {
+                const auto callback_started = Clock::now();
+                callback_->Decoded(frame, std::optional<int32_t>(per_frame), std::nullopt);
+                timings_.callback.add(Clock::now() - callback_started);
+            }
+            record_timings(started, decoded, ready.size());
             return ready.empty() ? WEBRTC_VIDEO_CODEC_NO_OUTPUT : WEBRTC_VIDEO_CODEC_OK;
+        }
+
+        void
+        NvdecDecoder::record_timings(Clock::time_point started, Clock::time_point decoded, uint64_t output_frames) {
+            const auto now = Clock::now();
+            timings_.decode.add(decoded - started);
+            timings_.total.add(now - started);
+            timings_.output_frames += output_frames;
+            if (!timings_started_ || now - *timings_started_ < livekit_config::kStatsInterval)
+                return;
+            const auto seconds = std::chrono::duration<double>(now - *timings_started_).count();
+            LOG_INFO() << "NVDEC stages codec=" << (codec_ == cudaVideoCodec_AV1 ? "AV1" : "H264")
+                       << " input=" << format_.coded_width << "x" << format_.coded_height << " output=" << width_ << "x"
+                       << height_ << " interval_s=" << seconds << " calls=" << timings_.total.samples
+                       << " output_frames=" << timings_.output_frames
+                       << " output_fps=" << timings_.output_frames / seconds
+                       << " sequence_changes=" << timings_.sequence_changes
+                       << " decode_ms_per_frame=" << timings_.decode.average_ms(timings_.output_frames)
+                       << " decode_ms_max=" << timings_.decode.maximum_ms()
+                       << " total_ms_per_frame=" << timings_.total.average_ms(timings_.output_frames)
+                       << " total_ms_max=" << timings_.total.maximum_ms()
+                       << " picture_ms_avg=" << timings_.picture.average_ms()
+                       << " picture_ms_max=" << timings_.picture.maximum_ms()
+                       << " map_ms_avg=" << timings_.map.average_ms() << " map_ms_max=" << timings_.map.maximum_ms()
+                       << " readback_ms_avg=" << timings_.readback.average_ms()
+                       << " readback_ms_max=" << timings_.readback.maximum_ms()
+                       << " pinned_readback=" << (host_state_ == HostState::Ready)
+                       << " pinned_frames=" << timings_.pinned_frames << " pageable_frames=" << timings_.pageable_frames
+                       << " output_allocation_ms_avg=" << timings_.output_allocation.average_ms()
+                       << " output_allocation_ms_max=" << timings_.output_allocation.maximum_ms()
+                       << " output_copy_ms_avg=" << timings_.output_copy.average_ms()
+                       << " output_copy_ms_max=" << timings_.output_copy.maximum_ms()
+                       << " parse_ms_avg=" << timings_.parse.average_ms()
+                       << " parse_ms_max=" << timings_.parse.maximum_ms()
+                       << " callback_ms_avg=" << timings_.callback.average_ms()
+                       << " callback_ms_max=" << timings_.callback.maximum_ms();
+            timings_ = {};
+            timings_started_ = now;
         }
     } // namespace
 

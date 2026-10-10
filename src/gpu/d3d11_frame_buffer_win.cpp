@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <format>
 #include <map>
@@ -32,6 +33,25 @@ namespace driscord::media::detail {
         std::unexpected<HRESULT> failed(HRESULT status) { return std::unexpected(status); }
 
         std::string hex(HRESULT status) { return std::format("0x{:08X}", static_cast<unsigned long>(status)); }
+
+        uint64_t next_pool_revision() {
+            static std::atomic<uint64_t> revision{0};
+            return revision.fetch_add(1, std::memory_order_relaxed) + 1;
+        }
+
+        std::expected<ComPtr<ID3D11Texture2D>, HRESULT>
+        create_encoder_texture(ID3D11Device& device, int width, int height) {
+            constexpr std::array<UINT, 2> binds{D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                                                D3D11_BIND_RENDER_TARGET};
+            for (const UINT bind : binds) {
+                auto texture = create_nv12_texture(device, width, height, D3D11_USAGE_DEFAULT, bind, 0);
+                if (texture)
+                    return texture;
+                if (bind == binds.back())
+                    return failed(texture.error());
+            }
+            return failed(E_FAIL);
+        }
 
         void set_colour_spaces(ID3D11VideoContext& context, ID3D11VideoProcessor& processor) {
             ComPtr<ID3D11VideoContext1> context1;
@@ -192,8 +212,31 @@ namespace driscord::media::detail {
         return {};
     }
 
+    struct D3d11Slot::Nv12Cache {
+        struct Entry {
+            explicit Entry(const std::shared_ptr<D3dDevice>& d3d)
+                : converter(d3d) {}
+
+            TextureView view;
+            ComPtr<ID3D11Texture2D> texture;
+            uint64_t allocation_revision = 0;
+            uint64_t converted_epoch = 0;
+            D3d11Converter converter;
+        };
+
+        std::atomic<uint64_t> epoch{0};
+        std::mutex mutex;
+        std::array<std::unique_ptr<Entry>, kEncoderConversionViews> entries;
+    };
+
+    D3d11Slot::D3d11Slot()
+        : nv12_(std::make_unique<Nv12Cache>()) {}
+
+    D3d11Slot::~D3d11Slot() = default;
+
     D3d11TexturePool::D3d11TexturePool(std::shared_ptr<D3dDevice> d3d, int width, int height)
         : d3d_(std::move(d3d))
+        , revision_(next_pool_revision())
         , width_(width)
         , height_(height)
         , readback_(d3d_) {
@@ -203,7 +246,7 @@ namespace driscord::media::detail {
     const std::shared_ptr<D3dDevice>& D3d11TexturePool::d3d() const { return d3d_; }
 
     std::expected<void, HRESULT> D3d11TexturePool::create_slots(size_t count) {
-        if (count > kCaptureTextureSlots)
+        if (count > kCaptureTextureSlots - slots_.size())
             return failed(E_INVALIDARG);
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = static_cast<UINT>(width_);
@@ -216,6 +259,7 @@ namespace driscord::media::detail {
         desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         for (size_t i = 0; i < count; ++i) {
             auto slot = std::make_shared<D3d11Slot>();
+            slot->index_ = slots_.size();
             const HRESULT status = d3d_->device->CreateTexture2D(&desc, nullptr, &slot->texture);
             if (FAILED(status))
                 return failed(status);
@@ -231,7 +275,63 @@ namespace driscord::media::detail {
         if (!index)
             return nullptr;
         cursor_ = (*index + 1) % slots_.size();
-        return slots_[*index];
+        auto& slot = slots_[*index];
+        // The pool is the sole slot owner here. No conversion can still be using
+        // the slot, so acquire never locks the cache while capture owns D3D locks.
+        if (slot->nv12_->epoch.fetch_add(1, std::memory_order_relaxed) + 1 == 0)
+            slot->nv12_->epoch.fetch_add(1, std::memory_order_relaxed);
+        return slot;
+    }
+
+    std::expected<std::optional<D3d11SharedNv12>, HRESULT>
+    D3d11TexturePool::shared_nv12(const std::shared_ptr<D3d11Slot>& slot, const TextureView& view) {
+        if (!slot || slot->index_ >= slots_.size() || slots_[slot->index_] != slot || view.width <= 0 ||
+            view.height <= 0 || view.source.x < 0 || view.source.y < 0 || view.source.width <= 0 ||
+            view.source.height <= 0 || view.source.width > width_ || view.source.height > height_ ||
+            view.source.x > width_ - view.source.width || view.source.y > height_ - view.source.height)
+            return failed(E_INVALIDARG);
+
+        auto& cache = *slot->nv12_;
+        std::scoped_lock lock(cache.mutex);
+        const uint64_t epoch = cache.epoch.load(std::memory_order_relaxed);
+        if (epoch == 0)
+            return failed(E_INVALIDARG);
+        std::unique_ptr<D3d11Slot::Nv12Cache::Entry>* selected = nullptr;
+        for (auto& entry : cache.entries) {
+            if (entry && entry->view == view) {
+                selected = &entry;
+                break;
+            }
+        }
+        if (!selected) {
+            for (auto& entry : cache.entries) {
+                if (!entry || entry->converted_epoch != epoch) {
+                    selected = &entry;
+                    break;
+                }
+            }
+        }
+        if (!selected)
+            return std::nullopt;
+        if (!*selected)
+            *selected = std::make_unique<D3d11Slot::Nv12Cache::Entry>(d3d_);
+        auto& entry = **selected;
+        if (entry.converted_epoch != epoch || entry.view != view) {
+            if (!entry.texture || entry.view.width != view.width || entry.view.height != view.height) {
+                auto texture = create_encoder_texture(*d3d_->device.Get(), view.width, view.height);
+                if (!texture)
+                    return failed(texture.error());
+                entry.texture = std::move(*texture);
+                ++entry.allocation_revision;
+            }
+            entry.converted_epoch = 0;
+            entry.view = view;
+            if (auto converted = entry.converter.convert(*slot->texture.Get(), view, *entry.texture.Get()); !converted)
+                return failed(converted.error());
+            context_->Flush();
+            entry.converted_epoch = epoch;
+        }
+        return D3d11SharedNv12{revision_, slot->index_, entry.allocation_revision, entry.texture, slot};
     }
 
     std::expected<void, HRESULT> D3d11TexturePool::prepare_readback(int width, int height) {
@@ -373,6 +473,12 @@ namespace driscord::media::detail {
 
     ID3D11Device* D3d11FrameBuffer::device() const { return pool_->d3d()->device.Get(); }
 
+    uint64_t D3d11FrameBuffer::pool_revision() const { return pool_->revision_; }
+
+    std::expected<std::optional<D3d11SharedNv12>, HRESULT> D3d11FrameBuffer::shared_nv12() const {
+        return pool_->shared_nv12(slot_, view_);
+    }
+
     std::string D3d11FrameBuffer::storage_representation() const { return std::string(kStorage); }
 
     webrtc::scoped_refptr<webrtc::I420BufferInterface> D3d11FrameBuffer::ToI420() {
@@ -401,16 +507,9 @@ namespace driscord::media::detail {
     }
 
     std::expected<void, HRESULT> D3d11EncoderInput::create() {
-        constexpr std::array<UINT, 2> binds{D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
-                                            D3D11_BIND_RENDER_TARGET};
         ring_.clear();
         for (size_t i = 0; i < kEncoderTextureRing; ++i) {
-            std::expected<ComPtr<ID3D11Texture2D>, HRESULT> texture = failed(E_FAIL);
-            for (const UINT bind : binds) {
-                texture = create_nv12_texture(*d3d_->device.Get(), width_, height_, D3D11_USAGE_DEFAULT, bind, 0);
-                if (texture)
-                    break;
-            }
+            auto texture = create_encoder_texture(*d3d_->device.Get(), width_, height_);
             if (!texture)
                 return failed(texture.error());
             ring_.push_back(std::move(*texture));
