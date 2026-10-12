@@ -16,6 +16,9 @@ namespace driscord::media::detail {
     struct HardwareDevice;
     class DecodeResolutionLimit;
 
+    // nv-codec-headers exposes only a subset of CUresult, omitting this CUDA code.
+    inline constexpr CUresult kCudaErrorNotSupported = static_cast<CUresult>(801);
+
     struct NvdecApi {
         using AllocateHost = CUresult(CUDAAPI*)(void**, size_t);
         using FreeHost = CUresult(CUDAAPI*)(void*);
@@ -41,6 +44,7 @@ namespace driscord::media::detail {
         tcuvidDestroyDecoder* decoder_destroy{};
         tcuvidReconfigureDecoder* decoder_reconfigure{};
         tcuvidDecodePicture* decode{};
+        tcuvidGetDecodeStatus* decode_status{};
         tcuvidMapVideoFrame64* map{};
         tcuvidUnmapVideoFrame64* unmap{};
     };

@@ -149,6 +149,7 @@ namespace driscord::media::detail {
             api->decoder_destroy = symbol<tcuvidDestroyDecoder*>(api->cuvid, "cuvidDestroyDecoder");
             api->decoder_reconfigure = symbol<tcuvidReconfigureDecoder*>(api->cuvid, "cuvidReconfigureDecoder");
             api->decode = symbol<tcuvidDecodePicture*>(api->cuvid, "cuvidDecodePicture");
+            api->decode_status = symbol<tcuvidGetDecodeStatus*>(api->cuvid, "cuvidGetDecodeStatus");
             api->map = symbol<tcuvidMapVideoFrame64*>(api->cuvid, "cuvidMapVideoFrame64");
             api->unmap = symbol<tcuvidUnmapVideoFrame64*>(api->cuvid, "cuvidUnmapVideoFrame64");
             if (!api->init || !api->device_count || !api->device_get || !api->context_create || !api->context_push ||
@@ -351,6 +352,7 @@ namespace driscord::media::detail {
             int sequence(CUVIDEOFORMAT& format);
             int picture(CUVIDPICPARAMS& picture);
             int display(const CUVIDPARSERDISPINFO* display);
+            bool frame_decoded(const CUVIDPARSERDISPINFO& display, uint32_t rtp_timestamp);
             void update_output_resolution();
             bool free_host_readback();
             void prepare_host_readback();
@@ -397,7 +399,9 @@ namespace driscord::media::detail {
             std::optional<webrtc::Resolution> rejected_output_;
             unsigned int surfaces_ = 1;
             int64_t next_timestamp_{};
+            int64_t first_valid_timestamp_{};
             State state_ = State::Unconfigured;
+            bool decode_status_enabled_ = true;
             HostState host_state_ = HostState::Unprepared;
             void* host_pixels_{};
             size_t host_bytes_{};
@@ -472,7 +476,9 @@ namespace driscord::media::detail {
             height_ = 0;
             rejected_output_.reset();
             surfaces_ = 1;
+            first_valid_timestamp_ = 0;
             state_ = State::Unconfigured;
+            decode_status_enabled_ = true;
             if (!host_pixels_) {
                 host_state_ = HostState::Unprepared;
                 host_error_.reset();
@@ -674,6 +680,8 @@ namespace driscord::media::detail {
         }
 
         int NvdecDecoder::picture(CUVIDPICPARAMS& picture) {
+            if (state_ == State::AwaitingKeyframe)
+                return 1;
             if (!decoder_)
                 return failed("missing sequence");
             // Reconfigure before decoding: H.264 may invalidate the current
@@ -685,8 +693,52 @@ namespace driscord::media::detail {
             return status == CUDA_SUCCESS ? 1 : failed("picture decoding", status);
         }
 
+        bool NvdecDecoder::frame_decoded(const CUVIDPARSERDISPINFO& display, uint32_t rtp_timestamp) {
+            // The status API supports H.264, HEVC and JPEG, but not AV1.
+            if (codec_ != cudaVideoCodec_H264 || !decode_status_enabled_)
+                return true;
+            if (!api_->decode_status) {
+                decode_status_enabled_ = false;
+                LOG_WARNING() << "NVDEC decode status API unavailable; continuing hardware decoding without frame "
+                                 "status checks";
+                return true;
+            }
+            CUVIDGETDECODESTATUS decoded{};
+            const auto status = api_->decode_status(decoder_, display.picture_index, &decoded);
+            if (status == kCudaErrorNotSupported) {
+                decode_status_enabled_ = false;
+                LOG_WARNING() << "NVDEC decode status unsupported; continuing hardware decoding without frame "
+                                 "status checks";
+                return true;
+            }
+            if (status != CUDA_SUCCESS) {
+                failed("decode status query", status);
+                return false;
+            }
+            if (decoded.decodeStatus == cuvidDecodeStatus_Success)
+                return true;
+            const bool corrupted = decoded.decodeStatus == cuvidDecodeStatus_Error ||
+                                   decoded.decodeStatus == cuvidDecodeStatus_Error_Concealed;
+            LOG_WARNING() << "NVDEC frame rejected codec=H264 status=" << static_cast<int>(decoded.decodeStatus)
+                          << " picture_index=" << display.picture_index << " rtp_timestamp=" << rtp_timestamp;
+            if (corrupted) {
+                first_valid_timestamp_ = next_timestamp_ + 1;
+                state_ = State::AwaitingKeyframe;
+            } else
+                failed("incomplete decode status");
+            return false;
+        }
+
         int NvdecDecoder::display(const CUVIDPARSERDISPINFO* display) {
             if (!display)
+                return 1;
+            // A recovery keyframe can flush older pictures from the parser's DPB.
+            // They belong to the rejected sequence and must not reach the renderer.
+            if (display->timestamp < first_valid_timestamp_) {
+                pending_.erase(display->timestamp);
+                return 1;
+            }
+            if (state_ == State::AwaitingKeyframe)
                 return 1;
             const auto metadata = pending_.find(display->timestamp);
             if (!decoder_ || metadata == pending_.end())
@@ -705,6 +757,14 @@ namespace driscord::media::detail {
             timings_.map.add(Clock::now() - map_started);
             if (status != CUDA_SUCCESS)
                 return failed("frame mapping", status);
+            // Mapping waits for decode completion. Query the picture's final status
+            // before copying any pixels or publishing an apparently successful frame.
+            if (!frame_decoded(*display, metadata->second.rtp_timestamp)) {
+                status = api_->unmap(decoder_, device_pixels);
+                if (status != CUDA_SUCCESS)
+                    return failed("frame unmapping", status);
+                return state_ == State::Failed ? 0 : 1;
+            }
             CUDA_MEMCPY2D copy{};
             copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
             copy.srcDevice = static_cast<CUdeviceptr>(device_pixels);
@@ -821,6 +881,14 @@ namespace driscord::media::detail {
                 ready_.clear();
                 record_timings(started, Clock::now(), 0);
                 return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+            }
+            if (state_ == State::AwaitingKeyframe) {
+                // Keep corruption out of the callback, including other pictures
+                // produced by this packet. A decoder error asks WebRTC for a keyframe.
+                ready_.clear();
+                pending_.clear();
+                record_timings(started, Clock::now(), 0);
+                return WEBRTC_VIDEO_CODEC_ERROR;
             }
             auto ready = std::exchange(ready_, {});
             const auto decoded = Clock::now();
