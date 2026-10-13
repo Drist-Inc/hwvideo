@@ -1,17 +1,13 @@
 #include "media/video/codecs/mf_encoder_win.hpp"
 #include "media/media_config.hpp"
 #include "media/video/codecs/h264_bitstream.hpp"
-#include "media/video/codecs/hardware_encoding.hpp"
-#include "media/video/codecs/nvenc_api.hpp"
+#include "media/video/codecs/hardware_adapter_win.hpp"
+#include "media/video/codecs/hardware_encoder.hpp"
 #include "media/video/gpu/d3d11_device_win.hpp"
 #include "media/video/gpu/d3d11_frame_buffer_win.hpp"
 
 #include "api/video/i420_buffer.h"
-#include "api/video_codecs/h264_profile_level_id.h"
-#include "common_video/h264/h264_bitstream_parser.h"
 #include "common_video/h264/h264_common.h"
-#include "modules/video_coding/include/video_codec_interface.h"
-#include "modules/video_coding/include/video_error_codes.h"
 #include "rtc_base/logging.h"
 #include "third_party/libyuv/include/libyuv/convert.h"
 
@@ -46,33 +42,16 @@ namespace driscord::media::detail {
         constexpr UINT32 kUnboundedGop = 0x7FFFFFFF;
         constexpr DWORD kMinimumOutputBuffer = 1 << 20;
 
-        struct MfError {
-            std::string operation;
-            HRESULT status;
-        };
-
-        struct Encoded {
-            webrtc::scoped_refptr<webrtc::EncodedImageBuffer> data;
-            bool key;
-        };
-
-        struct OpenParams {
-            bool main_profile;
-            int width;
-            int height;
-            uint32_t bitrate;
-            double fps;
-            bool textures;
-        };
-
-        std::unexpected<MfError> failure(const char* operation, HRESULT status) {
-            return std::unexpected(MfError{operation, status});
-        }
-
         bool device_fault(HRESULT status) {
             return status != E_OUTOFMEMORY && status != E_INVALIDARG && status != MF_E_INVALIDMEDIATYPE &&
                    status != MF_E_UNSUPPORTED_FORMAT && status != MF_E_UNSUPPORTED_RATE &&
                    status != MF_E_UNSUPPORTED_D3D_TYPE;
+        }
+
+        std::unexpected<EncoderFault> failure(const char* operation, HRESULT status) {
+            std::ostringstream message;
+            message << operation << " (0x" << std::hex << static_cast<uint32_t>(status) << ")";
+            return std::unexpected(EncoderFault{message.str(), device_fault(status)});
         }
 
         HRESULT set_uint32(ICodecAPI& api, const GUID& key, UINT32 value) {
@@ -108,12 +87,7 @@ namespace driscord::media::detail {
             });
         }
 
-        bool main_profile(const webrtc::SdpVideoFormat& format) {
-            const auto id = webrtc::ParseSdpForH264ProfileLevelId(format.parameters);
-            return id && id->profile == webrtc::H264Profile::kProfileMain;
-        }
-
-        HRESULT describe_video(IMFMediaType& type, const GUID& subtype, const OpenParams& params) {
+        HRESULT describe_video(IMFMediaType& type, const GUID& subtype, const EncoderSettings& params) {
             type.SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
             type.SetGUID(MF_MT_SUBTYPE, subtype);
             MFSetAttributeSize(&type, MF_MT_FRAME_SIZE, params.width, params.height);
@@ -126,27 +100,36 @@ namespace driscord::media::detail {
             return type.SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
         }
 
-        class Core final {
+        class MfBackend final : public EncoderBackend {
         public:
-            explicit Core(std::shared_ptr<D3dDevice> d3d);
-            ~Core();
-            Core(const Core&) = delete;
-            Core& operator=(const Core&) = delete;
-            std::expected<void, MfError> open(const OpenParams& params);
-            std::expected<void, MfError> set_bitrate(uint32_t bitrate);
-            std::expected<Encoded, MfError> encode(const webrtc::I420BufferInterface& i420, bool force_key);
-            std::expected<Encoded, MfError> encode_texture(const D3d11FrameBuffer& frame, bool force_key);
-            void shutdown();
+            MfBackend(std::shared_ptr<D3dDevice> d3d, std::string mft_name);
+            ~MfBackend() override;
+            MfBackend(const MfBackend&) = delete;
+            MfBackend& operator=(const MfBackend&) = delete;
+            bool native_input(const webrtc::VideoFrameBuffer& buffer) const override;
+            std::expected<void, EncoderFault> open(const EncoderSettings& params) override;
+            std::expected<EncodedFrame, EncoderFault>
+            encode(const webrtc::VideoFrameBuffer& buffer, uint32_t rtp_timestamp, bool key) override;
+            std::expected<RateChange, EncoderFault> set_rates(uint32_t bitrate, double fps) override;
+            void close() override;
+            std::string name() const override;
+            bool trusted_rate_control() const override;
 
         private:
-            std::expected<Encoded, MfError> encode_sample(IMFSample& sample, bool force_key);
-            std::expected<ComPtr<IMFSample>, MfError> make_sample(ID3D11Texture2D& texture);
-            std::expected<void, MfError> create_textures(int width, int height);
-            std::expected<void, MfError> negotiate(const OpenParams& params);
-            std::expected<ComPtr<IMFSample>, MfError> upload(const webrtc::I420BufferInterface& i420);
-            std::expected<std::optional<Encoded>, MfError> take_output();
+            std::expected<EncodedFrame, EncoderFault> encode_i420(const webrtc::I420BufferInterface& i420,
+                                                                  bool force_key);
+            std::expected<EncodedFrame, EncoderFault> encode_texture(const D3d11FrameBuffer& frame, bool force_key);
+            std::expected<EncodedFrame, EncoderFault> encode_sample(IMFSample& sample, bool force_key);
+            std::expected<ComPtr<IMFSample>, EncoderFault> make_sample(ID3D11Texture2D& texture);
+            std::expected<void, EncoderFault> create_textures(int width, int height);
+            std::expected<void, EncoderFault> negotiate(const EncoderSettings& params);
+            std::expected<ComPtr<IMFSample>, EncoderFault> upload(const webrtc::I420BufferInterface& i420);
+            std::expected<std::optional<EncodedFrame>, EncoderFault> take_output();
 
             std::shared_ptr<D3dDevice> d3d_;
+            const std::string mft_name_;
+            bool native_{};
+            uint32_t bitrate_{};
             ComPtr<IMFActivate> activate_;
             ComPtr<IMFTransform> transform_;
             ComPtr<IMFMediaEventGenerator> events_;
@@ -166,11 +149,21 @@ namespace driscord::media::detail {
             int64_t frame_index_{};
         };
 
-        Core::Core(std::shared_ptr<D3dDevice> d3d)
-            : d3d_(std::move(d3d)) {}
-        Core::~Core() { shutdown(); }
+        MfBackend::MfBackend(std::shared_ptr<D3dDevice> d3d, std::string mft_name)
+            : d3d_(std::move(d3d))
+            , mft_name_(std::move(mft_name)) {}
+        MfBackend::~MfBackend() { close(); }
 
-        void Core::shutdown() {
+        bool MfBackend::native_input(const webrtc::VideoFrameBuffer& buffer) const {
+            const auto* native = D3d11FrameBuffer::from(buffer);
+            return native && native->device() == d3d_->device.Get();
+        }
+
+        std::string MfBackend::name() const { return "MediaFoundation (" + mft_name_ + ")"; }
+
+        bool MfBackend::trusted_rate_control() const { return false; }
+
+        void MfBackend::close() {
             ensure_com_mta();
             output_sample_.Reset();
             for (auto& texture : ring_) texture.Reset();
@@ -192,7 +185,7 @@ namespace driscord::media::detail {
             credits_ = 0;
         }
 
-        std::expected<void, MfError> Core::create_textures(int width, int height) {
+        std::expected<void, EncoderFault> MfBackend::create_textures(int width, int height) {
             d3d_->device->GetImmediateContext(&context_);
             D3D11_TEXTURE2D_DESC desc{};
             desc.Width = static_cast<UINT>(width);
@@ -225,7 +218,7 @@ namespace driscord::media::detail {
             return {};
         }
 
-        std::expected<void, MfError> Core::negotiate(const OpenParams& params) {
+        std::expected<void, EncoderFault> MfBackend::negotiate(const EncoderSettings& params) {
             ComPtr<IMFMediaType> output;
             HRESULT status = MFCreateMediaType(&output);
             if (FAILED(status))
@@ -233,7 +226,7 @@ namespace driscord::media::detail {
             describe_video(*output.Get(), MFVideoFormat_H264, params);
             output->SetUINT32(MF_MT_AVG_BITRATE, params.bitrate);
             output->SetUINT32(MF_MT_MPEG2_PROFILE,
-                              params.main_profile ? eAVEncH264VProfile_Main : eAVEncH264VProfile_Base);
+                              params.h264_main ? eAVEncH264VProfile_Main : eAVEncH264VProfile_Base);
             status = transform_->SetOutputType(0, output.Get(), 0);
             if (FAILED(status))
                 return failure("SetOutputType", status);
@@ -248,9 +241,13 @@ namespace driscord::media::detail {
             return {};
         }
 
-        std::expected<void, MfError> Core::open(const OpenParams& params) {
+        std::expected<void, EncoderFault> MfBackend::open(const EncoderSettings& params) {
             ensure_com_mta();
-            shutdown();
+            close();
+            if (params.codec != VideoCodec::H264)
+                return failure("hardware H.264 MFT", MF_E_INVALIDMEDIATYPE);
+            native_ = params.native;
+            bitrate_ = params.bitrate;
             width_ = params.width;
             height_ = params.height;
             frame_duration_ = static_cast<int64_t>(std::llround(kHundredNanosecondsPerSecond / params.fps));
@@ -298,8 +295,7 @@ namespace driscord::media::detail {
                 set_optional("bitrate", set_uint32(*codec_api_.Get(), CODECAPI_AVEncCommonMeanBitRate, params.bitrate));
                 set_optional("B pictures", set_uint32(*codec_api_.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0));
                 set_optional("GOP size", set_uint32(*codec_api_.Get(), CODECAPI_AVEncMPVGOPSize, kUnboundedGop));
-                set_optional("CABAC",
-                             set_boolean(*codec_api_.Get(), CODECAPI_AVEncH264CABACEnable, params.main_profile));
+                set_optional("CABAC", set_boolean(*codec_api_.Get(), CODECAPI_AVEncH264CABACEnable, params.h264_main));
             }
             if (auto negotiated = negotiate(params); !negotiated)
                 return negotiated;
@@ -329,7 +325,7 @@ namespace driscord::media::detail {
                         sequence_header_.clear();
                 }
             }
-            if (params.textures) {
+            if (params.native) {
                 d3d_->device->GetImmediateContext(&context_);
                 textures_ = std::make_unique<D3d11EncoderInput>(d3d_, params.width, params.height);
                 if (auto created = textures_->create(); !created)
@@ -346,17 +342,19 @@ namespace driscord::media::detail {
             return {};
         }
 
-        std::expected<void, MfError> Core::set_bitrate(uint32_t bitrate) {
+        std::expected<RateChange, EncoderFault> MfBackend::set_rates(uint32_t bitrate, double) {
             ensure_com_mta();
-            if (!codec_api_)
-                return {};
+            // The negotiated media type fixes the frame rate; only the bitrate follows.
+            if (!codec_api_ || bitrate == bitrate_)
+                return RateChange::Applied;
             const HRESULT status = set_uint32(*codec_api_.Get(), CODECAPI_AVEncCommonMeanBitRate, bitrate);
             if (FAILED(status))
                 return failure("SetValue(MeanBitRate)", status);
-            return {};
+            bitrate_ = bitrate;
+            return RateChange::Applied;
         }
 
-        std::expected<ComPtr<IMFSample>, MfError> Core::upload(const webrtc::I420BufferInterface& i420) {
+        std::expected<ComPtr<IMFSample>, EncoderFault> MfBackend::upload(const webrtc::I420BufferInterface& i420) {
             D3D11_MAPPED_SUBRESOURCE mapped{};
             HRESULT status = context_->Map(staging_.Get(), 0, D3D11_MAP_WRITE, 0, &mapped);
             if (FAILED(status))
@@ -382,7 +380,7 @@ namespace driscord::media::detail {
             return make_sample(*texture.Get());
         }
 
-        std::expected<ComPtr<IMFSample>, MfError> Core::make_sample(ID3D11Texture2D& texture) {
+        std::expected<ComPtr<IMFSample>, EncoderFault> MfBackend::make_sample(ID3D11Texture2D& texture) {
             ComPtr<IMFMediaBuffer> buffer;
             HRESULT status = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), &texture, 0, FALSE, &buffer);
             if (FAILED(status))
@@ -404,7 +402,7 @@ namespace driscord::media::detail {
             return sample;
         }
 
-        std::expected<std::optional<Encoded>, MfError> Core::take_output() {
+        std::expected<std::optional<EncodedFrame>, EncoderFault> MfBackend::take_output() {
             MFT_OUTPUT_DATA_BUFFER output{};
             DWORD state = 0;
             if (!provides_samples_) {
@@ -422,11 +420,11 @@ namespace driscord::media::detail {
             if (output.pEvents)
                 output.pEvents->Release();
             if (status == MF_E_TRANSFORM_NEED_MORE_INPUT)
-                return std::optional<Encoded>{};
+                return std::optional<EncodedFrame>{};
             if (FAILED(status))
                 return failure("ProcessOutput", status);
             if (!produced)
-                return std::optional<Encoded>{};
+                return std::optional<EncodedFrame>{};
             ComPtr<IMFMediaBuffer> contiguous;
             HRESULT read = produced->ConvertToContiguousBuffer(&contiguous);
             if (FAILED(read))
@@ -443,10 +441,25 @@ namespace driscord::media::detail {
             const bool key = h264_has_idr(copy);
             if (key && !sequence_header_.empty() && !has_parameter_sets(copy))
                 copy.insert(copy.begin(), sequence_header_.begin(), sequence_header_.end());
-            return Encoded{webrtc::EncodedImageBuffer::Create(copy.data(), copy.size()), key};
+            return EncodedFrame{webrtc::EncodedImageBuffer::Create(copy.data(), copy.size()), key};
         }
 
-        std::expected<Encoded, MfError> Core::encode(const webrtc::I420BufferInterface& i420, bool force_key) {
+        std::expected<EncodedFrame, EncoderFault>
+        MfBackend::encode(const webrtc::VideoFrameBuffer& buffer, uint32_t, bool key) {
+            if (native_) {
+                const auto* frame = D3d11FrameBuffer::from(buffer);
+                if (!frame)
+                    return failure("Not a Direct3D 11 frame", E_INVALIDARG);
+                return encode_texture(*frame, key);
+            }
+            const auto* i420 = buffer.GetI420();
+            if (!i420)
+                return failure("Not an I420 frame", E_INVALIDARG);
+            return encode_i420(*i420, key);
+        }
+
+        std::expected<EncodedFrame, EncoderFault> MfBackend::encode_i420(const webrtc::I420BufferInterface& i420,
+                                                                         bool force_key) {
             ensure_com_mta();
             if (!transform_)
                 return failure("encoder closed", MF_E_SHUTDOWN);
@@ -456,7 +469,8 @@ namespace driscord::media::detail {
             return encode_sample(*sample->Get(), force_key);
         }
 
-        std::expected<Encoded, MfError> Core::encode_texture(const D3d11FrameBuffer& frame, bool force_key) {
+        std::expected<EncodedFrame, EncoderFault> MfBackend::encode_texture(const D3d11FrameBuffer& frame,
+                                                                            bool force_key) {
             ensure_com_mta();
             if (!transform_ || !textures_)
                 return failure("encoder closed", MF_E_SHUTDOWN);
@@ -469,7 +483,7 @@ namespace driscord::media::detail {
             return encode_sample(*sample->Get(), force_key);
         }
 
-        std::expected<Encoded, MfError> Core::encode_sample(IMFSample& sample, bool force_key) {
+        std::expected<EncodedFrame, EncoderFault> MfBackend::encode_sample(IMFSample& sample, bool force_key) {
             if (force_key)
                 set_optional("key frame", set_uint32(*codec_api_.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1));
             bool fed = false;
@@ -505,275 +519,14 @@ namespace driscord::media::detail {
                 }
             }
         }
-
-        class MfEncoder final : public webrtc::VideoEncoder {
-        public:
-            MfEncoder(std::shared_ptr<D3dDevice> d3d,
-                      std::string name,
-                      const webrtc::SdpVideoFormat& format,
-                      std::shared_ptr<HardwareEncoding> hardware);
-            ~MfEncoder() override;
-            int InitEncode(const webrtc::VideoCodec* codec, const Settings& settings) override;
-            int32_t RegisterEncodeCompleteCallback(webrtc::EncodedImageCallback* callback) override;
-            int32_t Release() override;
-            int32_t Encode(const webrtc::VideoFrame& frame,
-                           const std::vector<webrtc::VideoFrameType>* frame_types) override;
-            void SetRates(const RateControlParameters& rates) override;
-            EncoderInfo GetEncoderInfo() const override;
-
-        private:
-            enum class State
-            {
-                Closed,
-                Encoding,
-                Paused,
-                Failed
-            };
-            int initialize(int width, int height);
-            int fail(const std::string& operation, HRESULT status);
-            int timed_out(const char* operation);
-            void close();
-
-            std::shared_ptr<D3dDevice> d3d_;
-            const std::string name_;
-            const bool main_profile_;
-            const webrtc::H264PacketizationMode h264_mode_;
-            std::shared_ptr<HardwareEncoding> hardware_;
-            utils::DeadlineWorker worker_;
-            std::shared_ptr<Core> core_;
-            State state_{State::Closed};
-            webrtc::VideoCodec codec_{};
-            webrtc::EncodedImageCallback* callback_{};
-            int width_{};
-            int height_{};
-            bool textures_{};
-            uint32_t sent_{};
-            uint32_t bitrate_{};
-            double fps_{};
-            webrtc::H264BitstreamParser parser_;
-        };
-
-        MfEncoder::MfEncoder(std::shared_ptr<D3dDevice> d3d,
-                             std::string name,
-                             const webrtc::SdpVideoFormat& format,
-                             std::shared_ptr<HardwareEncoding> hardware)
-            : d3d_(std::move(d3d))
-            , name_(std::move(name))
-            , main_profile_(main_profile(format))
-            , h264_mode_(h264_packetization_mode(format).value_or(webrtc::H264PacketizationMode::SingleNalUnit))
-            , hardware_(std::move(hardware)) {}
-        MfEncoder::~MfEncoder() { close(); }
-
-        void MfEncoder::close() {
-            if (core_) {
-                auto closed = worker_.run(kHardwareInitDeadline, [core = core_] {
-                    core->shutdown();
-                    return true;
-                });
-                if (!closed) {
-                    hardware_->mark_broken("close timed out");
-                    abandon_nvenc(std::move(core_));
-                }
-                core_.reset();
-            }
-        }
-
-        int32_t MfEncoder::Release() {
-            close();
-            state_ = State::Closed;
-            return WEBRTC_VIDEO_CODEC_OK;
-        }
-
-        int MfEncoder::fail(const std::string& operation, HRESULT status) {
-            if (state_ != State::Failed) {
-                std::ostringstream message;
-                message << "Media Foundation H.264: " << operation << " (0x" << std::hex
-                        << static_cast<uint32_t>(status) << "); falling back to software";
-                RTC_LOG(LS_WARNING) << message.str();
-            }
-            if (device_fault(status))
-                hardware_->mark_broken(operation.c_str());
-            close();
-            state_ = State::Failed;
-            return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
-        }
-
-        int MfEncoder::timed_out(const char* operation) {
-            RTC_LOG(LS_WARNING) << "Media Foundation H.264: " << operation << " timed out; falling back to software";
-            hardware_->mark_broken(operation);
-            abandon_nvenc(std::move(core_));
-            core_.reset();
-            state_ = State::Failed;
-            return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
-        }
-
-        int MfEncoder::initialize(int width, int height) {
-            close();
-            core_ = std::make_shared<Core>(d3d_);
-            const OpenParams params{main_profile_, width, height, std::max(1U, bitrate_), fps_, textures_};
-            auto opened = worker_.run(kHardwareInitDeadline, [core = core_, params] { return core->open(params); });
-            if (!opened)
-                return timed_out("open");
-            if (!*opened)
-                return fail(opened->error().operation, opened->error().status);
-            width_ = width;
-            height_ = height;
-            sent_ = 0;
-            if (textures_)
-                RTC_LOG(LS_INFO) << "Media Foundation H.264: encoding Direct3D 11 textures (zero-copy) at " << width
-                                 << "x" << height;
-            state_ = bitrate_ ? State::Encoding : State::Paused;
-            return WEBRTC_VIDEO_CODEC_OK;
-        }
-
-        int MfEncoder::InitEncode(const webrtc::VideoCodec* codec, const Settings&) {
-            Release();
-            if (!codec || codec->codecType != webrtc::kVideoCodecH264 || codec->width < 2 || codec->height < 2 ||
-                codec->width % 2 || codec->height % 2 || codec->maxFramerate == 0 ||
-                codec->maxFramerate > std::numeric_limits<uint32_t>::max() / 1000 ||
-                codec->startBitrate > std::numeric_limits<uint32_t>::max() / 1000 ||
-                codec->maxBitrate > std::numeric_limits<uint32_t>::max() / 1000)
-                return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
-            if (codec->numberOfSimulcastStreams > 1)
-                return WEBRTC_VIDEO_CODEC_ERR_SIMULCAST_PARAMETERS_NOT_SUPPORTED;
-            if (hardware_->broken() || h264_mode_ != webrtc::H264PacketizationMode::NonInterleaved) {
-                state_ = State::Failed;
-                return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
-            }
-            codec_ = *codec;
-            bitrate_ = codec_.startBitrate * 1000;
-            if (codec_.maxBitrate)
-                bitrate_ = std::min(bitrate_, codec_.maxBitrate * 1000);
-            fps_ = codec_.maxFramerate;
-            textures_ = false;
-            return initialize(codec_.width, codec_.height);
-        }
-
-        int32_t MfEncoder::RegisterEncodeCompleteCallback(webrtc::EncodedImageCallback* callback) {
-            callback_ = callback;
-            return WEBRTC_VIDEO_CODEC_OK;
-        }
-
-        void MfEncoder::SetRates(const RateControlParameters& rates) {
-            if (state_ == State::Closed || state_ == State::Failed)
-                return;
-            uint32_t bitrate = rates.bitrate.get_sum_bps();
-            if (!bitrate) {
-                bitrate_ = 0;
-                state_ = State::Paused;
-                return;
-            }
-            if (!std::isfinite(rates.framerate_fps) || rates.framerate_fps < 1 ||
-                rates.framerate_fps > std::numeric_limits<uint32_t>::max() / 1000)
-                return;
-            if (codec_.maxBitrate)
-                bitrate = std::min(bitrate, codec_.maxBitrate * 1000);
-            if (state_ == State::Encoding && bitrate_ == bitrate)
-                return;
-            const bool resume = state_ == State::Paused;
-            auto applied =
-                worker_.run(kHardwareFrameDeadline, [core = core_, bitrate] { return core->set_bitrate(bitrate); });
-            if (!applied) {
-                timed_out("SetValue(MeanBitRate)");
-                return;
-            }
-            if (!*applied) {
-                fail(applied->error().operation, applied->error().status);
-                return;
-            }
-            bitrate_ = bitrate;
-            fps_ = rates.framerate_fps;
-            if (resume)
-                sent_ = 0;
-            state_ = State::Encoding;
-        }
-
-        int32_t MfEncoder::Encode(const webrtc::VideoFrame& frame,
-                                  const std::vector<webrtc::VideoFrameType>* frame_types) {
-            if (state_ == State::Failed)
-                return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
-            if (state_ == State::Closed || !callback_)
-                return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
-            if (state_ == State::Paused ||
-                (frame_types && !frame_types->empty() && frame_types->front() == webrtc::VideoFrameType::kEmptyFrame))
-                return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
-            if (!frame.video_frame_buffer() || frame.width() < 2 || frame.height() < 2 || frame.width() % 2 ||
-                frame.height() % 2)
-                return fail("Invalid input dimensions", E_INVALIDARG);
-            const auto buffer = frame.video_frame_buffer();
-            const auto* native = D3d11FrameBuffer::from(*buffer);
-            const bool textures = native && native->device() == d3d_->device.Get();
-            if (frame.width() != width_ || frame.height() != height_ || textures != textures_) {
-                textures_ = textures;
-                const int result = initialize(frame.width(), frame.height());
-                if (result != WEBRTC_VIDEO_CODEC_OK)
-                    return result;
-            }
-            webrtc::scoped_refptr<webrtc::I420BufferInterface> i420;
-            if (!textures) {
-                i420 = buffer->ToI420();
-                if (!i420)
-                    return fail("I420 conversion failed", E_INVALIDARG);
-            }
-            const bool requested_key =
-                frame_types &&
-                std::ranges::find(*frame_types, webrtc::VideoFrameType::kVideoFrameKey) != frame_types->end();
-            const bool force_key = requested_key || sent_ == 0;
-            const bool first = sent_ == 0;
-            auto result =
-                worker_.run(first ? kHardwareInitDeadline : kHardwareFrameDeadline,
-                            [core = core_, i420, buffer, force_key] {
-                                return i420 ? core->encode(*i420, force_key)
-                                            : core->encode_texture(*D3d11FrameBuffer::from(*buffer), force_key);
-                            });
-            if (!result)
-                return timed_out("encode");
-            if (!*result)
-                return fail(result->error().operation, result->error().status);
-            ++sent_;
-            webrtc::EncodedImage encoded;
-            encoded.SetEncodedData(std::move((*result)->data));
-            encoded._encodedWidth = frame.width();
-            encoded._encodedHeight = frame.height();
-            encoded.SetRtpTimestamp(frame.rtp_timestamp());
-            encoded.SetSimulcastIndex(0);
-            encoded.ntp_time_ms_ = frame.ntp_time_ms();
-            encoded.capture_time_ms_ = frame.render_time_ms();
-            encoded.rotation_ = frame.rotation();
-            encoded.SetColorSpace(frame.color_space());
-            encoded.content_type_ = codec_.mode == webrtc::VideoCodecMode::kScreensharing
-                                        ? webrtc::VideoContentType::SCREENSHARE
-                                        : webrtc::VideoContentType::UNSPECIFIED;
-            const bool key = (*result)->key;
-            encoded._frameType =
-                key ? webrtc::VideoFrameType::kVideoFrameKey : webrtc::VideoFrameType::kVideoFrameDelta;
-            encoded.qp_ = -1;
-            encoded.timing_.flags = webrtc::VideoSendTiming::kInvalid;
-            h264_set_qp(parser_, encoded);
-            const auto info = h264_codec_info(h264_mode_, key);
-            const auto delivered = callback_->OnEncodedImage(encoded, &info);
-            return delivered.error == webrtc::EncodedImageCallback::Result::OK ? WEBRTC_VIDEO_CODEC_OK
-                                                                               : WEBRTC_VIDEO_CODEC_ERROR;
-        }
-
-        webrtc::VideoEncoder::EncoderInfo MfEncoder::GetEncoderInfo() const {
-            EncoderInfo info;
-            info.implementation_name = "MediaFoundation (" + name_ + ")";
-            info.is_hardware_accelerated = true;
-            info.supports_simulcast = false;
-            info.supports_native_handle = false;
-            info.requested_resolution_alignment = 2;
-            info.apply_alignment_to_all_simulcast_layers = true;
-            info.scaling_settings = ScalingSettings::kOff;
-            info.preferred_pixel_formats = {webrtc::VideoFrameBuffer::Type::kI420};
-            return info;
-        }
     } // namespace
 
     std::unique_ptr<webrtc::VideoEncoder> create_mf_encoder(std::shared_ptr<D3dDevice> d3d,
                                                             std::string name,
                                                             const webrtc::SdpVideoFormat& format,
                                                             std::shared_ptr<HardwareEncoding> hardware) {
-        return std::make_unique<MfEncoder>(std::move(d3d), std::move(name), format, std::move(hardware));
+        return create_hardware_encoder(format, std::move(hardware), [d3d, name] {
+            return std::make_shared<MfBackend>(d3d, name);
+        });
     }
 } // namespace driscord::media::detail

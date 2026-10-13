@@ -1,17 +1,19 @@
 #include "media/video/codecs/h264_bitstream.hpp"
 #include "media/video/codecs/platform_h264.hpp"
-#include "media/video/codecs/platform_h264_session.hpp"
+
+#include "third_party/libyuv/include/libyuv/convert.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
 }
-#include <cstring>
+#include <cmath>
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <string_view>
 #include <utility>
 
 namespace driscord::media::detail {
@@ -111,18 +113,29 @@ namespace driscord::media::detail {
             }
             return name + " / VA-API H.264 (" + std::filesystem::path(node).filename().string() + ")";
         }
-        class VaapiSession final : public PlatformH264Session {
+        std::unexpected<EncoderFault> fault(std::string message) {
+            return std::unexpected(EncoderFault{std::move(message), true});
+        }
+
+        class VaapiBackend final : public EncoderBackend {
         public:
-            VaapiSession(std::shared_ptr<Api> api, std::string node);
-            ~VaapiSession() override;
-            std::expected<void, std::string> open(const H264Settings& settings) override;
-            std::expected<H264Output, std::string> encode(const webrtc::I420BufferInterface& frame, bool key) override;
+            explicit VaapiBackend(std::string id);
+            ~VaapiBackend() override;
+            bool native_input(const webrtc::VideoFrameBuffer& buffer) const override;
+            std::expected<void, EncoderFault> open(const EncoderSettings& settings) override;
+            std::expected<EncodedFrame, EncoderFault>
+            encode(const webrtc::VideoFrameBuffer& buffer, uint32_t rtp_timestamp, bool key) override;
+            std::expected<RateChange, EncoderFault> set_rates(uint32_t bitrate, double fps) override;
             void close() override;
             std::string name() const override;
+            bool trusted_rate_control() const override;
 
         private:
-            const std::shared_ptr<Api> api_;
-            const std::string node_;
+            const std::string id_;
+            const std::string name_;
+            std::shared_ptr<Api> api_;
+            uint32_t bitrate_ = 0;
+            long fps_ = 0;
             AVBufferRef* device_ = nullptr;
             AVBufferRef* pool_ = nullptr;
             AVCodecContext* context_ = nullptr;
@@ -131,12 +144,22 @@ namespace driscord::media::detail {
             AVPacket* packet_ = nullptr;
             int64_t pts_ = 0;
         };
-        VaapiSession::VaapiSession(std::shared_ptr<Api> api, std::string node)
-            : api_(std::move(api))
-            , node_(std::move(node)) {}
-        VaapiSession::~VaapiSession() { close(); }
-        std::string VaapiSession::name() const { return gpu_name(node_); }
-        void VaapiSession::close() {
+        constexpr std::string_view kNodePrefix = "vaapi:/dev/dri/renderD";
+
+        VaapiBackend::VaapiBackend(std::string id)
+            : id_(std::move(id))
+            , name_(id_.starts_with(kNodePrefix) ? gpu_name(id_.substr(6)) : id_) {}
+        VaapiBackend::~VaapiBackend() { close(); }
+        bool VaapiBackend::native_input(const webrtc::VideoFrameBuffer&) const { return false; }
+        std::string VaapiBackend::name() const { return name_; }
+        bool VaapiBackend::trusted_rate_control() const { return true; }
+        std::expected<RateChange, EncoderFault> VaapiBackend::set_rates(uint32_t bitrate, double fps) {
+            // libavcodec fixes the VA-API rate control when the encoder opens.
+            return bitrate == bitrate_ && std::lround(fps) == fps_ ? RateChange::Applied : RateChange::NeedsReopen;
+        }
+        void VaapiBackend::close() {
+            if (!api_)
+                return;
             api_->av_packet_free(&packet_);
             api_->av_frame_free(&input_);
             api_->av_frame_free(&hardware_);
@@ -144,16 +167,24 @@ namespace driscord::media::detail {
             api_->av_buffer_unref(&pool_);
             api_->av_buffer_unref(&device_);
         }
-        std::expected<void, std::string> VaapiSession::open(const H264Settings& settings) {
+        std::expected<void, EncoderFault> VaapiBackend::open(const EncoderSettings& settings) {
             close();
+            if (settings.codec != VideoCodec::H264 || !id_.starts_with(kNodePrefix))
+                return fault("Selected encoder is unavailable");
+            if (!api_)
+                api_ = load_api();
+            if (!api_)
+                return fault("Selected encoder is unavailable");
+            const auto node = id_.substr(6);
+            const auto fps = static_cast<int>(std::lround(settings.fps));
             const auto* codec = api_->avcodec_find_encoder_by_name("h264_vaapi");
             if (!codec)
-                return std::unexpected("FFmpeg has no VA-API H.264 encoder");
-            if (api_->av_hwdevice_ctx_create(&device_, AV_HWDEVICE_TYPE_VAAPI, node_.c_str(), nullptr, 0) < 0)
-                return std::unexpected("Cannot open VA-API render device " + node_);
+                return fault("FFmpeg has no VA-API H.264 encoder");
+            if (api_->av_hwdevice_ctx_create(&device_, AV_HWDEVICE_TYPE_VAAPI, node.c_str(), nullptr, 0) < 0)
+                return fault("Cannot open VA-API render device " + node);
             pool_ = api_->av_hwframe_ctx_alloc(device_);
             if (!pool_)
-                return std::unexpected("Cannot allocate VA-API frame pool");
+                return fault("Cannot allocate VA-API frame pool");
             auto* frames = reinterpret_cast<AVHWFramesContext*>(pool_->data);
             frames->format = AV_PIX_FMT_VAAPI;
             frames->sw_format = AV_PIX_FMT_NV12;
@@ -161,77 +192,79 @@ namespace driscord::media::detail {
             frames->height = settings.height;
             frames->initial_pool_size = 4;
             if (api_->av_hwframe_ctx_init(pool_) < 0)
-                return std::unexpected("VA-API NV12 surfaces are unavailable");
+                return fault("VA-API NV12 surfaces are unavailable");
             context_ = api_->avcodec_alloc_context3(codec);
             if (!context_)
-                return std::unexpected("Cannot allocate VA-API encoder");
+                return fault("Cannot allocate VA-API encoder");
             context_->width = settings.width;
             context_->height = settings.height;
-            context_->time_base = {1, static_cast<int>(settings.fps)};
-            context_->framerate = {static_cast<int>(settings.fps), 1};
+            context_->time_base = {1, fps};
+            context_->framerate = {fps, 1};
             context_->pix_fmt = AV_PIX_FMT_VAAPI;
             context_->bit_rate = settings.bitrate;
-            context_->gop_size = static_cast<int>(settings.fps * 10);
+            context_->gop_size = fps * 10;
             context_->max_b_frames = 0;
-            context_->profile = settings.main_profile ? FF_PROFILE_H264_MAIN : FF_PROFILE_H264_CONSTRAINED_BASELINE;
+            context_->profile = settings.h264_main ? FF_PROFILE_H264_MAIN : FF_PROFILE_H264_CONSTRAINED_BASELINE;
             context_->flags |= AV_CODEC_FLAG_LOW_DELAY;
             context_->hw_frames_ctx = api_->av_buffer_ref(pool_);
             api_->av_opt_set_int(context_->priv_data, "async_depth", 1, 0);
             if (api_->avcodec_open2(context_, codec, nullptr) < 0)
-                return std::unexpected("VA-API does not support this H.264 configuration");
+                return fault("VA-API does not support this H.264 configuration");
             input_ = api_->av_frame_alloc();
             hardware_ = api_->av_frame_alloc();
             packet_ = api_->av_packet_alloc();
             if (!input_ || !hardware_ || !packet_)
-                return std::unexpected("Cannot allocate VA-API input/output");
+                return fault("Cannot allocate VA-API input/output");
             input_->format = AV_PIX_FMT_NV12;
             input_->width = settings.width;
             input_->height = settings.height;
             if (api_->av_frame_get_buffer(input_, 32) < 0)
-                return std::unexpected("Cannot allocate NV12 input");
+                return fault("Cannot allocate NV12 input");
             pts_ = 0;
+            bitrate_ = settings.bitrate;
+            fps_ = fps;
             return {};
         }
-        std::expected<H264Output, std::string> VaapiSession::encode(const webrtc::I420BufferInterface& frame,
-                                                                    bool key) {
+        std::expected<EncodedFrame, EncoderFault>
+        VaapiBackend::encode(const webrtc::VideoFrameBuffer& buffer, uint32_t, bool key) {
+            const auto* frame = buffer.GetI420();
+            if (!frame || !context_ || frame->width() != context_->width || frame->height() != context_->height)
+                return fault("VA-API input does not match the session");
             if (api_->av_frame_make_writable(input_) < 0)
-                return std::unexpected("NV12 input is unavailable");
-            for (int y = 0; y < frame.height(); ++y)
-                std::memcpy(input_->data[0] + y * input_->linesize[0],
-                            frame.DataY() + y * frame.StrideY(),
-                            frame.width());
-            for (int y = 0; y < frame.ChromaHeight(); ++y) {
-                auto* uv = input_->data[1] + y * input_->linesize[1];
-                const auto* u = frame.DataU() + y * frame.StrideU();
-                const auto* v = frame.DataV() + y * frame.StrideV();
-                for (int x = 0; x < frame.ChromaWidth(); ++x) {
-                    uv[x * 2] = u[x];
-                    uv[x * 2 + 1] = v[x];
-                }
-            }
+                return fault("NV12 input is unavailable");
+            if (libyuv::I420ToNV12(frame->DataY(),
+                                   frame->StrideY(),
+                                   frame->DataU(),
+                                   frame->StrideU(),
+                                   frame->DataV(),
+                                   frame->StrideV(),
+                                   input_->data[0],
+                                   input_->linesize[0],
+                                   input_->data[1],
+                                   input_->linesize[1],
+                                   frame->width(),
+                                   frame->height()))
+                return fault("NV12 conversion failed");
             api_->av_frame_unref(hardware_);
             if (api_->av_hwframe_get_buffer(pool_, hardware_, 0) < 0 ||
                 api_->av_hwframe_transfer_data(hardware_, input_, 0) < 0)
-                return std::unexpected("VA-API frame upload failed");
+                return fault("VA-API frame upload failed");
             hardware_->pts = pts_++;
             hardware_->pict_type = key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
             if (api_->avcodec_send_frame(context_, hardware_) < 0)
-                return std::unexpected("VA-API encoding failed");
+                return fault("VA-API encoding failed");
             api_->av_packet_unref(packet_);
             if (api_->avcodec_receive_packet(context_, packet_) < 0 || !packet_->size)
-                return std::unexpected("VA-API did not produce a low-latency frame");
+                return fault("VA-API did not produce a low-latency frame");
             const auto bytes = std::span(packet_->data, static_cast<size_t>(packet_->size));
             const bool idr = h264_has_idr(bytes);
             if (key && !idr)
-                return std::unexpected("VA-API did not produce the requested IDR frame");
-            return H264Output{webrtc::EncodedImageBuffer::Create(bytes.data(), bytes.size()), idr};
+                return fault("VA-API did not produce the requested IDR frame");
+            return EncodedFrame{webrtc::EncodedImageBuffer::Create(bytes.data(), bytes.size()), idr};
         }
     } // namespace
-    std::shared_ptr<PlatformH264Session> create_platform_h264_session(const std::string& id) {
-        if (!id.starts_with("vaapi:/dev/dri/renderD"))
-            return nullptr;
-        auto api = load_api();
-        return api ? std::make_shared<VaapiSession>(std::move(api), id.substr(6)) : nullptr;
+    std::shared_ptr<EncoderBackend> create_platform_h264_backend(const std::string& id) {
+        return std::make_shared<VaapiBackend>(id);
     }
     std::vector<VideoEncoderInfo> platform_h264_encoders() {
         std::vector<VideoEncoderInfo> result;
@@ -242,9 +275,9 @@ namespace driscord::media::detail {
         for (const auto& entry : std::filesystem::directory_iterator("/dev/dri", error)) {
             if (!entry.path().filename().string().starts_with("renderD"))
                 continue;
-            auto session = std::make_shared<VaapiSession>(api, entry.path().string());
-            if (session->open({128, 128, 1000000, 30, false}))
-                result.push_back({"vaapi:" + entry.path().string(), session->name()});
+            VaapiBackend backend("vaapi:" + entry.path().string());
+            if (backend.open({VideoCodec::H264, false, 128, 128, 1000000, 30, {}, false}))
+                result.push_back({"vaapi:" + entry.path().string(), backend.name()});
         }
         return result;
     }

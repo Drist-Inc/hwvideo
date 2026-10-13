@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
-#include <mutex>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -27,9 +26,6 @@ namespace driscord::media::detail {
 #endif
             return {handle, [](void*) {}};
         }
-
-        std::mutex abandoned_mutex;
-        std::vector<std::shared_ptr<void>>& abandoned = *new std::vector<std::shared_ptr<void>>;
 
         template<typename T>
         T symbol(const std::shared_ptr<void>& library, const char* name) {
@@ -167,16 +163,6 @@ namespace driscord::media::detail {
             return std::unexpected(NvencError{"NvEncOpenEncodeSessionEx failed: " + std::to_string(status), status});
         }
         return {};
-    }
-
-    void abandon_nvenc(std::shared_ptr<void> held) {
-        std::scoped_lock lock(abandoned_mutex);
-        abandoned.push_back(std::move(held));
-    }
-
-    size_t abandoned_nvenc_count() {
-        std::scoped_lock lock(abandoned_mutex);
-        return abandoned.size();
     }
 
     namespace {

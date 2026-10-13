@@ -3,7 +3,7 @@
 #include "rtc_base/logging.h"
 #include "utils/log.hpp"
 #if defined(_WIN32)
-#include "media/video/gpu/d3d11_device_win.hpp"
+#include "media/video/codecs/hardware_adapter_win.hpp"
 #else
 #include "media/video/codecs/platform_h264.hpp"
 #endif
@@ -12,17 +12,6 @@
 #include <utility>
 
 namespace driscord::media::detail {
-    void DecodeResolutionLimit::set(int width, int height) {
-        const auto packed =
-            width >= 2 && height >= 2 ? (static_cast<uint64_t>(width) << 32) | static_cast<uint32_t>(height) : 0;
-        dimensions_.store(packed, std::memory_order_relaxed);
-    }
-
-    webrtc::Resolution DecodeResolutionLimit::get() const {
-        const auto packed = dimensions_.load(std::memory_order_relaxed);
-        return {static_cast<int>(packed >> 32), static_cast<int>(packed & 0xffffffffu)};
-    }
-
     namespace {
         std::optional<VideoEncodingMode> encoding_mode(std::string_view id) {
             if (id == "software")
@@ -269,22 +258,6 @@ namespace driscord::media::detail {
         std::scoped_lock lock(mutex_);
         // An encoder failure does not make this adapter's decoder unavailable.
         return !found_.id.empty() ? std::optional(found_) : std::nullopt;
-    }
-    void HardwareEncoding::set_decode_resolution(int width, int height, const void* owner) {
-        std::scoped_lock lock(mutex_);
-        if (width >= 2 && height >= 2)
-            decode_resolution_requests_[owner] = {width, height};
-        else
-            decode_resolution_requests_.erase(owner);
-        webrtc::Resolution maximum{0, 0};
-        for (const auto& [request_owner, requested] : decode_resolution_requests_) {
-            maximum.width = std::max(maximum.width, requested.width);
-            maximum.height = std::max(maximum.height, requested.height);
-        }
-        decode_resolution_limit_->set(maximum.width, maximum.height);
-    }
-    std::shared_ptr<const DecodeResolutionLimit> HardwareEncoding::decode_resolution_limit() const {
-        return decode_resolution_limit_;
     }
     VideoCodec HardwareEncoding::screen_codec() {
         switch (mode()) {

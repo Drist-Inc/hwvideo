@@ -1,5 +1,7 @@
+#include "media/video/codecs/decode_resolution_limit.hpp"
 #include "media/video/codecs/factory.hpp"
 #include "media/video/codecs/hardware_encoding.hpp"
+#include "media/video/codecs/nvdec_api.hpp"
 #include "media/video/codecs/nvdec_decoder.hpp"
 
 #include "api/video_codecs/builtin_video_decoder_factory.h"
@@ -11,7 +13,8 @@ namespace driscord::media::detail {
     namespace {
         class DecoderFactory final : public webrtc::VideoDecoderFactory {
         public:
-            explicit DecoderFactory(std::shared_ptr<HardwareEncoding> hardware);
+            DecoderFactory(std::shared_ptr<HardwareEncoding> hardware,
+                           std::shared_ptr<const DecodeResolutionLimit> limit);
             std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override;
             CodecSupport QueryCodecSupport(const webrtc::SdpVideoFormat& format,
                                            bool reference_scaling,
@@ -21,11 +24,14 @@ namespace driscord::media::detail {
 
         private:
             const std::shared_ptr<HardwareEncoding> hardware_;
+            const std::shared_ptr<const DecodeResolutionLimit> limit_;
             const std::unique_ptr<webrtc::VideoDecoderFactory> software_;
         };
 
-        DecoderFactory::DecoderFactory(std::shared_ptr<HardwareEncoding> hardware)
+        DecoderFactory::DecoderFactory(std::shared_ptr<HardwareEncoding> hardware,
+                                       std::shared_ptr<const DecodeResolutionLimit> limit)
             : hardware_(std::move(hardware))
+            , limit_(std::move(limit))
             , software_(webrtc::CreateBuiltinVideoDecoderFactory()) {}
 
         std::vector<webrtc::SdpVideoFormat> DecoderFactory::GetSupportedFormats() const {
@@ -51,9 +57,8 @@ namespace driscord::media::detail {
             if (!software)
                 return nullptr;
             const auto device = hardware_->decoding_device();
-            auto hardware = device && nvdec_decodes(*device, format)
-                                ? create_nvdec_decoder(*device, format, hardware_->decode_resolution_limit())
-                                : nullptr;
+            auto hardware =
+                device && nvdec_decodes(*device, format) ? create_nvdec_decoder(*device, format, limit_) : nullptr;
             if (!hardware)
                 return software;
             return webrtc::CreateVideoDecoderSoftwareFallbackWrapper(env, std::move(software), std::move(hardware));
@@ -73,12 +78,9 @@ namespace driscord::media::detail {
         return prefers_h264_receive(av1, h264);
     }
 
-    void set_decode_resolution(HardwareEncoding& hardware, int width, int height, const void* owner) {
-        hardware.set_decode_resolution(width, height, owner);
-    }
-
     std::unique_ptr<webrtc::VideoDecoderFactory>
-    create_video_decoder_factory(std::shared_ptr<HardwareEncoding> hardware) {
-        return std::make_unique<DecoderFactory>(std::move(hardware));
+    create_video_decoder_factory(std::shared_ptr<HardwareEncoding> hardware,
+                                 std::shared_ptr<const DecodeResolutionLimit> limit) {
+        return std::make_unique<DecoderFactory>(std::move(hardware), std::move(limit));
     }
 } // namespace driscord::media::detail

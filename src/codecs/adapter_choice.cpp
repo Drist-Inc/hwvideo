@@ -1,4 +1,4 @@
-#include "media/video/gpu/adapter_choice.hpp"
+#include "media/video/codecs/adapter_choice.hpp"
 
 namespace driscord::media::detail {
 

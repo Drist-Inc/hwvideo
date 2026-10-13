@@ -1,11 +1,15 @@
 #include "media/video/codecs/h264_bitstream.hpp"
 #include "media/video/codecs/platform_h264.hpp"
-#include "media/video/codecs/platform_h264_session.hpp"
+
+#include "third_party/libyuv/include/libyuv/convert.h"
+
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
 #include <VideoToolbox/VideoToolbox.h>
+#include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -64,51 +68,78 @@ namespace driscord::media::detail {
             CFRelease(list);
             return result;
         }
-        class VideoToolboxSession final : public PlatformH264Session {
+        std::unexpected<EncoderFault> fault(std::string message) {
+            return std::unexpected(EncoderFault{std::move(message), true});
+        }
+
+        class VideoToolboxBackend final : public EncoderBackend {
         public:
-            explicit VideoToolboxSession(Encoder encoder);
-            ~VideoToolboxSession() override;
-            std::expected<void, std::string> open(const H264Settings& settings) override;
-            std::expected<H264Output, std::string> encode(const webrtc::I420BufferInterface& frame, bool key) override;
+            explicit VideoToolboxBackend(std::string id);
+            ~VideoToolboxBackend() override;
+            bool native_input(const webrtc::VideoFrameBuffer& buffer) const override;
+            std::expected<void, EncoderFault> open(const EncoderSettings& settings) override;
+            std::expected<EncodedFrame, EncoderFault>
+            encode(const webrtc::VideoFrameBuffer& buffer, uint32_t rtp_timestamp, bool key) override;
+            std::expected<RateChange, EncoderFault> set_rates(uint32_t bitrate, double fps) override;
             void close() override;
             std::string name() const override;
+            bool trusted_rate_control() const override;
 
         private:
             static void
             output(void* context, void*, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sample);
             void receive(CMSampleBufferRef sample);
-            const Encoder encoder_;
+            const std::string id_;
+            std::string name_;
             VTCompressionSessionRef session_ = nullptr;
+            int width_ = 0;
+            int height_ = 0;
+            uint32_t bitrate_ = 0;
             unsigned fps_ = 30;
             int64_t pts_ = 0;
             std::mutex mutex_;
             std::vector<uint8_t> bytes_;
             std::string error_;
         };
-        VideoToolboxSession::VideoToolboxSession(Encoder encoder)
-            : encoder_(std::move(encoder)) {}
-        VideoToolboxSession::~VideoToolboxSession() { close(); }
-        std::string VideoToolboxSession::name() const { return encoder_.name + " / VideoToolbox H.264"; }
-        void VideoToolboxSession::close() {
+        VideoToolboxBackend::VideoToolboxBackend(std::string id)
+            : id_(std::move(id))
+            , name_(id_) {}
+        VideoToolboxBackend::~VideoToolboxBackend() { close(); }
+        bool VideoToolboxBackend::native_input(const webrtc::VideoFrameBuffer&) const { return false; }
+        std::string VideoToolboxBackend::name() const { return name_; }
+        bool VideoToolboxBackend::trusted_rate_control() const { return true; }
+        std::expected<RateChange, EncoderFault> VideoToolboxBackend::set_rates(uint32_t bitrate, double fps) {
+            return bitrate == bitrate_ && std::lround(fps) == static_cast<long>(fps_) ? RateChange::Applied
+                                                                                      : RateChange::NeedsReopen;
+        }
+        void VideoToolboxBackend::close() {
             if (session_) {
                 VTCompressionSessionInvalidate(session_);
                 CFRelease(std::exchange(session_, nullptr));
             }
         }
-        std::expected<void, std::string> VideoToolboxSession::open(const H264Settings& settings) {
+        std::expected<void, EncoderFault> VideoToolboxBackend::open(const EncoderSettings& settings) {
             close();
+            if (settings.codec != VideoCodec::H264)
+                return fault("Selected encoder is unavailable");
+            auto listed = encoders();
+            const auto found = std::ranges::find(listed, id_, selection_id);
+            if (found == listed.end())
+                return fault("Selected encoder is unavailable");
+            const Encoder encoder = *found;
+            const auto fps = static_cast<unsigned>(std::lround(settings.fps));
             auto specification = CFDictionaryCreateMutable(kCFAllocatorDefault,
                                                            0,
                                                            &kCFTypeDictionaryKeyCallBacks,
                                                            &kCFTypeDictionaryValueCallBacks);
-            auto id = CFStringCreateWithCString(kCFAllocatorDefault, encoder_.id.c_str(), kCFStringEncodingUTF8);
+            auto id = CFStringCreateWithCString(kCFAllocatorDefault, encoder.id.c_str(), kCFStringEncodingUTF8);
             CFDictionarySetValue(specification, kVTVideoEncoderSpecification_EncoderID, id);
             CFDictionarySetValue(specification,
                                  kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
                                  kCFBooleanTrue);
             CFRelease(id);
-            if (encoder_.gpu) {
-                auto gpu = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &*encoder_.gpu);
+            if (encoder.gpu) {
+                auto gpu = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &*encoder.gpu);
                 CFDictionarySetValue(specification, kVTVideoEncoderSpecification_RequiredEncoderGPURegistryID, gpu);
                 CFRelease(gpu);
             }
@@ -135,21 +166,21 @@ namespace driscord::media::detail {
                                                             specification,
                                                             attributes,
                                                             nullptr,
-                                                            &VideoToolboxSession::output,
+                                                            &VideoToolboxBackend::output,
                                                             this,
                                                             &session_);
             CFRelease(specification);
             CFRelease(attributes);
             if (created != noErr || !session_)
-                return std::unexpected("Cannot create hardware VideoToolbox session: " + std::to_string(created));
+                return fault("Cannot create hardware VideoToolbox session: " + std::to_string(created));
             if (VTSessionSetProperty(session_, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue) != noErr ||
                 VTSessionSetProperty(session_, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse) !=
                     noErr ||
                 VTSessionSetProperty(session_,
                                      kVTCompressionPropertyKey_ProfileLevel,
-                                     settings.main_profile ? kVTProfileLevel_H264_Main_AutoLevel
-                                                           : kVTProfileLevel_H264_Baseline_AutoLevel) != noErr)
-                return std::unexpected("VideoToolbox rejected the low-latency H.264 configuration");
+                                     settings.h264_main ? kVTProfileLevel_H264_Main_AutoLevel
+                                                        : kVTProfileLevel_H264_Baseline_AutoLevel) != noErr)
+                return fault("VideoToolbox rejected the low-latency H.264 configuration");
             const auto number = [this](CFStringRef key, int64_t value) {
                 auto stored = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &value);
                 const auto status = VTSessionSetProperty(session_, key, stored);
@@ -157,11 +188,11 @@ namespace driscord::media::detail {
                 return status;
             };
             number(kVTCompressionPropertyKey_MaxFrameDelayCount, 0);
-            if (number(kVTCompressionPropertyKey_ExpectedFrameRate, settings.fps) != noErr ||
+            if (number(kVTCompressionPropertyKey_ExpectedFrameRate, fps) != noErr ||
                 number(kVTCompressionPropertyKey_AverageBitRate, settings.bitrate) != noErr ||
-                number(kVTCompressionPropertyKey_MaxKeyFrameInterval, settings.fps * 10) != noErr ||
+                number(kVTCompressionPropertyKey_MaxKeyFrameInterval, fps * 10) != noErr ||
                 VTCompressionSessionPrepareToEncodeFrames(session_) != noErr)
-                return std::unexpected("VideoToolbox rejected the encoding rates");
+                return fault("VideoToolbox rejected the encoding rates");
             CFTypeRef accelerated = nullptr;
             const auto checked = VTSessionCopyProperty(session_,
                                                        kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
@@ -172,17 +203,21 @@ namespace driscord::media::detail {
             if (accelerated)
                 CFRelease(accelerated);
             if (!hardware)
-                return std::unexpected("VideoToolbox selected a software encoder");
-            fps_ = settings.fps;
+                return fault("VideoToolbox selected a software encoder");
+            name_ = encoder.name + " / VideoToolbox H.264";
+            width_ = settings.width;
+            height_ = settings.height;
+            bitrate_ = settings.bitrate;
+            fps_ = fps;
             pts_ = 0;
             return {};
         }
-        void VideoToolboxSession::output(void* context,
+        void VideoToolboxBackend::output(void* context,
                                          void*,
                                          OSStatus status,
                                          VTEncodeInfoFlags flags,
                                          CMSampleBufferRef sample) {
-            auto& self = *static_cast<VideoToolboxSession*>(context);
+            auto& self = *static_cast<VideoToolboxBackend*>(context);
             std::scoped_lock lock(self.mutex_);
             if (status != noErr || (flags & kVTEncodeInfo_FrameDropped) || !sample ||
                 !CMSampleBufferDataIsReady(sample)) {
@@ -191,7 +226,7 @@ namespace driscord::media::detail {
             }
             self.receive(sample);
         }
-        void VideoToolboxSession::receive(CMSampleBufferRef sample) {
+        void VideoToolboxBackend::receive(CMSampleBufferRef sample) {
             const auto description = CMSampleBufferGetFormatDescription(sample);
             size_t count = 0;
             int length_size = 0;
@@ -247,8 +282,11 @@ namespace driscord::media::detail {
             if (offset != data.size())
                 error_ = "Incomplete H.264 NAL unit";
         }
-        std::expected<H264Output, std::string> VideoToolboxSession::encode(const webrtc::I420BufferInterface& frame,
-                                                                           bool key) {
+        std::expected<EncodedFrame, EncoderFault>
+        VideoToolboxBackend::encode(const webrtc::VideoFrameBuffer& buffer, uint32_t, bool key) {
+            const auto* frame = buffer.GetI420();
+            if (!frame || !session_ || frame->width() != width_ || frame->height() != height_)
+                return fault("VideoToolbox input does not match the session");
             {
                 std::scoped_lock lock(mutex_);
                 bytes_.clear();
@@ -257,27 +295,29 @@ namespace driscord::media::detail {
             CVPixelBufferRef input = nullptr;
             const auto pool = VTCompressionSessionGetPixelBufferPool(session_);
             if (!pool || CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &input) != kCVReturnSuccess)
-                return std::unexpected("Cannot allocate VideoToolbox input");
+                return fault("Cannot allocate VideoToolbox input");
             if (CVPixelBufferLockBaseAddress(input, 0) != kCVReturnSuccess) {
                 CVPixelBufferRelease(input);
-                return std::unexpected("Cannot lock VideoToolbox input");
+                return fault("Cannot lock VideoToolbox input");
             }
-            auto* y_plane = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(input, 0));
-            auto* uv_plane = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(input, 1));
-            const auto y_stride = CVPixelBufferGetBytesPerRowOfPlane(input, 0),
-                       uv_stride = CVPixelBufferGetBytesPerRowOfPlane(input, 1);
-            for (int y = 0; y < frame.height(); ++y)
-                std::memcpy(y_plane + y * y_stride, frame.DataY() + y * frame.StrideY(), frame.width());
-            for (int y = 0; y < frame.ChromaHeight(); ++y) {
-                auto* uv = uv_plane + y * uv_stride;
-                const auto* u = frame.DataU() + y * frame.StrideU();
-                const auto* v = frame.DataV() + y * frame.StrideV();
-                for (int x = 0; x < frame.ChromaWidth(); ++x) {
-                    uv[x * 2] = u[x];
-                    uv[x * 2 + 1] = v[x];
-                }
-            }
+            const int converted =
+                libyuv::I420ToNV12(frame->DataY(),
+                                   frame->StrideY(),
+                                   frame->DataU(),
+                                   frame->StrideU(),
+                                   frame->DataV(),
+                                   frame->StrideV(),
+                                   static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(input, 0)),
+                                   static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(input, 0)),
+                                   static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(input, 1)),
+                                   static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(input, 1)),
+                                   frame->width(),
+                                   frame->height());
             CVPixelBufferUnlockBaseAddress(input, 0);
+            if (converted) {
+                CVPixelBufferRelease(input);
+                return fault("NV12 conversion failed");
+            }
             CFDictionaryRef properties = nullptr;
             if (key) {
                 const void* keys[] = {kVTEncodeFrameOptionKey_ForceKeyFrame};
@@ -300,31 +340,27 @@ namespace driscord::media::detail {
                 CFRelease(properties);
             CVPixelBufferRelease(input);
             if (encoded != noErr || VTCompressionSessionCompleteFrames(session_, kCMTimeInvalid) != noErr)
-                return std::unexpected("VideoToolbox encoding failed");
+                return fault("VideoToolbox encoding failed");
             std::scoped_lock lock(mutex_);
             if (!error_.empty())
-                return std::unexpected(error_);
+                return fault(error_);
             if (bytes_.empty())
-                return std::unexpected("VideoToolbox returned an empty frame");
+                return fault("VideoToolbox returned an empty frame");
             const bool idr = h264_has_idr(bytes_);
             if (key && !idr)
-                return std::unexpected("VideoToolbox did not produce the requested IDR frame");
-            return H264Output{webrtc::EncodedImageBuffer::Create(bytes_.data(), bytes_.size()), idr};
+                return fault("VideoToolbox did not produce the requested IDR frame");
+            return EncodedFrame{webrtc::EncodedImageBuffer::Create(bytes_.data(), bytes_.size()), idr};
         }
     } // namespace
-    std::shared_ptr<PlatformH264Session> create_platform_h264_session(const std::string& id) {
-        for (auto& encoder : encoders()) {
-            if (selection_id(encoder) == id)
-                return std::make_shared<VideoToolboxSession>(std::move(encoder));
-        }
-        return nullptr;
+    std::shared_ptr<EncoderBackend> create_platform_h264_backend(const std::string& id) {
+        return std::make_shared<VideoToolboxBackend>(id);
     }
     std::vector<VideoEncoderInfo> platform_h264_encoders() {
         std::vector<VideoEncoderInfo> result;
-        for (auto& encoder : encoders()) {
-            auto session = std::make_shared<VideoToolboxSession>(encoder);
-            if (session->open({128, 128, 1000000, 30, false}))
-                result.push_back({selection_id(encoder), session->name()});
+        for (const auto& encoder : encoders()) {
+            VideoToolboxBackend backend(selection_id(encoder));
+            if (backend.open({VideoCodec::H264, false, 128, 128, 1000000, 30, {}, false}))
+                result.push_back({selection_id(encoder), backend.name()});
         }
         return result;
     }

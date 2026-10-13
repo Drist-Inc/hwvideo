@@ -71,7 +71,4 @@ namespace driscord::media::detail {
     std::vector<NvencDevice> find_nvenc_devices(const std::shared_ptr<NvencApi>& api);
     std::string nvenc_device_name(const std::shared_ptr<NvencApi>& api, int ordinal);
 
-    void abandon_nvenc(std::shared_ptr<void> held);
-    size_t abandoned_nvenc_count();
-
 } // namespace driscord::media::detail
