@@ -98,4 +98,27 @@ namespace driscord::media::detail {
         return devices;
     }
 
+    ComPtr<ID3D11Device> create_d3d_device(int64_t luid) {
+        ComPtr<IDXGIFactory1> factory;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+            return {};
+        ComPtr<IDXGIAdapter1> adapter;
+        for (UINT index = 0; factory->EnumAdapters1(index, &adapter) != DXGI_ERROR_NOT_FOUND; ++index) {
+            DXGI_ADAPTER_DESC1 desc{};
+            if (luid == 0 || (SUCCEEDED(adapter->GetDesc1(&desc)) && luid_value(desc.AdapterLuid) == luid))
+                return create_device(adapter.Get());
+        }
+        return {};
+    }
+
+    int64_t device_luid(ID3D11Device& device) {
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> adapter;
+        DXGI_ADAPTER_DESC desc{};
+        if (FAILED(device.QueryInterface(IID_PPV_ARGS(&dxgi))) || FAILED(dxgi->GetAdapter(&adapter)) ||
+            FAILED(adapter->GetDesc(&desc)))
+            return 0;
+        return luid_value(desc.AdapterLuid);
+    }
+
 } // namespace driscord::media::detail

@@ -6,8 +6,10 @@
 #include "media/video/codecs/nvenc_api.hpp"
 #include "utils/delayed_worker.hpp"
 
+#include <cstdint>
 #include <expected>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -17,6 +19,15 @@
 namespace driscord::media::detail {
 
     using NvencLoader = std::function<std::expected<std::shared_ptr<NvencApi>, std::string>()>;
+
+    struct DecodeSupport {
+        bool av1 = false;
+        bool h264 = false;
+
+        bool operator==(const DecodeSupport&) const = default;
+    };
+
+    using DecodeProbe = std::function<DecodeSupport(int64_t adapter_luid)>;
 
     struct HardwareDevice {
         std::shared_ptr<NvencApi> api;
@@ -30,7 +41,7 @@ namespace driscord::media::detail {
 
     class HardwareEncoding final {
     public:
-        HardwareEncoding(NvencLoader load, bool software_h264);
+        HardwareEncoding(NvencLoader load, bool software_h264, DecodeProbe decode_probe = {});
 
         void set_mode(VideoEncodingMode mode);
         [[nodiscard]] VideoEncodingMode mode() const;
@@ -44,6 +55,9 @@ namespace driscord::media::detail {
         [[nodiscard]] std::optional<HardwareDevice> device();
         [[nodiscard]] std::optional<HardwareDevice> decoding_device();
         [[nodiscard]] VideoCodec screen_codec();
+        void set_render_adapter(int64_t luid);
+        [[nodiscard]] int64_t render_adapter() const;
+        [[nodiscard]] DecodeSupport decode_support();
 
     private:
         enum class State
@@ -58,10 +72,15 @@ namespace driscord::media::detail {
 
         const NvencLoader load_;
         const bool software_h264_;
+        const DecodeProbe decode_probe_;
         std::mutex probe_mutex_;
         utils::DeadlineWorker worker_;
         mutable std::mutex mutex_;
         std::string encoder_ = "software";
+        int64_t render_adapter_ = 0;
+        std::map<int64_t, DecodeSupport> decode_support_;
+        std::mutex decode_probe_mutex_;
+        utils::DeadlineWorker decode_worker_;
         utils::DelayedWorker discovery_worker_;
         State state_ = State::Pending;
         HardwareDevice found_;

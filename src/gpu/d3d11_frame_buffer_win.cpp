@@ -40,6 +40,11 @@ namespace driscord::media::detail {
             return revision.fetch_add(1, std::memory_order_relaxed) + 1;
         }
 
+        struct ExternalLease {
+            std::shared_ptr<D3d11Slot> slot;
+            ComPtr<IUnknown> keep_alive;
+        };
+
         std::expected<ComPtr<ID3D11Texture2D>, HRESULT>
         create_encoder_texture(ID3D11Device& device, int width, int height) {
             constexpr std::array<UINT, 2> binds{D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
@@ -116,8 +121,13 @@ namespace driscord::media::detail {
         }
     } // namespace
 
-    std::expected<ComPtr<ID3D11Texture2D>, HRESULT>
-    create_nv12_texture(ID3D11Device& device, int width, int height, D3D11_USAGE usage, UINT bind, UINT cpu_access) {
+    std::expected<ComPtr<ID3D11Texture2D>, HRESULT> create_nv12_texture(ID3D11Device& device,
+                                                                        int width,
+                                                                        int height,
+                                                                        D3D11_USAGE usage,
+                                                                        UINT bind,
+                                                                        UINT cpu_access,
+                                                                        UINT misc) {
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = static_cast<UINT>(even(width));
         desc.Height = static_cast<UINT>(even(height));
@@ -128,6 +138,7 @@ namespace driscord::media::detail {
         desc.Usage = usage;
         desc.BindFlags = bind;
         desc.CPUAccessFlags = cpu_access;
+        desc.MiscFlags = misc;
         ComPtr<ID3D11Texture2D> texture;
         const HRESULT status = device.CreateTexture2D(&desc, nullptr, &texture);
         if (FAILED(status))
@@ -155,6 +166,8 @@ namespace driscord::media::detail {
             return {};
         processor_.Reset();
         enumerator_.Reset();
+        inputs_.clear();
+        outputs_.clear();
         if (!video_device_ || !video_context_)
             return failed(E_NOINTERFACE);
         auto enumerator = create_enumerator(*video_device_.Get(), source_width, source_height, width, height);
@@ -184,18 +197,32 @@ namespace driscord::media::detail {
                                     view.height);
             !prepared)
             return prepared;
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_desc{};
-        input_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        ComPtr<ID3D11VideoProcessorInputView> input;
-        HRESULT status = video_device_->CreateVideoProcessorInputView(&source, enumerator_.Get(), &input_desc, &input);
-        if (FAILED(status))
-            return failed(status);
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC output_desc{};
-        output_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        ComPtr<ID3D11VideoProcessorOutputView> output;
-        status = video_device_->CreateVideoProcessorOutputView(&target, enumerator_.Get(), &output_desc, &output);
-        if (FAILED(status))
-            return failed(status);
+        auto input = inputs_.find(&source);
+        if (input == inputs_.end()) {
+            if (inputs_.size() >= kCaptureTextureSlots)
+                inputs_.clear();
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC desc{};
+            desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            ComPtr<ID3D11VideoProcessorInputView> created;
+            const HRESULT status =
+                video_device_->CreateVideoProcessorInputView(&source, enumerator_.Get(), &desc, &created);
+            if (FAILED(status))
+                return failed(status);
+            input = inputs_.emplace(&source, std::move(created)).first;
+        }
+        auto output = outputs_.find(&target);
+        if (output == outputs_.end()) {
+            if (outputs_.size() >= kEncoderTextureRing)
+                outputs_.clear();
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC desc{};
+            desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+            ComPtr<ID3D11VideoProcessorOutputView> created;
+            const HRESULT status =
+                video_device_->CreateVideoProcessorOutputView(&target, enumerator_.Get(), &desc, &created);
+            if (FAILED(status))
+                return failed(status);
+            output = outputs_.emplace(&target, std::move(created)).first;
+        }
         const RECT from{view.source.x,
                         view.source.y,
                         view.source.x + view.source.width,
@@ -206,8 +233,8 @@ namespace driscord::media::detail {
         video_context_->VideoProcessorSetOutputTargetRect(processor_.Get(), TRUE, &to);
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
-        stream.pInputSurface = input.Get();
-        status = video_context_->VideoProcessorBlt(processor_.Get(), output.Get(), 0, 1, &stream);
+        stream.pInputSurface = input->second.Get();
+        const HRESULT status = video_context_->VideoProcessorBlt(processor_.Get(), output->second.Get(), 0, 1, &stream);
         if (FAILED(status))
             return failed(status);
         return {};
@@ -267,6 +294,33 @@ namespace driscord::media::detail {
             slots_.push_back(std::move(slot));
         }
         return {};
+    }
+
+    std::expected<void, HRESULT> D3d11TexturePool::create_external_slots(size_t count) {
+        if (count > kCaptureTextureSlots - slots_.size())
+            return failed(E_INVALIDARG);
+        for (size_t i = 0; i < count; ++i) {
+            auto slot = std::make_shared<D3d11Slot>();
+            slot->index_ = slots_.size();
+            slots_.push_back(std::move(slot));
+        }
+        return {};
+    }
+
+    std::shared_ptr<D3d11Slot> D3d11TexturePool::acquire(ComPtr<ID3D11Texture2D> texture, ComPtr<IUnknown> keep_alive) {
+        if (!texture)
+            return nullptr;
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        if (desc.Width != static_cast<UINT>(width_) || desc.Height != static_cast<UINT>(height_) ||
+            desc.Format != kBgra)
+            return nullptr;
+        auto slot = acquire();
+        if (!slot)
+            return nullptr;
+        slot->texture = std::move(texture);
+        auto lease = std::make_shared<ExternalLease>(ExternalLease{std::move(slot), std::move(keep_alive)});
+        return std::shared_ptr<D3d11Slot>(lease, lease->slot.get());
     }
 
     std::shared_ptr<D3d11Slot> D3d11TexturePool::acquire() {
@@ -335,76 +389,151 @@ namespace driscord::media::detail {
         return D3d11SharedNv12{revision_, slot->index_, entry.allocation_revision, entry.texture, slot};
     }
 
+    class D3d11TexturePool::MappedNv12 : public webrtc::NV12BufferInterface {
+    public:
+        MappedNv12(std::shared_ptr<D3d11TexturePool> pool,
+                   ComPtr<ID3D11Texture2D> staging,
+                   const D3D11_MAPPED_SUBRESOURCE& mapped,
+                   int width,
+                   int height)
+            : pool_(std::move(pool))
+            , staging_(std::move(staging))
+            , y_(static_cast<const uint8_t*>(mapped.pData))
+            , stride_(static_cast<int>(mapped.RowPitch))
+            , width_(width)
+            , height_(height) {}
+
+        int width() const override { return width_; }
+        int height() const override { return height_; }
+        int StrideY() const override { return stride_; }
+        int StrideUV() const override { return stride_; }
+        const uint8_t* DataY() const override { return y_; }
+        const uint8_t* DataUV() const override { return y_ + static_cast<size_t>(stride_) * even(height_); }
+        webrtc::scoped_refptr<webrtc::I420BufferInterface> ToI420() override { return pool_->to_i420(*this); }
+
+    protected:
+        ~MappedNv12() override {
+            pool_->context_->Unmap(staging_.Get(), 0);
+            pool_->recycle_staging(std::move(staging_));
+        }
+
+    private:
+        const std::shared_ptr<D3d11TexturePool> pool_;
+        ComPtr<ID3D11Texture2D> staging_;
+        const uint8_t* const y_;
+        const int stride_;
+        const int width_;
+        const int height_;
+    };
+
+    webrtc::scoped_refptr<webrtc::NV12BufferInterface>
+    D3d11TexturePool::map_nv12(const std::shared_ptr<D3d11TexturePool>& pool,
+                               const std::shared_ptr<D3d11Slot>& slot,
+                               const TextureView& view) {
+        if (pool->video_processor_failed_.load(std::memory_order_relaxed))
+            return nullptr;
+        const auto fail = [&pool](HRESULT status) -> webrtc::scoped_refptr<webrtc::NV12BufferInterface> {
+            if (!pool->video_processor_failed_.exchange(true))
+                RTC_LOG(LS_WARNING) << "D3D11 readback: NV12 " << hex(status)
+                                    << "; copying BGRA frames to the CPU instead";
+            return nullptr;
+        };
+        auto staging = pool->stage_nv12(slot, view);
+        if (!staging)
+            return fail(staging.error());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        const HRESULT status = pool->context_->Map(staging->Get(), 0, D3D11_MAP_READ, 0, &mapped);
+        if (FAILED(status))
+            return fail(status);
+        return webrtc::make_ref_counted<MappedNv12>(pool, std::move(*staging), mapped, view.width, view.height);
+    }
+
+    std::expected<ComPtr<ID3D11Texture2D>, HRESULT> D3d11TexturePool::stage_nv12(const std::shared_ptr<D3d11Slot>& slot,
+                                                                                 const TextureView& view) {
+        auto shared = shared_nv12(slot, view);
+        if (!shared)
+            return failed(shared.error());
+        auto staging = take_staging(view.width, view.height);
+        if (!staging)
+            return staging;
+        if (*shared) {
+            context_->CopyResource(staging->Get(), (*shared)->texture.Get());
+            return staging;
+        }
+        std::scoped_lock lock(readback_mutex_);
+        if (auto prepared = prepare_readback(view.width, view.height); !prepared)
+            return failed(prepared.error());
+        if (auto converted = readback_.convert(*slot->texture.Get(), view, *readback_target_.Get()); !converted)
+            return failed(converted.error());
+        context_->CopyResource(staging->Get(), readback_target_.Get());
+        return staging;
+    }
+
+    std::expected<ComPtr<ID3D11Texture2D>, HRESULT> D3d11TexturePool::take_staging(int width, int height) {
+        {
+            std::scoped_lock lock(recycle_mutex_);
+            const auto found =
+                std::ranges::find_if(idle_staging_, [width, height](const ComPtr<ID3D11Texture2D>& texture) {
+                    D3D11_TEXTURE2D_DESC desc{};
+                    texture->GetDesc(&desc);
+                    return desc.Width == static_cast<UINT>(even(width)) &&
+                           desc.Height == static_cast<UINT>(even(height));
+                });
+            if (found != idle_staging_.end()) {
+                auto staging = std::move(*found);
+                idle_staging_.erase(found);
+                return staging;
+            }
+            idle_staging_.clear();
+        }
+        return create_nv12_texture(*d3d_->device.Get(), width, height, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ);
+    }
+
+    void D3d11TexturePool::recycle_staging(ComPtr<ID3D11Texture2D> staging) {
+        std::scoped_lock lock(recycle_mutex_);
+        if (idle_staging_.size() < kCaptureTextureSlots)
+            idle_staging_.push_back(std::move(staging));
+    }
+
+    webrtc::scoped_refptr<webrtc::I420BufferInterface>
+    D3d11TexturePool::to_i420(const webrtc::NV12BufferInterface& nv12) {
+        webrtc::scoped_refptr<webrtc::I420Buffer> i420;
+        {
+            std::scoped_lock lock(recycle_mutex_);
+            i420 = i420_buffers_.CreateI420Buffer(nv12.width(), nv12.height());
+        }
+        if (!i420 || libyuv::NV12ToI420(nv12.DataY(),
+                                        nv12.StrideY(),
+                                        nv12.DataUV(),
+                                        nv12.StrideUV(),
+                                        i420->MutableDataY(),
+                                        i420->StrideY(),
+                                        i420->MutableDataU(),
+                                        i420->StrideU(),
+                                        i420->MutableDataV(),
+                                        i420->StrideV(),
+                                        nv12.width(),
+                                        nv12.height()))
+            return nullptr;
+        return i420;
+    }
+
     std::expected<void, HRESULT> D3d11TexturePool::prepare_readback(int width, int height) {
         if (readback_target_ && readback_width_ == width && readback_height_ == height)
             return {};
         readback_target_.Reset();
-        readback_staging_.Reset();
         auto target =
             create_nv12_texture(*d3d_->device.Get(), width, height, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0);
         if (!target)
             return failed(target.error());
-        auto staging =
-            create_nv12_texture(*d3d_->device.Get(), width, height, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ);
-        if (!staging)
-            return failed(staging.error());
         readback_target_ = std::move(*target);
-        readback_staging_ = std::move(*staging);
         readback_width_ = width;
         readback_height_ = height;
         return {};
     }
 
-    webrtc::scoped_refptr<webrtc::I420BufferInterface> D3d11TexturePool::read(ID3D11Texture2D& texture,
-                                                                              const TextureView& view) {
-        std::scoped_lock lock(readback_mutex_);
-        if (!video_processor_failed_) {
-            auto i420 = read_nv12(texture, view);
-            if (i420)
-                return *i420;
-            RTC_LOG(LS_WARNING) << "D3D11 readback: video processor " << hex(i420.error())
-                                << "; copying BGRA frames to the CPU instead";
-            video_processor_failed_ = true;
-        }
-        auto i420 = read_bgra(texture, view);
-        if (!i420) {
-            RTC_LOG(LS_WARNING) << "D3D11 readback: BGRA copy " << hex(i420.error());
-            return nullptr;
-        }
-        return *i420;
-    }
-
-    D3d11TexturePool::I420Result D3d11TexturePool::read_nv12(ID3D11Texture2D& texture, const TextureView& view) {
-        if (auto prepared = prepare_readback(view.width, view.height); !prepared)
-            return failed(prepared.error());
-        if (auto converted = readback_.convert(texture, view, *readback_target_.Get()); !converted)
-            return failed(converted.error());
-        context_->CopyResource(readback_staging_.Get(), readback_target_.Get());
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        const HRESULT status = context_->Map(readback_staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
-        if (FAILED(status))
-            return failed(status);
-        auto i420 = webrtc::I420Buffer::Create(view.width, view.height);
-        const auto* y = static_cast<const uint8_t*>(mapped.pData);
-        const int copied = libyuv::NV12ToI420(y,
-                                              static_cast<int>(mapped.RowPitch),
-                                              y + static_cast<size_t>(mapped.RowPitch) * even(view.height),
-                                              static_cast<int>(mapped.RowPitch),
-                                              i420->MutableDataY(),
-                                              i420->StrideY(),
-                                              i420->MutableDataU(),
-                                              i420->StrideU(),
-                                              i420->MutableDataV(),
-                                              i420->StrideV(),
-                                              view.width,
-                                              view.height);
-        context_->Unmap(readback_staging_.Get(), 0);
-        if (copied)
-            return failed(E_FAIL);
-        return i420;
-    }
-
     D3d11TexturePool::I420Result D3d11TexturePool::read_bgra(ID3D11Texture2D& texture, const TextureView& view) {
+        std::scoped_lock lock(readback_mutex_);
         if (!bgra_staging_) {
             D3D11_TEXTURE2D_DESC desc{};
             texture.GetDesc(&desc);
@@ -482,8 +611,36 @@ namespace driscord::media::detail {
 
     std::string D3d11FrameBuffer::storage_representation() const { return std::string(kStorage); }
 
+    webrtc::scoped_refptr<webrtc::NV12BufferInterface> D3d11FrameBuffer::mapped_nv12() {
+        std::call_once(nv12_once_, [this] { nv12_ = D3d11TexturePool::map_nv12(pool_, slot_, view_); });
+        return nv12_;
+    }
+
     webrtc::scoped_refptr<webrtc::I420BufferInterface> D3d11FrameBuffer::ToI420() {
-        return pool_->read(*slot_->texture.Get(), view_);
+        std::call_once(i420_once_, [this] {
+            if (auto nv12 = mapped_nv12()) {
+                i420_ = nv12->ToI420();
+                return;
+            }
+            auto i420 = pool_->read_bgra(*slot_->texture.Get(), view_);
+            if (!i420) {
+                RTC_LOG(LS_WARNING) << "D3D11 readback: BGRA copy " << hex(i420.error());
+                return;
+            }
+            i420_ = std::move(*i420);
+        });
+        return i420_;
+    }
+
+    webrtc::scoped_refptr<webrtc::VideoFrameBuffer> D3d11FrameBuffer::GetMappedFrameBuffer(std::span<Type> types) {
+        const auto accepts = [types](Type type) { return std::ranges::find(types, type) != types.end(); };
+        if (accepts(Type::kNV12)) {
+            if (auto nv12 = mapped_nv12())
+                return nv12;
+        }
+        if (accepts(Type::kI420))
+            return ToI420();
+        return nullptr;
     }
 
     webrtc::scoped_refptr<webrtc::VideoFrameBuffer> D3d11FrameBuffer::CropAndScale(int offset_x,

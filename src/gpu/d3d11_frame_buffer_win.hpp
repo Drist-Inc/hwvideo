@@ -7,17 +7,21 @@
 #include "api/scoped_refptr.h"
 #include "api/video/i420_buffer.h"
 #include "api/video/video_frame_buffer.h"
+#include "common_video/include/video_frame_buffer_pool.h"
 
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -40,6 +44,8 @@ namespace driscord::media::detail {
         Microsoft::WRL::ComPtr<ID3D11VideoContext> video_context_;
         Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> enumerator_;
         Microsoft::WRL::ComPtr<ID3D11VideoProcessor> processor_;
+        std::map<ID3D11Texture2D*, Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView>> inputs_;
+        std::map<ID3D11Texture2D*, Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView>> outputs_;
         int source_width_ = 0;
         int source_height_ = 0;
         int width_ = 0;
@@ -66,8 +72,6 @@ namespace driscord::media::detail {
         size_t slot_index = 0;
         uint64_t allocation_revision = 0;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
-        // Keep this lease until NVENC has completed and unmapped the input.
-        // Persistent NVENC registrations retain only texture, never this lease.
         std::shared_ptr<D3d11Slot> keep_alive;
     };
 
@@ -76,19 +80,29 @@ namespace driscord::media::detail {
         D3d11TexturePool(std::shared_ptr<D3dDevice> d3d, int width, int height);
 
         [[nodiscard]] std::expected<void, HRESULT> create_slots(size_t count);
+        [[nodiscard]] std::expected<void, HRESULT> create_external_slots(size_t count);
         [[nodiscard]] std::shared_ptr<D3d11Slot> acquire();
-        [[nodiscard]] webrtc::scoped_refptr<webrtc::I420BufferInterface> read(ID3D11Texture2D& texture,
-                                                                              const TextureView& view);
+        [[nodiscard]] std::shared_ptr<D3d11Slot> acquire(Microsoft::WRL::ComPtr<ID3D11Texture2D> texture,
+                                                         Microsoft::WRL::ComPtr<IUnknown> keep_alive);
         [[nodiscard]] const std::shared_ptr<D3dDevice>& d3d() const;
 
     private:
         friend class D3d11FrameBuffer;
+        class MappedNv12;
         using I420Result = std::expected<webrtc::scoped_refptr<webrtc::I420BufferInterface>, HRESULT>;
 
+        static webrtc::scoped_refptr<webrtc::NV12BufferInterface>
+        map_nv12(const std::shared_ptr<D3d11TexturePool>& pool,
+                 const std::shared_ptr<D3d11Slot>& slot,
+                 const TextureView& view);
         std::expected<std::optional<D3d11SharedNv12>, HRESULT> shared_nv12(const std::shared_ptr<D3d11Slot>& slot,
                                                                            const TextureView& view);
+        std::expected<Microsoft::WRL::ComPtr<ID3D11Texture2D>, HRESULT>
+        stage_nv12(const std::shared_ptr<D3d11Slot>& slot, const TextureView& view);
+        std::expected<Microsoft::WRL::ComPtr<ID3D11Texture2D>, HRESULT> take_staging(int width, int height);
+        void recycle_staging(Microsoft::WRL::ComPtr<ID3D11Texture2D> staging);
+        webrtc::scoped_refptr<webrtc::I420BufferInterface> to_i420(const webrtc::NV12BufferInterface& nv12);
         std::expected<void, HRESULT> prepare_readback(int width, int height);
-        I420Result read_nv12(ID3D11Texture2D& texture, const TextureView& view);
         I420Result read_bgra(ID3D11Texture2D& texture, const TextureView& view);
 
         const std::shared_ptr<D3dDevice> d3d_;
@@ -101,11 +115,13 @@ namespace driscord::media::detail {
         D3d11Converter readback_;
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> readback_target_;
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> readback_staging_;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> bgra_staging_;
-        bool video_processor_failed_ = false;
         int readback_width_ = 0;
         int readback_height_ = 0;
+        std::atomic<bool> video_processor_failed_{false};
+        std::mutex recycle_mutex_;
+        std::vector<Microsoft::WRL::ComPtr<ID3D11Texture2D>> idle_staging_;
+        webrtc::VideoFrameBufferPool i420_buffers_;
     };
 
     class D3d11FrameBuffer : public webrtc::VideoFrameBuffer {
@@ -118,6 +134,7 @@ namespace driscord::media::detail {
         int width() const override;
         int height() const override;
         webrtc::scoped_refptr<webrtc::I420BufferInterface> ToI420() override;
+        webrtc::scoped_refptr<webrtc::VideoFrameBuffer> GetMappedFrameBuffer(std::span<Type> types) override;
         webrtc::scoped_refptr<webrtc::VideoFrameBuffer> CropAndScale(int offset_x,
                                                                      int offset_y,
                                                                      int crop_width,
@@ -130,13 +147,18 @@ namespace driscord::media::detail {
         [[nodiscard]] const TextureView& view() const;
         [[nodiscard]] ID3D11Device* device() const;
         [[nodiscard]] uint64_t pool_revision() const;
-        // nullopt leaves uncommon extra views to the encoder's private texture ring.
         [[nodiscard]] std::expected<std::optional<D3d11SharedNv12>, HRESULT> shared_nv12() const;
 
     private:
+        webrtc::scoped_refptr<webrtc::NV12BufferInterface> mapped_nv12();
+
         const std::shared_ptr<D3d11TexturePool> pool_;
         const std::shared_ptr<D3d11Slot> slot_;
         const TextureView view_;
+        std::once_flag nv12_once_;
+        webrtc::scoped_refptr<webrtc::NV12BufferInterface> nv12_;
+        std::once_flag i420_once_;
+        webrtc::scoped_refptr<webrtc::I420BufferInterface> i420_;
     };
 
     class D3d11EncoderInput final {
@@ -185,6 +207,12 @@ namespace driscord::media::detail {
     };
 
     [[nodiscard]] std::expected<Microsoft::WRL::ComPtr<ID3D11Texture2D>, HRESULT>
-    create_nv12_texture(ID3D11Device& device, int width, int height, D3D11_USAGE usage, UINT bind, UINT cpu_access);
+    create_nv12_texture(ID3D11Device& device,
+                        int width,
+                        int height,
+                        D3D11_USAGE usage,
+                        UINT bind,
+                        UINT cpu_access,
+                        UINT misc = 0);
 
 } // namespace driscord::media::detail

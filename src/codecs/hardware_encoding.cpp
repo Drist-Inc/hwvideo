@@ -14,7 +14,7 @@
 namespace driscord::media::detail {
     namespace {
         std::optional<VideoEncodingMode> encoding_mode(std::string_view id) {
-            if (id == "software")
+            if (id == "software" || id == "auto")
                 return VideoEncodingMode::Software;
             if (id == "nvenc" || id.starts_with("nvenc:"))
                 return VideoEncodingMode::Nvenc;
@@ -41,8 +41,25 @@ namespace driscord::media::detail {
                 return " / NVENC (AV1, H.264)";
             return device.av1.supported ? " / NVENC (AV1)" : " / NVENC (H.264)";
         }
+        std::vector<VideoEncoderInfo> default_encoders() {
+            return {{"auto", "Automatic (GPU first)"}, {"software", "CPU (software)"}};
+        }
+        VideoEncodingMode backend_mode(HardwareBackend backend) {
+            switch (backend) {
+                case HardwareBackend::Nvenc:
+                    return VideoEncodingMode::Nvenc;
+                case HardwareBackend::MediaFoundation:
+                    return VideoEncodingMode::WindowsH264;
+                case HardwareBackend::Vaapi:
+                    return VideoEncodingMode::Vaapi;
+                case HardwareBackend::VideoToolbox:
+                    return VideoEncodingMode::VideoToolbox;
+            }
+            LOG_ERROR() << "Hardware video encoding: invalid backend " << static_cast<int>(backend);
+            return VideoEncodingMode::Software;
+        }
         std::vector<VideoEncoderInfo> discover(const NvencLoader& load, bool h264) {
-            std::vector<VideoEncoderInfo> result{{"software", "CPU (software)"}};
+            auto result = default_encoders();
 #if defined(_WIN32)
             auto api = load();
             for (const auto& adapter : enumerate_hardware_adapters(api ? *api : nullptr)) {
@@ -147,11 +164,32 @@ namespace driscord::media::detail {
                                   found->name};
 #endif
         }
+        std::expected<HardwareDevice, std::string> probe_auto(const NvencLoader& load, bool h264) {
+            std::string error = "No hardware encoder found";
+#if !defined(__APPLE__)
+            if (auto found = probe(load, "nvenc"))
+                return found;
+            else
+                error = found.error();
+#endif
+            if (!h264)
+                return std::unexpected(error);
+#if defined(_WIN32)
+            return probe(load, "mf");
+#else
+            for (const auto& encoder : platform_h264_encoders()) {
+                if (encoder.available)
+                    return probe(load, encoder.id);
+            }
+            return std::unexpected(error);
+#endif
+        }
     } // namespace
 
-    HardwareEncoding::HardwareEncoding(NvencLoader load, bool software_h264)
+    HardwareEncoding::HardwareEncoding(NvencLoader load, bool software_h264, DecodeProbe decode_probe)
         : load_(std::move(load))
-        , software_h264_(software_h264) {}
+        , software_h264_(software_h264)
+        , decode_probe_(std::move(decode_probe)) {}
     void HardwareEncoding::set_mode(VideoEncodingMode mode) {
         switch (mode) {
             case VideoEncodingMode::Software:
@@ -168,6 +206,8 @@ namespace driscord::media::detail {
     }
     VideoEncodingMode HardwareEncoding::mode() const {
         std::scoped_lock lock(mutex_);
+        if (encoder_ == "auto")
+            return found_.id.empty() ? VideoEncodingMode::Software : backend_mode(found_.backend);
         return encoding_mode(encoder_).value_or(VideoEncodingMode::Software);
     }
     void HardwareEncoding::set_encoder(std::string id) {
@@ -191,13 +231,13 @@ namespace driscord::media::detail {
         utils::DeadlineWorker discovery;
         auto result = discovery.run(kHardwareInitDeadline * 4,
                                     [load = load_, h264 = software_h264_] { return discover(load, h264); });
-        return result ? std::move(*result) : std::vector<VideoEncoderInfo>{{"software", "CPU (software)"}};
+        return result ? std::move(*result) : default_encoders();
     }
     void HardwareEncoding::list_encoders(std::function<void(std::vector<VideoEncoderInfo>)> done) {
         discovery_worker_.schedule([load = load_, h264 = software_h264_, done = std::move(done)] {
             utils::DeadlineWorker discovery;
             auto result = discovery.run(kHardwareInitDeadline * 4, [load, h264] { return discover(load, h264); });
-            done(result ? std::move(*result) : std::vector<VideoEncoderInfo>{{"software", "CPU (software)"}});
+            done(result ? std::move(*result) : default_encoders());
         });
     }
     void HardwareEncoding::new_call() {
@@ -227,7 +267,11 @@ namespace driscord::media::detail {
                 return;
             selected = encoder_;
         }
-        auto result = worker_.run(kHardwareInitDeadline, [load = load_, selected] { return probe(load, selected); });
+        const auto automatic = selected == "auto";
+        auto result = worker_.run(automatic ? kHardwareInitDeadline * 2 : kHardwareInitDeadline,
+                                  [load = load_, selected, automatic, h264 = software_h264_] {
+                                      return automatic ? probe_auto(load, h264) : probe(load, selected);
+                                  });
         std::scoped_lock lock(mutex_);
         if (state_ != State::Pending || encoder_ != selected)
             return;
@@ -245,14 +289,14 @@ namespace driscord::media::detail {
         }
     }
     std::optional<HardwareDevice> HardwareEncoding::device() {
-        if (mode() == VideoEncodingMode::Software)
+        if (encoder() == "software")
             return std::nullopt;
         probe_if_pending();
         std::scoped_lock lock(mutex_);
         return state_ == State::Ready ? std::optional(found_) : std::nullopt;
     }
     std::optional<HardwareDevice> HardwareEncoding::decoding_device() {
-        if (mode() == VideoEncodingMode::Software)
+        if (encoder() == "software")
             return std::nullopt;
         probe_if_pending();
         std::scoped_lock lock(mutex_);
@@ -260,6 +304,8 @@ namespace driscord::media::detail {
         return !found_.id.empty() ? std::optional(found_) : std::nullopt;
     }
     VideoCodec HardwareEncoding::screen_codec() {
+        if (encoder() == "auto")
+            probe_if_pending();
         switch (mode()) {
             case VideoEncodingMode::WindowsH264:
             case VideoEncodingMode::Vaapi:
@@ -276,5 +322,36 @@ namespace driscord::media::detail {
         }
         LOG_ERROR() << "screen_codec: invalid encoding mode";
         return VideoCodec::Av1;
+    }
+    void HardwareEncoding::set_render_adapter(int64_t luid) {
+        {
+            std::scoped_lock lock(mutex_);
+            render_adapter_ = luid;
+        }
+        discovery_worker_.schedule([this] { (void) decode_support(); });
+    }
+    int64_t HardwareEncoding::render_adapter() const {
+        std::scoped_lock lock(mutex_);
+        return render_adapter_;
+    }
+    DecodeSupport HardwareEncoding::decode_support() {
+        if (!decode_probe_ || encoder() == "software")
+            return {};
+        std::scoped_lock probe_lock(decode_probe_mutex_);
+        int64_t luid = 0;
+        {
+            std::scoped_lock lock(mutex_);
+            luid = render_adapter_;
+            if (const auto found = decode_support_.find(luid); found != decode_support_.end())
+                return found->second;
+        }
+        const auto result =
+            decode_worker_.run(kHardwareInitDeadline, [probe = decode_probe_, luid] { return probe(luid); });
+        if (!result)
+            LOG_WARNING() << "Hardware video decoding: probe timed out; using software video decoding";
+        const auto support = result.value_or(DecodeSupport{});
+        std::scoped_lock lock(mutex_);
+        decode_support_.emplace(luid, support);
+        return support;
     }
 } // namespace driscord::media::detail

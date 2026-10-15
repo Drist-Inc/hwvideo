@@ -1,90 +1,17 @@
+#include "media/video/codecs/ffmpeg_api.hpp"
 #include "media/video/codecs/h264_bitstream.hpp"
 #include "media/video/codecs/platform_h264.hpp"
 
 #include "third_party/libyuv/include/libyuv/convert.h"
 
-extern "C" {
-#include <libavcodec/avcodec.h>
-#include <libavutil/hwcontext.h>
-#include <libavutil/opt.h>
-}
 #include <cmath>
-#include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
-#include <mutex>
 #include <string_view>
 #include <utility>
 
 namespace driscord::media::detail {
     namespace {
-#define CODEC_FUNCTIONS(X)                                                                                             \
-    X(avcodec_version)                                                                                                 \
-    X(avcodec_find_encoder_by_name)                                                                                    \
-    X(avcodec_alloc_context3)                                                                                          \
-    X(avcodec_free_context)                                                                                            \
-    X(avcodec_open2)                                                                                                   \
-    X(avcodec_send_frame) X(avcodec_receive_packet) X(av_packet_alloc) X(av_packet_free) X(av_packet_unref)
-#define UTIL_FUNCTIONS(X)                                                                                              \
-    X(avutil_version)                                                                                                  \
-    X(av_frame_alloc)                                                                                                  \
-    X(av_frame_free)                                                                                                   \
-    X(av_frame_unref)                                                                                                  \
-    X(av_frame_get_buffer)                                                                                             \
-    X(av_frame_make_writable)                                                                                          \
-    X(av_buffer_ref)                                                                                                   \
-    X(av_buffer_unref)                                                                                                 \
-    X(av_hwdevice_ctx_create)                                                                                          \
-    X(av_hwframe_ctx_alloc)                                                                                            \
-    X(av_hwframe_ctx_init) X(av_hwframe_get_buffer) X(av_hwframe_transfer_data) X(av_opt_set_int) X(av_opt_set)
-        struct Api {
-            ~Api();
-            void* codec = nullptr;
-            void* util = nullptr;
-#define DECLARE_FUNCTION(name) decltype(&::name) name = nullptr;
-            CODEC_FUNCTIONS(DECLARE_FUNCTION)
-            UTIL_FUNCTIONS(DECLARE_FUNCTION)
-#undef DECLARE_FUNCTION
-        };
-        Api::~Api() {
-            if (codec)
-                dlclose(codec);
-            if (util)
-                dlclose(util);
-        }
-        std::shared_ptr<Api> load_api() {
-            static std::mutex mutex;
-            static std::weak_ptr<Api> cached;
-            std::scoped_lock lock(mutex);
-            if (auto api = cached.lock())
-                return api;
-            auto api = std::make_shared<Api>();
-            // Qt's FFmpeg distribution resolves optional VAAPI/OpenSSL stubs
-            // during library initialization, so eager relocation fails to load it.
-            api->util = dlopen("libavutil.so.59", RTLD_LAZY | RTLD_LOCAL);
-            api->codec = dlopen("libavcodec.so.61", RTLD_LAZY | RTLD_LOCAL);
-            if (!api->codec || !api->util)
-                return nullptr;
-#define LOAD_CODEC(name)                                                                                               \
-    api->name = reinterpret_cast<decltype(api->name)>(dlsym(api->codec, #name));                                       \
-    if (!api->name)                                                                                                    \
-        return nullptr;
-#define LOAD_UTIL(name)                                                                                                \
-    api->name = reinterpret_cast<decltype(api->name)>(dlsym(api->util, #name));                                        \
-    if (!api->name)                                                                                                    \
-        return nullptr;
-            CODEC_FUNCTIONS(LOAD_CODEC)
-            UTIL_FUNCTIONS(LOAD_UTIL)
-#undef LOAD_CODEC
-#undef LOAD_UTIL
-            if ((api->avcodec_version() >> 16) != LIBAVCODEC_VERSION_MAJOR ||
-                (api->avutil_version() >> 16) != LIBAVUTIL_VERSION_MAJOR)
-                return nullptr;
-            cached = api;
-            return api;
-        }
-#undef CODEC_FUNCTIONS
-#undef UTIL_FUNCTIONS
         std::string gpu_name(const std::string& node) {
             const auto base =
                 std::filesystem::path("/sys/class/drm") / std::filesystem::path(node).filename() / "device";
@@ -133,13 +60,13 @@ namespace driscord::media::detail {
         private:
             const std::string id_;
             const std::string name_;
-            std::shared_ptr<Api> api_;
+            std::shared_ptr<const FfmpegApi> api_;
             uint32_t bitrate_ = 0;
             long fps_ = 0;
             AVBufferRef* device_ = nullptr;
             AVBufferRef* pool_ = nullptr;
             AVCodecContext* context_ = nullptr;
-            AVFrame* input_ = nullptr;
+            AVFrame* mapped_ = nullptr;
             AVFrame* hardware_ = nullptr;
             AVPacket* packet_ = nullptr;
             int64_t pts_ = 0;
@@ -161,7 +88,7 @@ namespace driscord::media::detail {
             if (!api_)
                 return;
             api_->av_packet_free(&packet_);
-            api_->av_frame_free(&input_);
+            api_->av_frame_free(&mapped_);
             api_->av_frame_free(&hardware_);
             api_->avcodec_free_context(&context_);
             api_->av_buffer_unref(&pool_);
@@ -172,7 +99,7 @@ namespace driscord::media::detail {
             if (settings.codec != VideoCodec::H264 || !id_.starts_with(kNodePrefix))
                 return fault("Selected encoder is unavailable");
             if (!api_)
-                api_ = load_api();
+                api_ = load_ffmpeg_api();
             if (!api_)
                 return fault("Selected encoder is unavailable");
             const auto node = id_.substr(6);
@@ -210,16 +137,11 @@ namespace driscord::media::detail {
             api_->av_opt_set_int(context_->priv_data, "async_depth", 1, 0);
             if (api_->avcodec_open2(context_, codec, nullptr) < 0)
                 return fault("VA-API does not support this H.264 configuration");
-            input_ = api_->av_frame_alloc();
+            mapped_ = api_->av_frame_alloc();
             hardware_ = api_->av_frame_alloc();
             packet_ = api_->av_packet_alloc();
-            if (!input_ || !hardware_ || !packet_)
+            if (!mapped_ || !hardware_ || !packet_)
                 return fault("Cannot allocate VA-API input/output");
-            input_->format = AV_PIX_FMT_NV12;
-            input_->width = settings.width;
-            input_->height = settings.height;
-            if (api_->av_frame_get_buffer(input_, 32) < 0)
-                return fault("Cannot allocate NV12 input");
             pts_ = 0;
             bitrate_ = settings.bitrate;
             fps_ = fps;
@@ -230,25 +152,28 @@ namespace driscord::media::detail {
             const auto* frame = buffer.GetI420();
             if (!frame || !context_ || frame->width() != context_->width || frame->height() != context_->height)
                 return fault("VA-API input does not match the session");
-            if (api_->av_frame_make_writable(input_) < 0)
-                return fault("NV12 input is unavailable");
-            if (libyuv::I420ToNV12(frame->DataY(),
-                                   frame->StrideY(),
-                                   frame->DataU(),
-                                   frame->StrideU(),
-                                   frame->DataV(),
-                                   frame->StrideV(),
-                                   input_->data[0],
-                                   input_->linesize[0],
-                                   input_->data[1],
-                                   input_->linesize[1],
-                                   frame->width(),
-                                   frame->height()))
-                return fault("NV12 conversion failed");
             api_->av_frame_unref(hardware_);
-            if (api_->av_hwframe_get_buffer(pool_, hardware_, 0) < 0 ||
-                api_->av_hwframe_transfer_data(hardware_, input_, 0) < 0)
+            api_->av_frame_unref(mapped_);
+            if (api_->av_hwframe_get_buffer(pool_, hardware_, 0) < 0)
                 return fault("VA-API frame upload failed");
+            mapped_->format = AV_PIX_FMT_NV12;
+            if (api_->av_hwframe_map(mapped_, hardware_, AV_HWFRAME_MAP_WRITE | AV_HWFRAME_MAP_OVERWRITE) < 0)
+                return fault("VA-API frame mapping failed");
+            const int converted = libyuv::I420ToNV12(frame->DataY(),
+                                                     frame->StrideY(),
+                                                     frame->DataU(),
+                                                     frame->StrideU(),
+                                                     frame->DataV(),
+                                                     frame->StrideV(),
+                                                     mapped_->data[0],
+                                                     mapped_->linesize[0],
+                                                     mapped_->data[1],
+                                                     mapped_->linesize[1],
+                                                     frame->width(),
+                                                     frame->height());
+            api_->av_frame_unref(mapped_);
+            if (converted)
+                return fault("NV12 conversion failed");
             hardware_->pts = pts_++;
             hardware_->pict_type = key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
             if (api_->avcodec_send_frame(context_, hardware_) < 0)
@@ -268,7 +193,7 @@ namespace driscord::media::detail {
     }
     std::vector<VideoEncoderInfo> platform_h264_encoders() {
         std::vector<VideoEncoderInfo> result;
-        auto api = load_api();
+        auto api = load_ffmpeg_api();
         if (!api || !api->avcodec_find_encoder_by_name("h264_vaapi"))
             return result;
         std::error_code error;

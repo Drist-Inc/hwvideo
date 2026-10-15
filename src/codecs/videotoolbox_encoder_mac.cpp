@@ -98,7 +98,7 @@ namespace driscord::media::detail {
             unsigned fps_ = 30;
             int64_t pts_ = 0;
             std::mutex mutex_;
-            std::vector<uint8_t> bytes_;
+            webrtc::scoped_refptr<webrtc::EncodedImageBuffer> encoded_;
             std::string error_;
         };
         VideoToolboxBackend::VideoToolboxBackend(std::string id)
@@ -242,10 +242,8 @@ namespace driscord::media::detail {
                 error_ = "Invalid VideoToolbox H.264 description";
                 return;
             }
-            const auto append = [this](const uint8_t* data, size_t size) {
-                bytes_.insert(bytes_.end(), {0, 0, 0, 1});
-                bytes_.insert(bytes_.end(), data, data + size);
-            };
+            std::vector<std::pair<const uint8_t*, size_t>> sets;
+            size_t total = 0;
             for (size_t i = 0; i < count; ++i) {
                 if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(description,
                                                                        i,
@@ -256,31 +254,63 @@ namespace driscord::media::detail {
                     error_ = "Missing H.264 parameter set";
                     return;
                 }
-                append(parameter, parameter_size);
+                sets.emplace_back(parameter, parameter_size);
+                total += 4 + parameter_size;
             }
             const auto block = CMSampleBufferGetDataBuffer(sample);
             if (!block) {
                 error_ = "Missing VideoToolbox bitstream";
                 return;
             }
-            std::vector<uint8_t> data(CMBlockBufferGetDataLength(block));
-            if (CMBlockBufferCopyDataBytes(block, 0, data.size(), data.data()) != noErr) {
-                error_ = "Cannot read VideoToolbox bitstream";
-                return;
+            const size_t length = CMBlockBufferGetDataLength(block);
+            char* pointer = nullptr;
+            size_t contiguous = 0;
+            std::vector<uint8_t> copy;
+            const uint8_t* data = nullptr;
+            if (CMBlockBufferGetDataPointer(block, 0, &contiguous, nullptr, &pointer) == noErr &&
+                contiguous == length) {
+                data = reinterpret_cast<const uint8_t*>(pointer);
+            } else {
+                copy.resize(length);
+                if (CMBlockBufferCopyDataBytes(block, 0, length, copy.data()) != noErr) {
+                    error_ = "Cannot read VideoToolbox bitstream";
+                    return;
+                }
+                data = copy.data();
             }
             size_t offset = 0;
-            while (offset + static_cast<size_t>(length_size) <= data.size()) {
+            while (offset + static_cast<size_t>(length_size) <= length) {
                 uint32_t size = 0;
                 for (int i = 0; i < length_size; ++i) size = (size << 8) | data[offset++];
-                if (!size || size > data.size() - offset) {
+                if (!size || size > length - offset) {
                     error_ = "Invalid H.264 NAL length";
                     return;
                 }
-                append(data.data() + offset, size);
+                total += 4 + size;
                 offset += size;
             }
-            if (offset != data.size())
+            if (offset != length) {
                 error_ = "Incomplete H.264 NAL unit";
+                return;
+            }
+            encoded_ = webrtc::EncodedImageBuffer::Create(total);
+            uint8_t* out = encoded_->data();
+            const auto append = [&out](const uint8_t* source, size_t size) {
+                *out++ = 0;
+                *out++ = 0;
+                *out++ = 0;
+                *out++ = 1;
+                std::memcpy(out, source, size);
+                out += size;
+            };
+            for (const auto& [set, size] : sets) append(set, size);
+            offset = 0;
+            while (offset < length) {
+                uint32_t size = 0;
+                for (int i = 0; i < length_size; ++i) size = (size << 8) | data[offset++];
+                append(data + offset, size);
+                offset += size;
+            }
         }
         std::expected<EncodedFrame, EncoderFault>
         VideoToolboxBackend::encode(const webrtc::VideoFrameBuffer& buffer, uint32_t, bool key) {
@@ -289,7 +319,7 @@ namespace driscord::media::detail {
                 return fault("VideoToolbox input does not match the session");
             {
                 std::scoped_lock lock(mutex_);
-                bytes_.clear();
+                encoded_ = nullptr;
                 error_.clear();
             }
             CVPixelBufferRef input = nullptr;
@@ -344,12 +374,12 @@ namespace driscord::media::detail {
             std::scoped_lock lock(mutex_);
             if (!error_.empty())
                 return fault(error_);
-            if (bytes_.empty())
+            if (!encoded_)
                 return fault("VideoToolbox returned an empty frame");
-            const bool idr = h264_has_idr(bytes_);
+            const bool idr = h264_has_idr(std::span<const uint8_t>(encoded_->data(), encoded_->size()));
             if (key && !idr)
                 return fault("VideoToolbox did not produce the requested IDR frame");
-            return EncodedFrame{webrtc::EncodedImageBuffer::Create(bytes_.data(), bytes_.size()), idr};
+            return EncodedFrame{std::move(encoded_), idr};
         }
     } // namespace
     std::shared_ptr<EncoderBackend> create_platform_h264_backend(const std::string& id) {

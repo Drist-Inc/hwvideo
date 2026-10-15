@@ -327,9 +327,6 @@ namespace driscord::media::detail {
             }
             if (params.native) {
                 d3d_->device->GetImmediateContext(&context_);
-                textures_ = std::make_unique<D3d11EncoderInput>(d3d_, params.width, params.height);
-                if (auto created = textures_->create(); !created)
-                    return failure("NV12 texture ring", created.error());
             } else if (auto textures = create_textures(params.width, params.height); !textures) {
                 return textures;
             }
@@ -434,14 +431,20 @@ namespace driscord::media::detail {
             read = contiguous->Lock(&bytes, nullptr, &length);
             if (FAILED(read))
                 return failure("IMFMediaBuffer::Lock", read);
-            std::vector<uint8_t> copy(bytes, bytes + length);
-            contiguous->Unlock();
-            if (copy.empty())
+            const std::span<const uint8_t> payload(bytes, length);
+            if (payload.empty()) {
+                contiguous->Unlock();
                 return failure("Unexpected encoder output", MF_E_UNEXPECTED);
-            const bool key = h264_has_idr(copy);
-            if (key && !sequence_header_.empty() && !has_parameter_sets(copy))
-                copy.insert(copy.begin(), sequence_header_.begin(), sequence_header_.end());
-            return EncodedFrame{webrtc::EncodedImageBuffer::Create(copy.data(), copy.size()), key};
+            }
+            const bool key = h264_has_idr(payload);
+            const size_t header =
+                key && !sequence_header_.empty() && !has_parameter_sets(payload) ? sequence_header_.size() : 0;
+            auto image = webrtc::EncodedImageBuffer::Create(header + payload.size());
+            if (header)
+                std::memcpy(image->data(), sequence_header_.data(), header);
+            std::memcpy(image->data() + header, payload.data(), payload.size());
+            contiguous->Unlock();
+            return EncodedFrame{std::move(image), key};
         }
 
         std::expected<EncodedFrame, EncoderFault>
@@ -472,8 +475,24 @@ namespace driscord::media::detail {
         std::expected<EncodedFrame, EncoderFault> MfBackend::encode_texture(const D3d11FrameBuffer& frame,
                                                                             bool force_key) {
             ensure_com_mta();
-            if (!transform_ || !textures_)
+            if (!transform_)
                 return failure("encoder closed", MF_E_SHUTDOWN);
+            auto shared = frame.shared_nv12();
+            if (!shared)
+                return failure("Shared BGRA to NV12 video processor", shared.error());
+            if (*shared) {
+                auto sample = make_sample(*(*shared)->texture.Get());
+                if (!sample)
+                    return std::unexpected(sample.error());
+                return encode_sample(*sample->Get(), force_key);
+            }
+            if (!textures_) {
+                textures_ = std::make_unique<D3d11EncoderInput>(d3d_, width_, height_);
+                if (auto created = textures_->create(); !created) {
+                    textures_.reset();
+                    return failure("NV12 texture ring", created.error());
+                }
+            }
             auto nv12 = textures_->convert(frame);
             if (!nv12)
                 return failure("BGRA to NV12 video processor", nv12.error());

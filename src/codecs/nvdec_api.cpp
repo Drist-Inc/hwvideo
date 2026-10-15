@@ -3,13 +3,7 @@
 
 #include "absl/strings/match.h"
 
-#include <bit>
-#include <cstring>
-
-#if defined(_WIN32)
-#include "media/video/gpu/d3d11_device_win.hpp"
-#include <windows.h>
-#elif defined(__linux__)
+#if defined(__linux__)
 #include <dlfcn.h>
 #endif
 
@@ -19,12 +13,7 @@ namespace driscord::media::detail {
         using FreeHost = NvdecApi::FreeHost;
 
         std::shared_ptr<void> open_library(const char* name) {
-#if defined(_WIN32)
-            return {LoadLibraryExA(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32), [](void* handle) {
-                        if (handle)
-                            FreeLibrary(static_cast<HMODULE>(handle));
-                    }};
-#elif defined(__linux__)
+#if defined(__linux__)
             return {dlopen(name, RTLD_NOW | RTLD_LOCAL), [](void* handle) {
                         if (handle)
                             dlclose(handle);
@@ -39,9 +28,7 @@ namespace driscord::media::detail {
         T symbol(const std::shared_ptr<void>& library, const char* name) {
             if (!library)
                 return nullptr;
-#if defined(_WIN32)
-            return std::bit_cast<T>(GetProcAddress(static_cast<HMODULE>(library.get()), name));
-#elif defined(__linux__)
+#if defined(__linux__)
             return reinterpret_cast<T>(dlsym(library.get(), name));
 #else
             (void) name;
@@ -56,13 +43,8 @@ namespace driscord::media::detail {
 
     std::shared_ptr<NvdecApi> load_nvdec_api() {
         auto api = std::make_shared<NvdecApi>();
-#if defined(_WIN32)
-        api->cuda = open_library("nvcuda.dll");
-        api->cuvid = open_library("nvcuvid.dll");
-#else
         api->cuda = open_library("libcuda.so.1");
         api->cuvid = open_library("libnvcuvid.so.1");
-#endif
         api->init = symbol<tcuInit*>(api->cuda, "cuInit");
         api->device_count = symbol<tcuDeviceGetCount*>(api->cuda, "cuDeviceGetCount");
         api->device_get = symbol<tcuDeviceGet*>(api->cuda, "cuDeviceGet");
@@ -104,38 +86,13 @@ namespace driscord::media::detail {
         return std::nullopt;
     }
 
-    bool nvdec_adapter(const HardwareDevice& hardware) {
-#if defined(_WIN32)
-        return (hardware.backend == HardwareBackend::Nvenc || hardware.backend == HardwareBackend::MediaFoundation) &&
-               hardware.d3d && hardware.d3d->vendor == kNvidiaVendor;
-#else
-        return hardware.backend == HardwareBackend::Nvenc;
-#endif
-    }
+    bool nvdec_adapter(const HardwareDevice& hardware) { return hardware.backend == HardwareBackend::Nvenc; }
 
     std::optional<CUdevice> nvdec_device(const NvdecApi& api, const HardwareDevice& hardware) {
         if (!nvdec_adapter(hardware))
             return std::nullopt;
-#if defined(_WIN32)
-        if (!api.device_luid)
-            return std::nullopt;
-        int count{};
-        if (api.device_count(&count) != CUDA_SUCCESS)
-            return std::nullopt;
-        for (int ordinal = 0; ordinal < count; ++ordinal) {
-            CUdevice device{};
-            char luid[sizeof(LUID)]{};
-            unsigned int node_mask{};
-            if (api.device_get(&device, ordinal) == CUDA_SUCCESS &&
-                api.device_luid(luid, &node_mask, device) == CUDA_SUCCESS &&
-                std::memcmp(luid, &hardware.d3d->luid, sizeof(LUID)) == 0)
-                return device;
-        }
-        return std::nullopt;
-#else
         CUdevice device{};
         return api.device_get(&device, hardware.device.ordinal) == CUDA_SUCCESS ? std::optional(device) : std::nullopt;
-#endif
     }
 
     CUVIDDECODECAPS nvdec_caps(const NvdecApi& api, cudaVideoCodec codec) {
