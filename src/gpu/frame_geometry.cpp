@@ -24,6 +24,12 @@ namespace driscord::media::detail {
         };
     }
 
+    FrameSize fit_nv12_within(int width, int height, int max_width, int max_height) {
+        const auto fitted = max_width > 0 && max_height > 0 ? fit_within(width, height, max_width, max_height)
+                                                            : FrameSize{width, height};
+        return {.width = std::max(2, fitted.width & ~1), .height = std::max(2, fitted.height & ~1)};
+    }
+
     std::optional<TextureView> crop_and_scale(const TextureView& view, const PixelRect& crop, int width, int height) {
         if (width <= 0 || height <= 0 || view.width <= 0 || view.height <= 0 || crop.width <= 0 || crop.height <= 0 ||
             crop.x < 0 || crop.y < 0 || crop.x > view.width - crop.width || crop.y > view.height - crop.height)
@@ -67,6 +73,23 @@ namespace driscord::media::detail {
         }
         LOG_ERROR() << "choose_capture_route: no kind " << static_cast<int>(kind);
         return CaptureRoute::Cpu;
+    }
+
+    PreviewRoute choose_preview_route(PreviewMode mode, int64_t capture_adapter, int64_t render_adapter) {
+        if (capture_adapter == 0 || capture_adapter != render_adapter)
+            return PreviewRoute::Cpu;
+        switch (mode) {
+            case PreviewMode::Bounded:
+            case PreviewMode::FullResolution:
+                return PreviewRoute::Gpu;
+            case PreviewMode::Disabled:
+            case PreviewMode::Remote:
+            case PreviewMode::BoundedAndRemote:
+            case PreviewMode::FullResolutionAndRemote:
+                return PreviewRoute::Cpu;
+        }
+        LOG_ERROR() << "choose_preview_route: no mode " << static_cast<int>(mode);
+        return PreviewRoute::Cpu;
     }
 
 } // namespace driscord::media::detail

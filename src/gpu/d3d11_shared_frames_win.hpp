@@ -4,26 +4,19 @@
 
 #include <d3d11.h>
 
+#include <expected>
+#include <functional>
 #include <memory>
 
-namespace driscord::media {
+namespace driscord::media::detail {
 
-    class D3d11FrameReader final {
-    public:
-        [[nodiscard]] static std::shared_ptr<D3d11FrameReader> create(ID3D11Device* device,
-                                                                      ID3D11DeviceContext* context);
-        ~D3d11FrameReader();
-        D3d11FrameReader(const D3d11FrameReader&) = delete;
-        D3d11FrameReader& operator=(const D3d11FrameReader&) = delete;
+    class D3d11SharedFrames;
 
-        [[nodiscard]] ID3D11Texture2D* begin_read(const GpuVideoFrameView& frame);
-        void end_read(const GpuVideoFrameView& frame);
+    [[nodiscard]] std::shared_ptr<D3d11SharedFrames> create_render_frames(ID3D11Device& device);
+    [[nodiscard]] std::expected<std::shared_ptr<const GpuFrame>, HRESULT>
+    render_frame(D3d11SharedFrames& frames,
+                 int width,
+                 int height,
+                 const std::function<HRESULT(ID3D11Texture2D& target)>& draw);
 
-        struct Impl;
-
-    private:
-        explicit D3d11FrameReader(std::unique_ptr<Impl> impl);
-        std::unique_ptr<Impl> impl_;
-    };
-
-} // namespace driscord::media
+} // namespace driscord::media::detail

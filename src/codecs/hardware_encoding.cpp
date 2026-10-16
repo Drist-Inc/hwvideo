@@ -295,14 +295,6 @@ namespace driscord::media::detail {
         std::scoped_lock lock(mutex_);
         return state_ == State::Ready ? std::optional(found_) : std::nullopt;
     }
-    std::optional<HardwareDevice> HardwareEncoding::decoding_device() {
-        if (encoder() == "software")
-            return std::nullopt;
-        probe_if_pending();
-        std::scoped_lock lock(mutex_);
-        // An encoder failure does not make this adapter's decoder unavailable.
-        return !found_.id.empty() ? std::optional(found_) : std::nullopt;
-    }
     VideoCodec HardwareEncoding::screen_codec() {
         if (encoder() == "auto")
             probe_if_pending();

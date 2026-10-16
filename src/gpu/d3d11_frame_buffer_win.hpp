@@ -200,6 +200,8 @@ namespace driscord::media::detail {
         [[nodiscard]] std::expected<std::optional<BgraVideoFrameView>, HRESULT>
         poll(const D3d11FrameBuffer& frame, int64_t timestamp_us, Mode mode = Mode::Bounded);
         [[nodiscard]] std::expected<std::optional<BgraVideoFrameView>, HRESULT> collect();
+        [[nodiscard]] std::expected<std::optional<GpuVideoFrameView>, HRESULT>
+        draw(const D3d11FrameBuffer& frame, int64_t timestamp_us, Mode mode);
 
     private:
         struct Impl;

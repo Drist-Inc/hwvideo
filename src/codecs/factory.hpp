@@ -10,7 +10,6 @@ namespace driscord::media::detail {
     struct NvencApi;
     struct NvencDevice;
     class HardwareEncoding;
-    class DecodeResolutionLimit;
     bool mf_encodes(const webrtc::SdpVideoFormat& format);
     bool nvenc_encodes(const NvencDevice& device, const webrtc::SdpVideoFormat& format);
     bool builtin_offers_h264();
@@ -19,7 +18,6 @@ namespace driscord::media::detail {
     std::unique_ptr<webrtc::VideoEncoderFactory>
     create_video_encoder_factory(std::shared_ptr<HardwareEncoding> hardware);
     std::unique_ptr<webrtc::VideoDecoderFactory>
-    create_video_decoder_factory(std::shared_ptr<HardwareEncoding> hardware,
-                                 std::shared_ptr<const DecodeResolutionLimit> limit = {});
+    create_video_decoder_factory(std::shared_ptr<HardwareEncoding> hardware);
     std::unique_ptr<webrtc::VideoEncoderFactory> create_video_encoder_factory(std::shared_ptr<NvencApi> api);
 } // namespace driscord::media::detail

@@ -7,6 +7,8 @@
 #if defined(_WIN32)
 #include "media/video/gpu/d3d11_device_win.hpp"
 #include "media/video/gpu/d3d11_frame_buffer_win.hpp"
+#elif defined(__linux__)
+#include "media/video/gpu/cuda_frames_linux.hpp"
 #endif
 
 #include "api/video/i420_buffer.h"
@@ -51,12 +53,17 @@ namespace driscord::media::detail {
             return NV_ENC_ERR_GENERIC;
         }
 
-        bool texture_frame(const webrtc::VideoFrameBuffer& buffer, const std::shared_ptr<D3dDevice>& d3d) {
+        bool native_frame(const webrtc::VideoFrameBuffer& buffer, const std::shared_ptr<D3dDevice>& d3d, int) {
             const auto* native = D3d11FrameBuffer::from(buffer);
             return native && d3d && native->device() == d3d->device.Get();
         }
+#elif defined(__linux__)
+        bool native_frame(const webrtc::VideoFrameBuffer& buffer, const std::shared_ptr<D3dDevice>&, int ordinal) {
+            const auto* native = CudaFrameBuffer::from(buffer);
+            return native && native->pool()->ordinal() == ordinal && native->whole();
+        }
 #else
-        bool texture_frame(const webrtc::VideoFrameBuffer&, const std::shared_ptr<D3dDevice>&) { return false; }
+        bool native_frame(const webrtc::VideoFrameBuffer&, const std::shared_ptr<D3dDevice>&, int) { return false; }
 #endif
 
         const GUID& codec_guid(VideoCodec codec) {
@@ -148,7 +155,9 @@ namespace driscord::media::detail {
             std::expected<EncodedFrame, EncoderFault>
             encode_i420(const webrtc::I420BufferInterface& i420, uint32_t rtp_timestamp, bool force_key);
             std::expected<EncodedFrame, EncoderFault>
-            encode_texture(const webrtc::VideoFrameBuffer& frame, uint32_t rtp_timestamp, bool force_key);
+            encode_native(const webrtc::VideoFrameBuffer& frame, uint32_t rtp_timestamp, bool force_key);
+            std::expected<EncodedFrame, EncoderFault>
+            encode_registered(NV_ENC_REGISTERED_PTR resource, uint32_t pitch, uint32_t rtp_timestamp, bool force_key);
             void set_rate_config(uint32_t bitrate, double fps);
             std::expected<EncodedFrame, EncoderFault> submit(NV_ENC_INPUT_PTR input,
                                                              NV_ENC_BUFFER_FORMAT format,
@@ -177,6 +186,14 @@ namespace driscord::media::detail {
             uint64_t shared_pool_revision_ = 0;
             std::unique_ptr<D3d11EncoderInput> textures_;
             std::vector<NV_ENC_REGISTERED_PTR> registered_;
+#elif defined(__linux__)
+            struct SharedRegistration {
+                NV_ENC_REGISTERED_PTR resource{};
+                std::shared_ptr<CudaNv12Pool> pool;
+            };
+            std::expected<void, EncoderFault> release_shared_registrations();
+            std::array<SharedRegistration, kCaptureTextureSlots> shared_registered_{};
+            uint64_t shared_pool_revision_ = 0;
 #endif
         };
 
@@ -188,7 +205,7 @@ namespace driscord::media::detail {
         NvencBackend::~NvencBackend() { close(); }
 
         bool NvencBackend::native_input(const webrtc::VideoFrameBuffer& buffer) const {
-            return texture_frame(buffer, d3d_);
+            return native_frame(buffer, d3d_, ordinal_);
         }
 
         std::string NvencBackend::name() const { return "NVENC"; }
@@ -196,32 +213,39 @@ namespace driscord::media::detail {
         bool NvencBackend::trusted_rate_control() const { return false; }
 
         void NvencBackend::close() {
-#if defined(_WIN32)
-            (void) release_shared_registrations();
-            for (auto& resource : registered_) {
-                if (resource)
-                    session_.functions().nvEncUnregisterResource(session_.handle(), resource);
-            }
-            registered_.clear();
+            {
+                const NvencSession::Current current(session_);
+#if defined(_WIN32) || defined(__linux__)
+                (void) release_shared_registrations();
 #endif
-            for (auto& buffer : buffers_) {
-                if (buffer.input)
-                    session_.functions().nvEncDestroyInputBuffer(session_.handle(), buffer.input);
-                if (buffer.output)
-                    session_.functions().nvEncDestroyBitstreamBuffer(session_.handle(), buffer.output);
-                buffer = {};
+#if defined(_WIN32)
+                for (auto& resource : registered_) {
+                    if (resource)
+                        session_.functions().nvEncUnregisterResource(session_.handle(), resource);
+                }
+                registered_.clear();
+#endif
+                for (auto& buffer : buffers_) {
+                    if (buffer.input)
+                        session_.functions().nvEncDestroyInputBuffer(session_.handle(), buffer.input);
+                    if (buffer.output)
+                        session_.functions().nvEncDestroyBitstreamBuffer(session_.handle(), buffer.output);
+                    buffer = {};
+                }
             }
             session_.close();
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
             // A failed unregister must keep the texture alive until the
             // encoder session has released its remaining resource handles.
             shared_registered_ = {};
             shared_pool_revision_ = 0;
+#endif
+#if defined(_WIN32)
             textures_.reset();
 #endif
         }
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
         std::expected<void, EncoderFault> NvencBackend::release_shared_registrations() {
             for (auto& registration : shared_registered_) {
                 if (registration.resource) {
@@ -326,8 +350,11 @@ namespace driscord::media::detail {
 
         std::expected<EncodedFrame, EncoderFault>
         NvencBackend::encode(const webrtc::VideoFrameBuffer& buffer, uint32_t rtp_timestamp, bool key) {
+            const NvencSession::Current current(session_);
+            if (!current.entered())
+                return std::unexpected(driver_error("cuCtxPushCurrent", NV_ENC_ERR_GENERIC));
             if (native_)
-                return encode_texture(buffer, rtp_timestamp, key);
+                return encode_native(buffer, rtp_timestamp, key);
             const auto* i420 = buffer.GetI420();
             if (!i420)
                 return std::unexpected(driver_error("Not an I420 frame", NV_ENC_ERR_INVALID_PARAM));
@@ -371,7 +398,7 @@ namespace driscord::media::detail {
         }
 
         std::expected<EncodedFrame, EncoderFault>
-        NvencBackend::encode_texture(const webrtc::VideoFrameBuffer& frame, uint32_t rtp_timestamp, bool force_key) {
+        NvencBackend::encode_native(const webrtc::VideoFrameBuffer& frame, uint32_t rtp_timestamp, bool force_key) {
 #if defined(_WIN32)
             const auto* native = D3d11FrameBuffer::from(frame);
             if (!native)
@@ -438,9 +465,58 @@ namespace driscord::media::detail {
                     shared_registration->allocation_revision = (**shared).allocation_revision;
                 }
             }
+            return encode_registered(*resource, params_.encodeWidth, rtp_timestamp, force_key);
+#elif defined(__linux__)
+            const auto* native = CudaFrameBuffer::from(frame);
+            if (!native || !native->whole())
+                return std::unexpected(driver_error("Not a whole CUDA NV12 frame", NV_ENC_ERR_INVALID_PARAM));
+            const auto& pool = native->pool();
+            const auto& slot = native->slot();
+            if (pool->width() != static_cast<int>(params_.encodeWidth) ||
+                pool->height() != static_cast<int>(params_.encodeHeight) || slot.index >= shared_registered_.size() ||
+                slot.pitch % 4 || slot.pitch > std::numeric_limits<uint32_t>::max())
+                return std::unexpected(driver_error("Invalid CUDA NV12 slot", NV_ENC_ERR_INVALID_PARAM));
+            if (shared_pool_revision_ != pool->revision()) {
+                if (auto released = release_shared_registrations(); !released)
+                    return std::unexpected(released.error());
+                shared_pool_revision_ = pool->revision();
+            }
+            auto& registration = shared_registered_[slot.index];
+            if (!registration.resource) {
+                NV_ENC_REGISTER_RESOURCE resource{};
+                resource.version = NV_ENC_REGISTER_RESOURCE_VER;
+                resource.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
+                resource.width = params_.encodeWidth;
+                resource.height = params_.encodeHeight;
+                resource.pitch = static_cast<uint32_t>(slot.pitch);
+                resource.resourceToRegister = reinterpret_cast<void*>(slot.nv12);
+                resource.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+                resource.bufferUsage = NV_ENC_INPUT_IMAGE;
+                const auto registered = session_.functions().nvEncRegisterResource(session_.handle(), &resource);
+                if (registered != NV_ENC_SUCCESS)
+                    return std::unexpected(driver_error("nvEncRegisterResource", registered));
+                registration = {resource.registeredResource, pool};
+            }
+            return encode_registered(registration.resource,
+                                     static_cast<uint32_t>(slot.pitch),
+                                     rtp_timestamp,
+                                     force_key);
+#else
+            (void) frame;
+            (void) rtp_timestamp;
+            (void) force_key;
+            return std::unexpected(driver_error("Native frames need Windows or Linux", NV_ENC_ERR_UNSUPPORTED_PARAM));
+#endif
+        }
+
+        std::expected<EncodedFrame, EncoderFault> NvencBackend::encode_registered(NV_ENC_REGISTERED_PTR resource,
+                                                                                  uint32_t pitch,
+                                                                                  uint32_t rtp_timestamp,
+                                                                                  bool force_key) {
+            const auto& f = session_.functions();
             NV_ENC_MAP_INPUT_RESOURCE mapping{};
             mapping.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
-            mapping.registeredResource = *resource;
+            mapping.registeredResource = resource;
             const auto status = f.nvEncMapInputResource(session_.handle(), &mapping);
             if (status != NV_ENC_SUCCESS)
                 return std::unexpected(driver_error("nvEncMapInputResource", status));
@@ -450,17 +526,7 @@ namespace driscord::media::detail {
                 NV_ENC_INPUT_PTR input;
                 ~Mapped() { functions.nvEncUnmapInputResource(session, input); }
             } mapped{f, session_.handle(), mapping.mappedResource};
-            return submit(mapping.mappedResource,
-                          mapping.mappedBufferFmt,
-                          params_.encodeWidth,
-                          rtp_timestamp,
-                          force_key);
-#else
-            (void) frame;
-            (void) rtp_timestamp;
-            (void) force_key;
-            return std::unexpected(driver_error("Direct3D 11 frames are Windows only", NV_ENC_ERR_UNSUPPORTED_PARAM));
-#endif
+            return submit(mapping.mappedResource, mapping.mappedBufferFmt, pitch, rtp_timestamp, force_key);
         }
 
         std::expected<EncodedFrame, EncoderFault> NvencBackend::submit(NV_ENC_INPUT_PTR input,

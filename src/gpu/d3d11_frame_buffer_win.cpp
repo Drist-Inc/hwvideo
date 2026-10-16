@@ -1,6 +1,7 @@
 #include "media/video/gpu/d3d11_frame_buffer_win.hpp"
 
 #include "media/media_config.hpp"
+#include "media/video/gpu/d3d11_shared_frames_win.hpp"
 #include "utils/log.hpp"
 
 #include "api/make_ref_counted.h"
@@ -558,16 +559,17 @@ namespace driscord::media::detail {
         if (FAILED(status))
             return failed(status);
         auto cropped = webrtc::I420Buffer::Create(source.width, source.height);
-        const int copied = libyuv::ARGBToI420(static_cast<const uint8_t*>(mapped.pData),
-                                              static_cast<int>(mapped.RowPitch),
-                                              cropped->MutableDataY(),
-                                              cropped->StrideY(),
-                                              cropped->MutableDataU(),
-                                              cropped->StrideU(),
-                                              cropped->MutableDataV(),
-                                              cropped->StrideV(),
-                                              source.width,
-                                              source.height);
+        const int copied = libyuv::ARGBToI420Matrix(static_cast<const uint8_t*>(mapped.pData),
+                                                    static_cast<int>(mapped.RowPitch),
+                                                    cropped->MutableDataY(),
+                                                    cropped->StrideY(),
+                                                    cropped->MutableDataU(),
+                                                    cropped->StrideU(),
+                                                    cropped->MutableDataV(),
+                                                    cropped->StrideV(),
+                                                    &libyuv::kArgbH709Constants,
+                                                    source.width,
+                                                    source.height);
         context_->Unmap(bgra_staging_.Get(), 0);
         if (copied)
             return failed(E_FAIL);
@@ -702,9 +704,15 @@ namespace driscord::media::detail {
         };
 
         explicit Impl(std::shared_ptr<D3dDevice> device);
-        std::expected<void, HRESULT> prepare(const D3D11_TEXTURE2D_DESC& source, const FrameSize& size);
+        std::expected<void, HRESULT> configure(const D3d11FrameBuffer& frame, Mode mode, DXGI_FORMAT output_format);
+        std::expected<void, HRESULT>
+        prepare(const D3D11_TEXTURE2D_DESC& source, const FrameSize& size, DXGI_FORMAT output_format);
+        std::expected<void, HRESULT> prepare_readback(const FrameSize& size);
         std::expected<std::optional<BgraVideoFrameView>, HRESULT> collect();
+        std::expected<void, HRESULT> blt(const D3d11FrameBuffer& frame, ID3D11VideoProcessorOutputView& target);
         std::expected<void, HRESULT> enqueue(const D3d11FrameBuffer& frame, int64_t timestamp_us);
+        std::expected<std::optional<GpuVideoFrameView>, HRESULT> draw(const D3d11FrameBuffer& frame,
+                                                                      int64_t timestamp_us);
 
         const std::shared_ptr<D3dDevice> d3d;
         ComPtr<ID3D11DeviceContext> context;
@@ -716,6 +724,9 @@ namespace driscord::media::detail {
         ComPtr<ID3D11VideoProcessorOutputView> output;
         std::map<ID3D11Texture2D*, ComPtr<ID3D11VideoProcessorInputView>> inputs;
         std::array<Slot, kLocalPreviewStagingSlots> slots;
+        std::shared_ptr<D3d11SharedFrames> frames;
+        std::map<ID3D11Texture2D*, ComPtr<ID3D11VideoProcessorOutputView>> frame_outputs;
+        DXGI_FORMAT format = kBgra;
         int source_width = 0;
         int source_height = 0;
         int width = 0;
@@ -733,16 +744,43 @@ namespace driscord::media::detail {
         }
     }
 
+    std::expected<void, HRESULT>
+    D3d11PreviewReader::Impl::configure(const D3d11FrameBuffer& frame, Mode mode, DXGI_FORMAT output_format) {
+        if (!d3d || frame.device() != d3d->device.Get() || frame.width() <= 0 || frame.height() <= 0)
+            return failed(E_INVALIDARG);
+        D3D11_TEXTURE2D_DESC source{};
+        frame.texture().GetDesc(&source);
+        const auto size = [&frame, mode]() -> FrameSize {
+            switch (mode) {
+                case Mode::Remote:
+                    return fit_within(frame.width(), frame.height(), kRemotePreviewMaxWidth, kRemotePreviewMaxHeight);
+                case Mode::Bounded:
+                    return fit_within(frame.width(), frame.height(), kLocalPreviewMaxWidth, kLocalPreviewMaxHeight);
+                case Mode::FullResolution:
+                    return {frame.width(), frame.height()};
+            }
+            LOG_ERROR() << "D3d11PreviewReader: invalid preview mode " << static_cast<int>(mode);
+            return {};
+        }();
+        if (size.width <= 0 || size.height <= 0)
+            return failed(E_INVALIDARG);
+        return prepare(source, size, output_format);
+    }
+
     std::expected<void, HRESULT> D3d11PreviewReader::Impl::prepare(const D3D11_TEXTURE2D_DESC& source,
-                                                                   const FrameSize& size) {
-        if (output && slots.front().staging && source_width == static_cast<int>(source.Width) &&
+                                                                   const FrameSize& size,
+                                                                   DXGI_FORMAT output_format) {
+        const bool ready = output_format == kNv12 ? frames != nullptr : output && slots.front().staging;
+        if (processor && ready && format == output_format && source_width == static_cast<int>(source.Width) &&
             source_height == static_cast<int>(source.Height) && width == size.width && height == size.height)
             return {};
         if (!video_device || !video_context)
             return failed(E_NOINTERFACE);
+        processor.Reset();
         output.Reset();
         target.Reset();
         inputs.clear();
+        frame_outputs.clear();
         slots = {};
         cursor = 0;
         auto fresh = create_enumerator(*video_device.Get(),
@@ -750,7 +788,7 @@ namespace driscord::media::detail {
                                        static_cast<int>(source.Height),
                                        size.width,
                                        size.height,
-                                       kBgra);
+                                       output_format);
         if (!fresh)
             return failed(fresh.error());
         enumerator = std::move(*fresh);
@@ -759,7 +797,28 @@ namespace driscord::media::detail {
             return failed(status);
         video_context->VideoProcessorSetStreamFrameFormat(processor.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
         video_context->VideoProcessorSetStreamAutoProcessingMode(processor.Get(), 0, FALSE);
-        set_rgb_colour_spaces(*video_context.Get(), *processor.Get());
+        if (output_format == kNv12) {
+            set_colour_spaces(*video_context.Get(), *processor.Get());
+            if (!frames)
+                frames = create_render_frames(*d3d->device.Get());
+            if (!frames) {
+                processor.Reset();
+                return failed(E_NOINTERFACE);
+            }
+        } else {
+            set_rgb_colour_spaces(*video_context.Get(), *processor.Get());
+            if (auto prepared = prepare_readback(size); !prepared)
+                return prepared;
+        }
+        format = output_format;
+        source_width = static_cast<int>(source.Width);
+        source_height = static_cast<int>(source.Height);
+        width = size.width;
+        height = size.height;
+        return {};
+    }
+
+    std::expected<void, HRESULT> D3d11PreviewReader::Impl::prepare_readback(const FrameSize& size) {
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = static_cast<UINT>(size.width);
         desc.Height = static_cast<UINT>(size.height);
@@ -769,7 +828,7 @@ namespace driscord::media::detail {
         desc.SampleDesc.Count = 1;
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.BindFlags = D3D11_BIND_RENDER_TARGET;
-        status = d3d->device->CreateTexture2D(&desc, nullptr, &target);
+        HRESULT status = d3d->device->CreateTexture2D(&desc, nullptr, &target);
         if (FAILED(status))
             return failed(status);
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC view{};
@@ -787,10 +846,6 @@ namespace driscord::media::detail {
                 return failed(status);
             }
         }
-        source_width = static_cast<int>(source.Width);
-        source_height = static_cast<int>(source.Height);
-        width = size.width;
-        height = size.height;
         return {};
     }
 
@@ -840,13 +895,8 @@ namespace driscord::media::detail {
         return std::nullopt;
     }
 
-    std::expected<void, HRESULT> D3d11PreviewReader::Impl::enqueue(const D3d11FrameBuffer& frame,
-                                                                   int64_t timestamp_us) {
-        std::array<bool, kLocalPreviewStagingSlots> busy{};
-        for (size_t i = 0; i < slots.size(); ++i) busy[i] = slots[i].state == SlotState::Pending;
-        const auto index = next_free_slot(busy, cursor);
-        if (!index)
-            return {};
+    std::expected<void, HRESULT> D3d11PreviewReader::Impl::blt(const D3d11FrameBuffer& frame,
+                                                               ID3D11VideoProcessorOutputView& target_view) {
         auto found = inputs.find(&frame.texture());
         if (found == inputs.end()) {
             if (inputs.size() >= kCaptureTextureSlots)
@@ -869,9 +919,21 @@ namespace driscord::media::detail {
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
         stream.pInputSurface = found->second.Get();
-        const HRESULT status = video_context->VideoProcessorBlt(processor.Get(), output.Get(), 0, 1, &stream);
+        const HRESULT status = video_context->VideoProcessorBlt(processor.Get(), &target_view, 0, 1, &stream);
         if (FAILED(status))
             return failed(status);
+        return {};
+    }
+
+    std::expected<void, HRESULT> D3d11PreviewReader::Impl::enqueue(const D3d11FrameBuffer& frame,
+                                                                   int64_t timestamp_us) {
+        std::array<bool, kLocalPreviewStagingSlots> busy{};
+        for (size_t i = 0; i < slots.size(); ++i) busy[i] = slots[i].state == SlotState::Pending;
+        const auto index = next_free_slot(busy, cursor);
+        if (!index)
+            return {};
+        if (auto drawn = blt(frame, *output.Get()); !drawn)
+            return drawn;
         auto& slot = slots[*index];
         context->CopyResource(slot.staging.Get(), target.Get());
         // Submit the copy even when dynacast has paused the hardware encoder.
@@ -884,6 +946,36 @@ namespace driscord::media::detail {
         return {};
     }
 
+    std::expected<std::optional<GpuVideoFrameView>, HRESULT>
+    D3d11PreviewReader::Impl::draw(const D3d11FrameBuffer& frame, int64_t timestamp_us) {
+        auto rendered = render_frame(*frames, width, height, [&](ID3D11Texture2D& texture) -> HRESULT {
+            auto found = frame_outputs.find(&texture);
+            if (found == frame_outputs.end()) {
+                D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC desc{};
+                desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+                ComPtr<ID3D11VideoProcessorOutputView> view;
+                const HRESULT status =
+                    video_device->CreateVideoProcessorOutputView(&texture, enumerator.Get(), &desc, &view);
+                if (FAILED(status))
+                    return status;
+                found = frame_outputs.emplace(&texture, std::move(view)).first;
+            }
+            const auto drawn = blt(frame, *found->second.Get());
+            return drawn ? S_OK : drawn.error();
+        });
+        if (!rendered)
+            return failed(rendered.error());
+        if (!*rendered)
+            return std::nullopt;
+        return GpuVideoFrameView{.frame = std::move(*rendered),
+                                 .width = width,
+                                 .height = height,
+                                 .encoded_width = width,
+                                 .encoded_height = height,
+                                 .timestamp_us = timestamp_us,
+                                 .color = VideoColor::Bt709Limited};
+    }
+
     D3d11PreviewReader::D3d11PreviewReader(std::shared_ptr<D3dDevice> d3d)
         : impl_(std::make_unique<Impl>(std::move(d3d))) {}
 
@@ -893,33 +985,25 @@ namespace driscord::media::detail {
 
     std::expected<std::optional<BgraVideoFrameView>, HRESULT>
     D3d11PreviewReader::poll(const D3d11FrameBuffer& frame, int64_t timestamp_us, Mode mode) {
-        if (!impl_->d3d || frame.device() != impl_->d3d->device.Get() || frame.width() <= 0 || frame.height() <= 0 ||
-            timestamp_us < 0)
+        if (timestamp_us < 0)
             return failed(E_INVALIDARG);
-        D3D11_TEXTURE2D_DESC source{};
-        frame.texture().GetDesc(&source);
-        const auto size = [&frame, mode]() -> FrameSize {
-            switch (mode) {
-                case Mode::Remote:
-                    return fit_within(frame.width(), frame.height(), kRemotePreviewMaxWidth, kRemotePreviewMaxHeight);
-                case Mode::Bounded:
-                    return fit_within(frame.width(), frame.height(), kLocalPreviewMaxWidth, kLocalPreviewMaxHeight);
-                case Mode::FullResolution:
-                    return {frame.width(), frame.height()};
-            }
-            LOG_ERROR() << "D3d11PreviewReader::poll: invalid preview mode " << static_cast<int>(mode);
-            return {};
-        }();
-        if (size.width <= 0 || size.height <= 0)
-            return failed(E_INVALIDARG);
-        if (auto prepared = impl_->prepare(source, size); !prepared)
-            return failed(prepared.error());
+        if (auto configured = impl_->configure(frame, mode, kBgra); !configured)
+            return failed(configured.error());
         auto ready = impl_->collect();
         if (!ready)
             return ready;
         if (auto queued = impl_->enqueue(frame, timestamp_us); !queued)
             return failed(queued.error());
         return ready;
+    }
+
+    std::expected<std::optional<GpuVideoFrameView>, HRESULT>
+    D3d11PreviewReader::draw(const D3d11FrameBuffer& frame, int64_t timestamp_us, Mode mode) {
+        if (timestamp_us < 0)
+            return failed(E_INVALIDARG);
+        if (auto configured = impl_->configure(frame, mode, kNv12); !configured)
+            return failed(configured.error());
+        return impl_->draw(frame, timestamp_us);
     }
 
 } // namespace driscord::media::detail

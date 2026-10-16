@@ -1,5 +1,7 @@
 #include "media/video/codecs/nvenc_api.hpp"
 
+#include "utils/log.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -88,11 +90,13 @@ namespace driscord::media::detail {
         api->device_count = symbol<tcuDeviceGetCount*>(api->cuda_library, "cuDeviceGetCount");
         api->device_get = symbol<tcuDeviceGet*>(api->cuda_library, "cuDeviceGet");
         api->device_name = symbol<tcuDeviceGetName*>(api->cuda_library, "cuDeviceGetName");
-        api->context_create = symbol<tcuCtxCreate_v2*>(api->cuda_library, "cuCtxCreate_v2");
+        api->primary_set_flags = symbol<tcuDevicePrimaryCtxSetFlags*>(api->cuda_library, "cuDevicePrimaryCtxSetFlags");
+        api->primary_retain = symbol<tcuDevicePrimaryCtxRetain*>(api->cuda_library, "cuDevicePrimaryCtxRetain");
+        api->primary_release = symbol<tcuDevicePrimaryCtxRelease*>(api->cuda_library, "cuDevicePrimaryCtxRelease");
+        api->context_push = symbol<tcuCtxPushCurrent_v2*>(api->cuda_library, "cuCtxPushCurrent_v2");
         api->context_pop = symbol<tcuCtxPopCurrent_v2*>(api->cuda_library, "cuCtxPopCurrent_v2");
-        api->context_destroy = symbol<tcuCtxDestroy_v2*>(api->cuda_library, "cuCtxDestroy_v2");
-        if (!api->init || !api->device_count || !api->device_get || !api->context_create || !api->context_pop ||
-            !api->context_destroy)
+        if (!api->init || !api->device_count || !api->device_get || !api->primary_set_flags || !api->primary_retain ||
+            !api->primary_release || !api->context_push || !api->context_pop)
             return std::unexpected("CUDA driver function table incomplete");
 #endif
         return api;
@@ -106,11 +110,36 @@ namespace driscord::media::detail {
     const NV_ENCODE_API_FUNCTION_LIST& NvencSession::functions() const { return functions_; }
 
     void NvencSession::close() {
-        if (encoder_)
+        if (encoder_) {
+            const Current current(*this);
             functions_.nvEncDestroyEncoder(std::exchange(encoder_, nullptr));
-        if (context_)
-            api_->context_destroy(std::exchange(context_, nullptr));
+        }
+        if (context_) {
+            context_ = nullptr;
+            api_->primary_release(device_);
+        }
     }
+
+    NvencSession::Current::Current(const NvencSession& session)
+        : api_(*session.api_)
+        , state_(!session.context_                                              ? State::Unneeded
+                 : session.api_->context_push(session.context_) == CUDA_SUCCESS ? State::Pushed
+                                                                                : State::Failed) {}
+
+    NvencSession::Current::~Current() {
+        CUcontext popped{};
+        switch (state_) {
+            case State::Pushed:
+                api_.context_pop(&popped);
+                return;
+            case State::Unneeded:
+            case State::Failed:
+                return;
+        }
+        LOG_ERROR() << "NvencSession::Current: no state " << static_cast<int>(state_);
+    }
+
+    bool NvencSession::Current::entered() const { return state_ != State::Failed; }
 
     std::expected<void, NvencError> NvencSession::open(int ordinal, void* d3d11_device) {
         close();
@@ -125,15 +154,13 @@ namespace driscord::media::detail {
         params.device = d3d11_device;
 #else
         (void) d3d11_device;
-        CUdevice device{};
-        if (api_->device_get(&device, ordinal) != CUDA_SUCCESS ||
-            api_->context_create(&context_, CU_CTX_SCHED_BLOCKING_SYNC, device) != CUDA_SUCCESS)
-            return std::unexpected(NvencError{"CUDA context creation failed", NV_ENC_ERR_GENERIC});
-        CUcontext popped{};
-        if (api_->context_pop(&popped) != CUDA_SUCCESS) {
-            close();
-            return std::unexpected(NvencError{"CUDA context detach failed", NV_ENC_ERR_GENERIC});
-        }
+        if (api_->device_get(&device_, ordinal) != CUDA_SUCCESS)
+            return std::unexpected(NvencError{"CUDA device unavailable", NV_ENC_ERR_GENERIC});
+        api_->primary_set_flags(device_, CU_CTX_SCHED_BLOCKING_SYNC);
+        CUcontext context{};
+        if (api_->primary_retain(&context, device_) != CUDA_SUCCESS || !context)
+            return std::unexpected(NvencError{"CUDA primary context unavailable", NV_ENC_ERR_GENERIC});
+        context_ = context;
         params.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
         params.device = context_;
 #endif

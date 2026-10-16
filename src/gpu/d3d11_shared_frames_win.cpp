@@ -5,6 +5,7 @@
 #include "media/video/codecs/hardware_encoding.hpp"
 #include "media/video/gpu/d3d11_device_win.hpp"
 #include "media/video/gpu/d3d11_frame_buffer_win.hpp"
+#include "media/video/gpu/frame_reader.hpp"
 #include "utils/log.hpp"
 
 extern "C" {
@@ -23,7 +24,6 @@ extern "C" {
 #include <mutex>
 #include <optional>
 #include <span>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -61,85 +61,95 @@ namespace driscord::media::detail {
         };
 
         class D3d11Frame;
+    } // namespace
 
-        class D3d11SharedFrames final : public std::enable_shared_from_this<D3d11SharedFrames> {
-        public:
-            D3d11SharedFrames(ComPtr<ID3D11Device> device,
-                              ComPtr<ID3D11Device5> device5,
-                              ComPtr<ID3D11DeviceContext4> context,
-                              ComPtr<ID3D11Fence> fence,
-                              HANDLE fence_handle);
-            ~D3d11SharedFrames();
-            D3d11SharedFrames(const D3d11SharedFrames&) = delete;
-            D3d11SharedFrames& operator=(const D3d11SharedFrames&) = delete;
-
-            [[nodiscard]] static std::shared_ptr<D3d11SharedFrames> create(int64_t adapter_luid);
-            [[nodiscard]] ID3D11Device& device() const;
-            [[nodiscard]] std::recursive_mutex& device_lock();
-            [[nodiscard]] int64_t luid() const;
-            [[nodiscard]] std::shared_ptr<const GpuFrame>
-            write(ID3D11Texture2D& source, UINT slice, int width, int height);
-            void release(size_t slot);
-            [[nodiscard]] std::optional<OpenedRead> open(const D3d11Frame& frame,
-                                                         ID3D11Device1& device,
-                                                         ID3D11Device5& device5,
-                                                         const std::shared_ptr<ReaderFence>& reader);
-            void mark_read(size_t slot, const std::shared_ptr<ReaderFence>& reader, uint64_t value);
-            [[nodiscard]] std::optional<DecodedVideoFrameView> read_back(const D3d11Frame& frame,
-                                                                         const GpuVideoFrameView& view);
-            [[nodiscard]] size_t take_leased_peak();
-
-        private:
-            enum class SlotState
-            {
-                Free,
-                Leased
-            };
-            struct Mark {
-                std::weak_ptr<ReaderFence> reader;
-                uint64_t id = 0;
-                uint64_t value = 0;
-            };
-            template<class Object>
-            struct Opened {
-                std::weak_ptr<ReaderFence> reader;
-                uint64_t id = 0;
-                ComPtr<Object> object;
-            };
-            struct Slot {
-                ComPtr<ID3D11Texture2D> texture;
-                HANDLE handle = nullptr;
-                int width = 0;
-                int height = 0;
-                uint64_t written = 0;
-                SlotState state = SlotState::Free;
-                std::vector<Mark> marks;
-                std::vector<Opened<ID3D11Texture2D>> opened;
-            };
-
-            [[nodiscard]] std::optional<size_t> acquire(int width, int height);
-            [[nodiscard]] bool prepare(Slot& slot, int width, int height);
-            void wait_for_readers(const std::vector<Mark>& marks);
-            [[nodiscard]] ID3D11Fence* reader_fence(const std::shared_ptr<ReaderFence>& reader);
-
-            const ComPtr<ID3D11Device> device_;
-            const ComPtr<ID3D11Device5> device5_;
-            const ComPtr<ID3D11DeviceContext4> context_;
-            const ComPtr<ID3D11Fence> fence_;
-            const HANDLE fence_handle_;
-            const int64_t luid_;
-            std::recursive_mutex device_lock_;
-            uint64_t fence_value_ = 0;
-            ComPtr<ID3D11Texture2D> staging_;
-            std::vector<Opened<ID3D11Fence>> reader_fences_;
-            bool reader_fence_warned_ = false;
-            std::mutex slots_mutex_;
-            std::vector<Slot> slots_;
-            std::vector<Opened<ID3D11Fence>> decoded_fences_;
-            size_t leased_ = 0;
-            size_t leased_peak_ = 0;
+    class D3d11SharedFrames final : public std::enable_shared_from_this<D3d11SharedFrames> {
+    public:
+        struct Target {
+            size_t slot = 0;
+            ID3D11Texture2D* texture = nullptr;
         };
 
+        D3d11SharedFrames(ComPtr<ID3D11Device> device,
+                          ComPtr<ID3D11Device5> device5,
+                          ComPtr<ID3D11DeviceContext4> context,
+                          ComPtr<ID3D11Fence> fence,
+                          HANDLE fence_handle,
+                          UINT bind);
+        ~D3d11SharedFrames();
+        D3d11SharedFrames(const D3d11SharedFrames&) = delete;
+        D3d11SharedFrames& operator=(const D3d11SharedFrames&) = delete;
+
+        [[nodiscard]] static std::shared_ptr<D3d11SharedFrames> create(ComPtr<ID3D11Device> device, UINT bind);
+        [[nodiscard]] ID3D11Device& device() const;
+        [[nodiscard]] std::recursive_mutex& device_lock();
+        [[nodiscard]] int64_t luid() const;
+        [[nodiscard]] std::optional<Target> acquire(int width, int height);
+        [[nodiscard]] std::shared_ptr<const GpuFrame> publish(const Target& target);
+        [[nodiscard]] std::shared_ptr<const GpuFrame> write(ID3D11Texture2D& source, UINT slice, int width, int height);
+        void release(size_t slot);
+        [[nodiscard]] std::optional<OpenedRead> open(const D3d11Frame& frame,
+                                                     ID3D11Device1& device,
+                                                     ID3D11Device5& device5,
+                                                     const std::shared_ptr<ReaderFence>& reader);
+        void mark_read(size_t slot, const std::shared_ptr<ReaderFence>& reader, uint64_t value);
+        [[nodiscard]] std::optional<DecodedVideoFrameView> read_back(const D3d11Frame& frame,
+                                                                     const GpuVideoFrameView& view);
+        [[nodiscard]] size_t take_leased_peak();
+
+    private:
+        enum class SlotState
+        {
+            Free,
+            Leased
+        };
+        struct Mark {
+            std::weak_ptr<ReaderFence> reader;
+            uint64_t id = 0;
+            uint64_t value = 0;
+        };
+        template<class Object>
+        struct Opened {
+            std::weak_ptr<ReaderFence> reader;
+            uint64_t id = 0;
+            ComPtr<Object> object;
+        };
+        struct Slot {
+            ComPtr<ID3D11Texture2D> texture;
+            HANDLE handle = nullptr;
+            int width = 0;
+            int height = 0;
+            uint64_t written = 0;
+            SlotState state = SlotState::Free;
+            std::vector<Mark> marks;
+            std::vector<Opened<ID3D11Texture2D>> opened;
+        };
+
+        [[nodiscard]] std::optional<size_t> find_slot(int width, int height);
+        [[nodiscard]] bool prepare(Slot& slot, int width, int height);
+        void wait_for_readers(const std::vector<Mark>& marks);
+        [[nodiscard]] ID3D11Fence* reader_fence(const std::shared_ptr<ReaderFence>& reader);
+
+        const ComPtr<ID3D11Device> device_;
+        const ComPtr<ID3D11Device5> device5_;
+        const ComPtr<ID3D11DeviceContext4> context_;
+        const ComPtr<ID3D11Fence> fence_;
+        const HANDLE fence_handle_;
+        const int64_t luid_;
+        const UINT bind_;
+        std::recursive_mutex device_lock_;
+        uint64_t fence_value_ = 0;
+        ComPtr<ID3D11Texture2D> staging_;
+        std::vector<Opened<ID3D11Fence>> reader_fences_;
+        bool reader_fence_warned_ = false;
+        std::mutex slots_mutex_;
+        std::vector<Slot> slots_;
+        std::vector<Opened<ID3D11Fence>> decoded_fences_;
+        size_t leased_ = 0;
+        size_t leased_peak_ = 0;
+    };
+
+    namespace {
         class D3d11Frame final : public GpuFrame {
         public:
             D3d11Frame(std::shared_ptr<D3d11SharedFrames> owner,
@@ -151,6 +161,8 @@ namespace driscord::media::detail {
             D3d11Frame(const D3d11Frame&) = delete;
             D3d11Frame& operator=(const D3d11Frame&) = delete;
 
+            [[nodiscard]] std::optional<DecodedVideoFrameView> read_back(const GpuVideoFrameView& view) const override;
+
             const std::shared_ptr<D3d11SharedFrames> frames;
             const size_t slot;
             const ComPtr<ID3D11Texture2D> texture;
@@ -158,49 +170,25 @@ namespace driscord::media::detail {
             const uint64_t value;
         };
 
-        struct LiveFrames {
-            std::mutex mutex;
-            std::unordered_set<const GpuFrame*> frames;
-        };
-
-        LiveFrames& live_frames() {
-            static LiveFrames live;
-            return live;
-        }
-
-        const D3d11Frame* d3d11_frame(const GpuFrame* frame) {
-            if (!frame)
-                return nullptr;
-            auto& live = live_frames();
-            std::scoped_lock lock(live.mutex);
-            return live.frames.contains(frame) ? static_cast<const D3d11Frame*>(frame) : nullptr;
-        }
-
         D3d11Frame::D3d11Frame(std::shared_ptr<D3d11SharedFrames> owner,
                                size_t index,
                                ComPtr<ID3D11Texture2D> slot_texture,
                                HANDLE shared_handle,
                                uint64_t written)
-            : frames(std::move(owner))
+            : GpuFrame(GpuFrameBackend::D3d11)
+            , frames(std::move(owner))
             , slot(index)
             , texture(std::move(slot_texture))
             , handle(shared_handle)
-            , value(written) {
-            auto& live = live_frames();
-            std::scoped_lock lock(live.mutex);
-            live.frames.insert(this);
+            , value(written) {}
+
+        D3d11Frame::~D3d11Frame() { frames->release(slot); }
+
+        std::optional<DecodedVideoFrameView> D3d11Frame::read_back(const GpuVideoFrameView& view) const {
+            return frames->read_back(*this, view);
         }
 
-        D3d11Frame::~D3d11Frame() {
-            {
-                auto& live = live_frames();
-                std::scoped_lock lock(live.mutex);
-                live.frames.erase(this);
-            }
-            frames->release(slot);
-        }
-
-        bool shares_nv12(ID3D11Device& device) {
+        bool shares_nv12(ID3D11Device& device, UINT bind) {
             ComPtr<ID3D11Device5> device5;
             ComPtr<ID3D11DeviceContext> context;
             device.GetImmediateContext(&context);
@@ -209,9 +197,7 @@ namespace driscord::media::detail {
             if (FAILED(device.QueryInterface(IID_PPV_ARGS(&device5))) || FAILED(context.As(&context4)) ||
                 FAILED(device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence))))
                 return false;
-            auto texture =
-                create_nv12_texture(device, 2, 2, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, kSharedMisc);
-            return texture.has_value();
+            return create_nv12_texture(device, 2, 2, D3D11_USAGE_DEFAULT, bind, 0, kSharedMisc).has_value();
         }
 
         bool samples_nv12(ID3D11Device& device) {
@@ -244,273 +230,287 @@ namespace driscord::media::detail {
             return false;
         }
 
-        D3d11SharedFrames::D3d11SharedFrames(ComPtr<ID3D11Device> device,
-                                             ComPtr<ID3D11Device5> device5,
-                                             ComPtr<ID3D11DeviceContext4> context,
-                                             ComPtr<ID3D11Fence> fence,
-                                             HANDLE fence_handle)
-            : device_(std::move(device))
-            , device5_(std::move(device5))
-            , context_(std::move(context))
-            , fence_(std::move(fence))
-            , fence_handle_(fence_handle)
-            , luid_(device_luid(*device_.Get())) {
-            slots_.reserve(kDecodedTextureRing);
+    } // namespace
+
+    D3d11SharedFrames::D3d11SharedFrames(ComPtr<ID3D11Device> device,
+                                         ComPtr<ID3D11Device5> device5,
+                                         ComPtr<ID3D11DeviceContext4> context,
+                                         ComPtr<ID3D11Fence> fence,
+                                         HANDLE fence_handle,
+                                         UINT bind)
+        : device_(std::move(device))
+        , device5_(std::move(device5))
+        , context_(std::move(context))
+        , fence_(std::move(fence))
+        , fence_handle_(fence_handle)
+        , luid_(device_luid(*device_.Get()))
+        , bind_(bind) {
+        slots_.reserve(kDecodedTextureRing);
+    }
+
+    D3d11SharedFrames::~D3d11SharedFrames() {
+        for (const auto& slot : slots_) {
+            if (slot.handle)
+                CloseHandle(slot.handle);
         }
+        CloseHandle(fence_handle_);
+    }
 
-        D3d11SharedFrames::~D3d11SharedFrames() {
-            for (const auto& slot : slots_) {
-                if (slot.handle)
-                    CloseHandle(slot.handle);
-            }
-            CloseHandle(fence_handle_);
+    std::shared_ptr<D3d11SharedFrames> D3d11SharedFrames::create(ComPtr<ID3D11Device> device, UINT bind) {
+        if (!device || !shares_nv12(*device.Get(), bind))
+            return nullptr;
+        ComPtr<ID3D11Device5> device5;
+        ComPtr<ID3D11DeviceContext> context;
+        device->GetImmediateContext(&context);
+        ComPtr<ID3D11DeviceContext4> context4;
+        ComPtr<ID3D11Fence> fence;
+        HANDLE handle = nullptr;
+        if (FAILED(device.As(&device5)) || FAILED(context.As(&context4)) ||
+            FAILED(device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence))) ||
+            FAILED(fence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &handle)))
+            return nullptr;
+        return std::make_shared<D3d11SharedFrames>(std::move(device),
+                                                   std::move(device5),
+                                                   std::move(context4),
+                                                   std::move(fence),
+                                                   handle,
+                                                   bind);
+    }
+
+    ID3D11Device& D3d11SharedFrames::device() const { return *device_.Get(); }
+
+    std::recursive_mutex& D3d11SharedFrames::device_lock() { return device_lock_; }
+
+    int64_t D3d11SharedFrames::luid() const { return luid_; }
+
+    std::optional<size_t> D3d11SharedFrames::find_slot(int width, int height) {
+        std::optional<size_t> same;
+        std::optional<size_t> other;
+        for (size_t index = 0; index < slots_.size(); ++index) {
+            const auto& slot = slots_[index];
+            if (slot.state != SlotState::Free)
+                continue;
+            auto& best = slot.texture && slot.width == width && slot.height == height ? same : other;
+            if (!best || slot.written < slots_[*best].written)
+                best = index;
         }
-
-        std::shared_ptr<D3d11SharedFrames> D3d11SharedFrames::create(int64_t adapter_luid) {
-            auto device = create_d3d_device(adapter_luid);
-            if (!device || !shares_nv12(*device.Get()))
-                return nullptr;
-            ComPtr<ID3D11Device5> device5;
-            ComPtr<ID3D11DeviceContext> context;
-            device->GetImmediateContext(&context);
-            ComPtr<ID3D11DeviceContext4> context4;
-            ComPtr<ID3D11Fence> fence;
-            HANDLE handle = nullptr;
-            if (FAILED(device.As(&device5)) || FAILED(context.As(&context4)) ||
-                FAILED(device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence))) ||
-                FAILED(fence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &handle)))
-                return nullptr;
-            return std::make_shared<D3d11SharedFrames>(std::move(device),
-                                                       std::move(device5),
-                                                       std::move(context4),
-                                                       std::move(fence),
-                                                       handle);
+        if (same || other)
+            return same ? same : other;
+        if (slots_.size() < kDecodedTextureRing) {
+            slots_.emplace_back();
+            return slots_.size() - 1;
         }
+        return std::nullopt;
+    }
 
-        ID3D11Device& D3d11SharedFrames::device() const { return *device_.Get(); }
+    bool D3d11SharedFrames::prepare(Slot& slot, int width, int height) {
+        if (slot.texture && slot.width == width && slot.height == height)
+            return true;
+        if (slot.handle)
+            CloseHandle(std::exchange(slot.handle, nullptr));
+        slot.texture.Reset();
+        slot.width = 0;
+        slot.height = 0;
+        auto texture = create_nv12_texture(*device_.Get(), width, height, D3D11_USAGE_DEFAULT, bind_, 0, kSharedMisc);
+        ComPtr<IDXGIResource1> resource;
+        HANDLE handle = nullptr;
+        if (!texture || FAILED(texture->As(&resource)) ||
+            FAILED(resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &handle)))
+            return false;
+        slot.texture = std::move(*texture);
+        slot.handle = handle;
+        slot.width = width;
+        slot.height = height;
+        return true;
+    }
 
-        std::recursive_mutex& D3d11SharedFrames::device_lock() { return device_lock_; }
+    ID3D11Fence* D3d11SharedFrames::reader_fence(const std::shared_ptr<ReaderFence>& reader) {
+        std::erase_if(reader_fences_, [](const auto& opened) { return opened.reader.expired(); });
+        const auto found = std::ranges::find(reader_fences_, reader->id, &Opened<ID3D11Fence>::id);
+        if (found != reader_fences_.end())
+            return found->object.Get();
+        ComPtr<ID3D11Fence> fence;
+        if (FAILED(device5_->OpenSharedFence(reader->handle, IID_PPV_ARGS(&fence)))) {
+            if (!std::exchange(reader_fence_warned_, true))
+                LOG_WARNING() << "D3D11VA: cannot open a renderer fence; frames may be reused before display";
+            return nullptr;
+        }
+        return reader_fences_.emplace_back(Opened<ID3D11Fence>{reader, reader->id, std::move(fence)}).object.Get();
+    }
 
-        int64_t D3d11SharedFrames::luid() const { return luid_; }
+    void D3d11SharedFrames::wait_for_readers(const std::vector<Mark>& marks) {
+        for (const auto& mark : marks) {
+            const auto reader = mark.reader.lock();
+            auto* fence = reader ? reader_fence(reader) : nullptr;
+            if (fence && fence->GetCompletedValue() < mark.value)
+                context_->Wait(fence, mark.value);
+        }
+    }
 
-        std::optional<size_t> D3d11SharedFrames::acquire(int width, int height) {
-            std::optional<size_t> same;
-            std::optional<size_t> other;
-            for (size_t index = 0; index < slots_.size(); ++index) {
-                const auto& slot = slots_[index];
-                if (slot.state != SlotState::Free)
-                    continue;
-                auto& best = slot.texture && slot.width == width && slot.height == height ? same : other;
-                if (!best || slot.written < slots_[*best].written)
-                    best = index;
-            }
-            if (same || other)
-                return same ? same : other;
-            if (slots_.size() < kDecodedTextureRing) {
-                slots_.emplace_back();
-                return slots_.size() - 1;
-            }
+    std::optional<D3d11SharedFrames::Target> D3d11SharedFrames::acquire(int width, int height) {
+        const int texture_width = even(width);
+        const int texture_height = even(height);
+        size_t index = 0;
+        std::vector<Mark> marks;
+        std::vector<Opened<ID3D11Texture2D>> stale;
+        {
+            std::scoped_lock lock(slots_mutex_);
+            const auto chosen = find_slot(texture_width, texture_height);
+            if (!chosen)
+                return std::nullopt;
+            index = *chosen;
+            auto& slot = slots_[index];
+            slot.state = SlotState::Leased;
+            marks = std::exchange(slot.marks, {});
+            if (slot.width != texture_width || slot.height != texture_height)
+                stale = std::exchange(slot.opened, {});
+            leased_peak_ = std::max(leased_peak_, ++leased_);
+        }
+        std::scoped_lock device(device_lock_);
+        auto& slot = slots_[index];
+        if (!prepare(slot, texture_width, texture_height)) {
+            release(index);
             return std::nullopt;
         }
+        wait_for_readers(marks);
+        return Target{index, slot.texture.Get()};
+    }
 
-        bool D3d11SharedFrames::prepare(Slot& slot, int width, int height) {
-            if (slot.texture && slot.width == width && slot.height == height)
-                return true;
-            if (slot.handle)
-                CloseHandle(std::exchange(slot.handle, nullptr));
-            slot.texture.Reset();
-            slot.width = 0;
-            slot.height = 0;
-            auto texture = create_nv12_texture(*device_.Get(),
-                                               width,
-                                               height,
-                                               D3D11_USAGE_DEFAULT,
-                                               D3D11_BIND_SHADER_RESOURCE,
-                                               0,
-                                               kSharedMisc);
-            ComPtr<IDXGIResource1> resource;
-            HANDLE handle = nullptr;
-            if (!texture || FAILED(texture->As(&resource)) ||
-                FAILED(resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &handle)))
-                return false;
-            slot.texture = std::move(*texture);
-            slot.handle = handle;
-            slot.width = width;
-            slot.height = height;
-            return true;
-        }
+    std::shared_ptr<const GpuFrame> D3d11SharedFrames::publish(const Target& target) {
+        std::scoped_lock device(device_lock_);
+        auto& slot = slots_[target.slot];
+        context_->Signal(fence_.Get(), ++fence_value_);
+        context_->Flush();
+        slot.written = fence_value_;
+        return std::make_shared<D3d11Frame>(shared_from_this(), target.slot, slot.texture, slot.handle, fence_value_);
+    }
 
-        ID3D11Fence* D3d11SharedFrames::reader_fence(const std::shared_ptr<ReaderFence>& reader) {
-            std::erase_if(reader_fences_, [](const auto& opened) { return opened.reader.expired(); });
-            const auto found = std::ranges::find(reader_fences_, reader->id, &Opened<ID3D11Fence>::id);
-            if (found != reader_fences_.end())
-                return found->object.Get();
-            ComPtr<ID3D11Fence> fence;
-            if (FAILED(device5_->OpenSharedFence(reader->handle, IID_PPV_ARGS(&fence)))) {
-                if (!std::exchange(reader_fence_warned_, true))
-                    LOG_WARNING() << "D3D11VA: cannot open a renderer fence; frames may be reused before display";
-                return nullptr;
-            }
-            return reader_fences_.emplace_back(Opened<ID3D11Fence>{reader, reader->id, std::move(fence)}).object.Get();
-        }
+    std::shared_ptr<const GpuFrame>
+    D3d11SharedFrames::write(ID3D11Texture2D& source, UINT slice, int width, int height) {
+        std::scoped_lock device(device_lock_);
+        const auto target = acquire(width, height);
+        if (!target)
+            return nullptr;
+        const D3D11_BOX box{0, 0, 0, static_cast<UINT>(even(width)), static_cast<UINT>(even(height)), 1};
+        context_->CopySubresourceRegion(target->texture, 0, 0, 0, 0, &source, slice, &box);
+        return publish(*target);
+    }
 
-        void D3d11SharedFrames::wait_for_readers(const std::vector<Mark>& marks) {
-            for (const auto& mark : marks) {
-                const auto reader = mark.reader.lock();
-                auto* fence = reader ? reader_fence(reader) : nullptr;
-                if (fence && fence->GetCompletedValue() < mark.value)
-                    context_->Wait(fence, mark.value);
-            }
-        }
+    void D3d11SharedFrames::release(size_t slot) {
+        std::scoped_lock lock(slots_mutex_);
+        slots_[slot].state = SlotState::Free;
+        --leased_;
+    }
 
-        std::shared_ptr<const GpuFrame>
-        D3d11SharedFrames::write(ID3D11Texture2D& source, UINT slice, int width, int height) {
-            const int texture_width = even(width);
-            const int texture_height = even(height);
-            size_t index = 0;
-            std::vector<Mark> marks;
-            std::vector<Opened<ID3D11Texture2D>> stale;
-            {
-                std::scoped_lock lock(slots_mutex_);
-                const auto chosen = acquire(texture_width, texture_height);
-                if (!chosen)
-                    return nullptr;
-                index = *chosen;
-                auto& slot = slots_[index];
-                slot.state = SlotState::Leased;
-                marks = std::exchange(slot.marks, {});
-                if (slot.width != texture_width || slot.height != texture_height)
-                    stale = std::exchange(slot.opened, {});
-                leased_peak_ = std::max(leased_peak_, ++leased_);
-            }
-            std::scoped_lock device(device_lock_);
-            auto& slot = slots_[index];
-            if (!prepare(slot, texture_width, texture_height)) {
-                release(index);
-                return nullptr;
-            }
-            wait_for_readers(marks);
-            const D3D11_BOX box{0, 0, 0, static_cast<UINT>(texture_width), static_cast<UINT>(texture_height), 1};
-            context_->CopySubresourceRegion(slot.texture.Get(), 0, 0, 0, 0, &source, slice, &box);
-            context_->Signal(fence_.Get(), ++fence_value_);
-            context_->Flush();
-            slot.written = fence_value_;
-            return std::make_shared<D3d11Frame>(shared_from_this(), index, slot.texture, slot.handle, fence_value_);
-        }
-
-        void D3d11SharedFrames::release(size_t slot) {
+    std::optional<OpenedRead> D3d11SharedFrames::open(const D3d11Frame& frame,
+                                                      ID3D11Device1& device,
+                                                      ID3D11Device5& device5,
+                                                      const std::shared_ptr<ReaderFence>& reader) {
+        const auto expired = [](const auto& opened) { return opened.reader.expired(); };
+        OpenedRead result;
+        {
             std::scoped_lock lock(slots_mutex_);
-            slots_[slot].state = SlotState::Free;
-            --leased_;
+            auto& textures = slots_[frame.slot].opened;
+            if (const auto found = std::ranges::find(textures, reader->id, &Opened<ID3D11Texture2D>::id);
+                found != textures.end())
+                result.texture = found->object.Get();
+            if (const auto found = std::ranges::find(decoded_fences_, reader->id, &Opened<ID3D11Fence>::id);
+                found != decoded_fences_.end())
+                result.fence = found->object.Get();
         }
-
-        std::optional<OpenedRead> D3d11SharedFrames::open(const D3d11Frame& frame,
-                                                          ID3D11Device1& device,
-                                                          ID3D11Device5& device5,
-                                                          const std::shared_ptr<ReaderFence>& reader) {
-            const auto expired = [](const auto& opened) { return opened.reader.expired(); };
-            OpenedRead result;
-            {
-                std::scoped_lock lock(slots_mutex_);
-                auto& textures = slots_[frame.slot].opened;
-                if (const auto found = std::ranges::find(textures, reader->id, &Opened<ID3D11Texture2D>::id);
-                    found != textures.end())
-                    result.texture = found->object.Get();
-                if (const auto found = std::ranges::find(decoded_fences_, reader->id, &Opened<ID3D11Fence>::id);
-                    found != decoded_fences_.end())
-                    result.fence = found->object.Get();
-            }
-            if (result.texture && result.fence)
-                return result;
-            ComPtr<ID3D11Texture2D> texture;
-            ComPtr<ID3D11Fence> fence;
-            if ((!result.texture && FAILED(device.OpenSharedResource1(frame.handle, IID_PPV_ARGS(&texture)))) ||
-                (!result.fence && FAILED(device5.OpenSharedFence(fence_handle_, IID_PPV_ARGS(&fence)))))
-                return std::nullopt;
-            std::scoped_lock lock(slots_mutex_);
-            if (texture) {
-                auto& textures = slots_[frame.slot].opened;
-                std::erase_if(textures, expired);
-                result.texture = texture.Get();
-                textures.push_back({reader, reader->id, std::move(texture)});
-            }
-            if (fence) {
-                std::erase_if(decoded_fences_, expired);
-                result.fence = fence.Get();
-                decoded_fences_.push_back({reader, reader->id, std::move(fence)});
-            }
+        if (result.texture && result.fence)
             return result;
+        ComPtr<ID3D11Texture2D> texture;
+        ComPtr<ID3D11Fence> fence;
+        if ((!result.texture && FAILED(device.OpenSharedResource1(frame.handle, IID_PPV_ARGS(&texture)))) ||
+            (!result.fence && FAILED(device5.OpenSharedFence(fence_handle_, IID_PPV_ARGS(&fence)))))
+            return std::nullopt;
+        std::scoped_lock lock(slots_mutex_);
+        if (texture) {
+            auto& textures = slots_[frame.slot].opened;
+            std::erase_if(textures, expired);
+            result.texture = texture.Get();
+            textures.push_back({reader, reader->id, std::move(texture)});
         }
-
-        void D3d11SharedFrames::mark_read(size_t slot, const std::shared_ptr<ReaderFence>& reader, uint64_t value) {
-            std::scoped_lock lock(slots_mutex_);
-            auto& marks = slots_[slot].marks;
-            std::erase_if(marks, [](const Mark& mark) { return mark.reader.expired(); });
-            const auto found = std::ranges::find(marks, reader->id, &Mark::id);
-            if (found == marks.end())
-                marks.push_back({reader, reader->id, value});
-            else
-                found->value = std::max(found->value, value);
+        if (fence) {
+            std::erase_if(decoded_fences_, expired);
+            result.fence = fence.Get();
+            decoded_fences_.push_back({reader, reader->id, std::move(fence)});
         }
+        return result;
+    }
 
-        std::optional<DecodedVideoFrameView> D3d11SharedFrames::read_back(const D3d11Frame& frame,
-                                                                          const GpuVideoFrameView& view) {
-            std::scoped_lock device(device_lock_);
-            D3D11_TEXTURE2D_DESC desc{};
-            frame.texture->GetDesc(&desc);
-            D3D11_TEXTURE2D_DESC staging{};
-            if (staging_)
-                staging_->GetDesc(&staging);
-            if (!staging_ || staging.Width != desc.Width || staging.Height != desc.Height) {
-                staging_.Reset();
-                auto created = create_nv12_texture(*device_.Get(),
-                                                   static_cast<int>(desc.Width),
-                                                   static_cast<int>(desc.Height),
-                                                   D3D11_USAGE_STAGING,
-                                                   0,
-                                                   D3D11_CPU_ACCESS_READ);
-                if (!created)
-                    return std::nullopt;
-                staging_ = std::move(*created);
-            }
-            context_->CopyResource(staging_.Get(), frame.texture.Get());
-            D3D11_MAPPED_SUBRESOURCE mapped{};
-            if (FAILED(context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+    void D3d11SharedFrames::mark_read(size_t slot, const std::shared_ptr<ReaderFence>& reader, uint64_t value) {
+        std::scoped_lock lock(slots_mutex_);
+        auto& marks = slots_[slot].marks;
+        std::erase_if(marks, [](const Mark& mark) { return mark.reader.expired(); });
+        const auto found = std::ranges::find(marks, reader->id, &Mark::id);
+        if (found == marks.end())
+            marks.push_back({reader, reader->id, value});
+        else
+            found->value = std::max(found->value, value);
+    }
+
+    std::optional<DecodedVideoFrameView> D3d11SharedFrames::read_back(const D3d11Frame& frame,
+                                                                      const GpuVideoFrameView& view) {
+        std::scoped_lock device(device_lock_);
+        D3D11_TEXTURE2D_DESC desc{};
+        frame.texture->GetDesc(&desc);
+        D3D11_TEXTURE2D_DESC staging{};
+        if (staging_)
+            staging_->GetDesc(&staging);
+        if (!staging_ || staging.Width != desc.Width || staging.Height != desc.Height) {
+            staging_.Reset();
+            auto created = create_nv12_texture(*device_.Get(),
+                                               static_cast<int>(desc.Width),
+                                               static_cast<int>(desc.Height),
+                                               D3D11_USAGE_STAGING,
+                                               0,
+                                               D3D11_CPU_ACCESS_READ);
+            if (!created)
                 return std::nullopt;
-            const size_t stride = desc.Width;
-            const size_t rows = desc.Height + desc.Height / 2;
-            auto pixels = std::make_shared_for_overwrite<uint8_t[]>(stride * rows);
-            for (size_t row = 0; row < rows; ++row)
-                std::memcpy(pixels.get() + row * stride,
-                            static_cast<const uint8_t*>(mapped.pData) + row * mapped.RowPitch,
-                            stride);
-            context_->Unmap(staging_.Get(), 0);
-            const int width = static_cast<int>(desc.Width);
-            const int height = static_cast<int>(desc.Height);
-            return DecodedVideoFrameView{
-                .y = pixels.get(),
-                .u = pixels.get() + stride * desc.Height,
-                .y_stride = width,
-                .u_stride = width,
-                .width = width,
-                .height = height,
-                .encoded_width = view.encoded_width,
-                .encoded_height = view.encoded_height,
-                .timestamp_us = view.timestamp_us,
-                .color = view.color,
-                .format = DecodedVideoFormat::Nv12,
-                .keep_alive = std::move(pixels),
-            };
+            staging_ = std::move(*created);
         }
+        context_->CopyResource(staging_.Get(), frame.texture.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+            return std::nullopt;
+        const size_t stride = desc.Width;
+        const size_t rows = desc.Height + desc.Height / 2;
+        auto pixels = std::make_shared_for_overwrite<uint8_t[]>(stride * rows);
+        for (size_t row = 0; row < rows; ++row)
+            std::memcpy(pixels.get() + row * stride,
+                        static_cast<const uint8_t*>(mapped.pData) + row * mapped.RowPitch,
+                        stride);
+        context_->Unmap(staging_.Get(), 0);
+        const int width = static_cast<int>(desc.Width);
+        const int height = static_cast<int>(desc.Height);
+        return DecodedVideoFrameView{
+            .y = pixels.get(),
+            .u = pixels.get() + stride * desc.Height,
+            .y_stride = width,
+            .u_stride = width,
+            .width = width,
+            .height = height,
+            .encoded_width = view.encoded_width,
+            .encoded_height = view.encoded_height,
+            .timestamp_us = view.timestamp_us,
+            .color = view.color,
+            .format = DecodedVideoFormat::Nv12,
+            .keep_alive = std::move(pixels),
+        };
+    }
 
-        size_t D3d11SharedFrames::take_leased_peak() {
-            std::scoped_lock lock(slots_mutex_);
-            return std::exchange(leased_peak_, leased_);
-        }
+    size_t D3d11SharedFrames::take_leased_peak() {
+        std::scoped_lock lock(slots_mutex_);
+        return std::exchange(leased_peak_, leased_);
+    }
 
+    namespace {
         class D3d11DecodeFrames final : public FfmpegFrames {
         public:
             explicit D3d11DecodeFrames(std::shared_ptr<D3d11SharedFrames> shared);
+            [[nodiscard]] const char* name() const override;
             [[nodiscard]] AVBufferRef* device(const FfmpegApi& api) override;
             [[nodiscard]] AVPixelFormat format() const override;
             [[nodiscard]] std::shared_ptr<const GpuFrame> take(const AVFrame& frame) override;
@@ -522,6 +522,8 @@ namespace driscord::media::detail {
 
         D3d11DecodeFrames::D3d11DecodeFrames(std::shared_ptr<D3d11SharedFrames> shared)
             : shared_(std::move(shared)) {}
+
+        const char* D3d11DecodeFrames::name() const { return "D3D11VA"; }
 
         AVBufferRef* D3d11DecodeFrames::device(const FfmpegApi& api) {
             auto* reference = api.av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
@@ -551,14 +553,14 @@ namespace driscord::media::detail {
         size_t D3d11DecodeFrames::take_leased_peak() { return shared_->take_leased_peak(); }
     } // namespace
 
-    std::unique_ptr<FfmpegFrames> create_d3d11_frames(int64_t adapter_luid) {
-        auto shared = D3d11SharedFrames::create(adapter_luid);
+    std::unique_ptr<FfmpegFrames> create_decode_frames(std::shared_ptr<const FfmpegApi>, int64_t render_adapter) {
+        auto shared = D3d11SharedFrames::create(create_d3d_device(render_adapter), D3D11_BIND_SHADER_RESOURCE);
         if (!shared)
             return nullptr;
         return std::make_unique<D3d11DecodeFrames>(std::move(shared));
     }
 
-    DecodeSupport d3d11va_decode_support(int64_t adapter_luid) {
+    DecodeSupport hardware_decode_support(int64_t adapter_luid) {
         const auto api = load_ffmpeg_api();
         if (!api) {
             LOG_INFO() << "D3D11VA decoding unavailable: FFmpeg " << LIBAVCODEC_VERSION_MAJOR << "/"
@@ -571,7 +573,7 @@ namespace driscord::media::detail {
             LOG_INFO() << "D3D11VA decoding unavailable: no video device on adapter " << adapter_luid;
             return {};
         }
-        if (!shares_nv12(*device.Get())) {
+        if (!shares_nv12(*device.Get(), D3D11_BIND_SHADER_RESOURCE)) {
             LOG_INFO() << "D3D11VA decoding unavailable: no shared fences or shared NV12 textures on adapter "
                        << adapter_luid;
             return {};
@@ -588,12 +590,33 @@ namespace driscord::media::detail {
         return support;
     }
 
+    std::shared_ptr<D3d11SharedFrames> create_render_frames(ID3D11Device& device) {
+        return D3d11SharedFrames::create(ComPtr<ID3D11Device>(&device),
+                                         D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+    }
+
+    std::expected<std::shared_ptr<const GpuFrame>, HRESULT>
+    render_frame(D3d11SharedFrames& frames,
+                 int width,
+                 int height,
+                 const std::function<HRESULT(ID3D11Texture2D& target)>& draw) {
+        std::scoped_lock device(frames.device_lock());
+        const auto target = frames.acquire(width, height);
+        if (!target)
+            return nullptr;
+        if (const HRESULT drawn = draw(*target->texture); FAILED(drawn)) {
+            frames.release(target->slot);
+            return std::unexpected(drawn);
+        }
+        return frames.publish(*target);
+    }
+
 } // namespace driscord::media::detail
 
 namespace driscord::media {
     using Microsoft::WRL::ComPtr;
 
-    struct D3d11FrameReader::Impl {
+    struct GpuFrameReader::Impl {
         ComPtr<ID3D11Device1> device;
         ComPtr<ID3D11Device5> device5;
         ComPtr<ID3D11DeviceContext4> context;
@@ -603,15 +626,52 @@ namespace driscord::media {
         uint64_t value = 0;
     };
 
-    D3d11FrameReader::D3d11FrameReader(std::unique_ptr<Impl> impl)
+    namespace {
+        class D3d11Read final : public GpuFrameRead {
+        public:
+            D3d11Read(std::shared_ptr<GpuFrameReader::Impl> reader,
+                      std::shared_ptr<const detail::D3d11Frame> frame,
+                      ID3D11Texture2D* texture);
+            ~D3d11Read() override;
+            D3d11Read(const D3d11Read&) = delete;
+            D3d11Read& operator=(const D3d11Read&) = delete;
+
+            [[nodiscard]] PlaneTextures textures() const override;
+
+        private:
+            const std::shared_ptr<GpuFrameReader::Impl> reader_;
+            const std::shared_ptr<const detail::D3d11Frame> frame_;
+            ID3D11Texture2D* const texture_;
+        };
+
+        D3d11Read::D3d11Read(std::shared_ptr<GpuFrameReader::Impl> reader,
+                             std::shared_ptr<const detail::D3d11Frame> frame,
+                             ID3D11Texture2D* texture)
+            : reader_(std::move(reader))
+            , frame_(std::move(frame))
+            , texture_(texture) {}
+
+        D3d11Read::~D3d11Read() {
+            reader_->context->Signal(reader_->fence.Get(), ++reader_->value);
+            reader_->context->Flush();
+            frame_->frames->mark_read(frame_->slot, reader_->shared, reader_->value);
+        }
+
+        PlaneTextures D3d11Read::textures() const {
+            const auto texture = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(texture_));
+            return {texture, texture};
+        }
+    } // namespace
+
+    GpuFrameReader::GpuFrameReader(std::shared_ptr<Impl> impl)
         : impl_(std::move(impl)) {}
 
-    D3d11FrameReader::~D3d11FrameReader() = default;
+    GpuFrameReader::~GpuFrameReader() = default;
 
-    std::shared_ptr<D3d11FrameReader> D3d11FrameReader::create(ID3D11Device* device, ID3D11DeviceContext* context) {
+    std::unique_ptr<GpuFrameReader> GpuFrameReader::create(ID3D11Device* device, ID3D11DeviceContext* context) {
         if (!device || !context || !detail::samples_nv12(*device))
             return nullptr;
-        auto impl = std::make_unique<Impl>();
+        auto impl = std::make_shared<Impl>();
         HANDLE handle = nullptr;
         if (FAILED(device->QueryInterface(IID_PPV_ARGS(&impl->device))) ||
             FAILED(device->QueryInterface(IID_PPV_ARGS(&impl->device5))) ||
@@ -621,34 +681,20 @@ namespace driscord::media {
             return nullptr;
         impl->shared = std::make_shared<detail::ReaderFence>(handle);
         impl->luid = detail::device_luid(*device);
-        return std::shared_ptr<D3d11FrameReader>(new D3d11FrameReader(std::move(impl)));
+        return std::make_unique<GpuFrameReader>(std::move(impl));
     }
 
-    ID3D11Texture2D* D3d11FrameReader::begin_read(const GpuVideoFrameView& frame) {
-        const auto* decoded = detail::d3d11_frame(frame.frame.get());
-        if (!decoded || decoded->frames->luid() != impl_->luid)
+    std::unique_ptr<GpuFrameRead> GpuFrameReader::read(const GpuVideoFrameView& frame) {
+        if (!frame.frame || frame.frame->backend() != GpuFrameBackend::D3d11)
+            return nullptr;
+        auto decoded = std::static_pointer_cast<const detail::D3d11Frame>(frame.frame);
+        if (decoded->frames->luid() != impl_->luid)
             return nullptr;
         const auto opened = decoded->frames->open(*decoded, *impl_->device.Get(), *impl_->device5.Get(), impl_->shared);
         if (!opened)
             return nullptr;
         impl_->context->Wait(opened->fence, decoded->value);
-        return opened->texture;
-    }
-
-    void D3d11FrameReader::end_read(const GpuVideoFrameView& frame) {
-        const auto* decoded = detail::d3d11_frame(frame.frame.get());
-        if (!decoded || decoded->frames->luid() != impl_->luid)
-            return;
-        impl_->context->Signal(impl_->fence.Get(), ++impl_->value);
-        impl_->context->Flush();
-        decoded->frames->mark_read(decoded->slot, impl_->shared, impl_->value);
-    }
-
-    std::optional<DecodedVideoFrameView> read_back(const GpuVideoFrameView& frame) {
-        const auto* decoded = detail::d3d11_frame(frame.frame.get());
-        if (!decoded)
-            return std::nullopt;
-        return decoded->frames->read_back(*decoded, frame);
+        return std::make_unique<D3d11Read>(impl_, std::move(decoded), opened->texture);
     }
 
 } // namespace driscord::media

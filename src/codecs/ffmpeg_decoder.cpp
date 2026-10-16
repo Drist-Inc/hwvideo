@@ -21,8 +21,6 @@ namespace driscord::media::detail {
     namespace {
         using Clock = std::chrono::steady_clock;
 
-        constexpr char kDecoderName[] = "D3D11VA";
-
         const char* decoder_name(VideoCodec codec) {
             switch (codec) {
                 case VideoCodec::Av1:
@@ -126,7 +124,7 @@ namespace driscord::media::detail {
                 return false;
             const auto* codec = find_hardware_decoder(*api_, codec_, frames_->format());
             if (!codec) {
-                LOG_WARNING() << kDecoderName << " " << decoder_name(codec_) << ": no FFmpeg hardware decoder";
+                LOG_WARNING() << frames_->name() << " " << decoder_name(codec_) << ": no FFmpeg hardware decoder";
                 return false;
             }
             device_ = frames_->device(*api_);
@@ -136,7 +134,7 @@ namespace driscord::media::detail {
             if (context_)
                 context_->hw_device_ctx = api_->av_buffer_ref(device_);
             if (!context_ || !packet_ || !frame_ || !context_->hw_device_ctx) {
-                LOG_WARNING() << kDecoderName << " " << decoder_name(codec_) << ": device unavailable";
+                LOG_WARNING() << frames_->name() << " " << decoder_name(codec_) << ": device unavailable";
                 Release();
                 return false;
             }
@@ -145,9 +143,11 @@ namespace driscord::media::detail {
             context_->thread_count = 1;
             context_->flags |= AV_CODEC_FLAG_LOW_DELAY;
             context_->hwaccel_flags |= AV_HWACCEL_FLAG_IGNORE_LEVEL;
+            if (codec_ == VideoCodec::H264)
+                context_->hwaccel_flags |= AV_HWACCEL_FLAG_ALLOW_PROFILE_MISMATCH;
             context_->extra_hw_frames = 0;
             if (const int opened = api_->avcodec_open2(context_, codec, nullptr); opened < 0) {
-                LOG_WARNING() << kDecoderName << " " << decoder_name(codec_) << ": open failed: " << opened;
+                LOG_WARNING() << frames_->name() << " " << decoder_name(codec_) << ": open failed: " << opened;
                 Release();
                 return false;
             }
@@ -171,9 +171,9 @@ namespace driscord::media::detail {
             return WEBRTC_VIDEO_CODEC_OK;
         }
 
-        webrtc::VideoDecoder::DecoderInfo FfmpegDecoder::GetDecoderInfo() const { return {kDecoderName, true}; }
+        webrtc::VideoDecoder::DecoderInfo FfmpegDecoder::GetDecoderInfo() const { return {frames_->name(), true}; }
 
-        const char* FfmpegDecoder::ImplementationName() const { return kDecoderName; }
+        const char* FfmpegDecoder::ImplementationName() const { return frames_->name(); }
 
         AVPixelFormat FfmpegDecoder::select_format(AVCodecContext* context, const AVPixelFormat* formats) {
             auto& decoder = *static_cast<FfmpegDecoder*>(context->opaque);
@@ -190,6 +190,8 @@ namespace driscord::media::detail {
                 case VideoCodec::Av1:
                     return true;
                 case VideoCodec::H264: {
+                    if (frames_->format() != AV_PIX_FMT_D3D11)
+                        return true;
                     AVBufferRef* pool = nullptr;
                     if (api_->avcodec_get_hw_frames_parameters(&context,
                                                                context.hw_device_ctx,
@@ -213,7 +215,7 @@ namespace driscord::media::detail {
 
         int32_t FfmpegDecoder::fail(const char* operation, int status) {
             if (state_ != State::Failed)
-                LOG_WARNING() << kDecoderName << " " << decoder_name(codec_) << " " << operation
+                LOG_WARNING() << frames_->name() << " " << decoder_name(codec_) << " " << operation
                               << " failed: " << status << "; using software decoding";
             state_ = State::Failed;
             pending_.clear();
@@ -273,8 +275,9 @@ namespace driscord::media::detail {
             if (pool->sw_format != AV_PIX_FMT_NV12)
                 return fail("NV12 output", pool->sw_format);
             if ((frame_->flags & AV_FRAME_FLAG_CORRUPT) || frame_->decode_error_flags) {
-                LOG_WARNING() << kDecoderName << " " << decoder_name(codec_) << " corrupt frame flags=" << frame_->flags
-                              << " errors=" << frame_->decode_error_flags << "; waiting for a keyframe";
+                LOG_WARNING() << frames_->name() << " " << decoder_name(codec_)
+                              << " corrupt frame flags=" << frame_->flags << " errors=" << frame_->decode_error_flags
+                              << "; waiting for a keyframe";
                 api_->av_frame_unref(frame_);
                 pending_.clear();
                 state_ = State::AwaitingKeyframe;
@@ -325,7 +328,7 @@ namespace driscord::media::detail {
             const auto milliseconds = [](Clock::duration duration) {
                 return std::chrono::duration<double, std::milli>(duration).count();
             };
-            LOG_INFO() << kDecoderName << " stats codec=" << decoder_name(codec_) << " size=" << width_ << "x"
+            LOG_INFO() << frames_->name() << " stats codec=" << decoder_name(codec_) << " size=" << width_ << "x"
                        << height_ << " interval_s=" << seconds << " frames=" << stats_.frames
                        << " fps=" << stats_.frames / seconds
                        << " decode_ms_avg=" << milliseconds(stats_.decode_total) / static_cast<double>(stats_.calls)
@@ -335,6 +338,21 @@ namespace driscord::media::detail {
             stats_.started = now;
         }
     } // namespace
+
+    void FrameLeases::acquire() {
+        std::scoped_lock lock(mutex_);
+        peak_ = std::max(peak_, ++live_);
+    }
+
+    void FrameLeases::release() {
+        std::scoped_lock lock(mutex_);
+        --live_;
+    }
+
+    size_t FrameLeases::take_peak() {
+        std::scoped_lock lock(mutex_);
+        return std::exchange(peak_, live_);
+    }
 
     const AVCodec* find_hardware_decoder(const FfmpegApi& api, VideoCodec codec, AVPixelFormat format) {
         const auto* decoder = api.avcodec_find_decoder_by_name(decoder_name(codec));

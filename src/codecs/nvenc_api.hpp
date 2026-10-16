@@ -21,9 +21,11 @@ namespace driscord::media::detail {
         tcuDeviceGetCount* device_count{};
         tcuDeviceGet* device_get{};
         tcuDeviceGetName* device_name{};
-        tcuCtxCreate_v2* context_create{};
+        tcuDevicePrimaryCtxSetFlags* primary_set_flags{};
+        tcuDevicePrimaryCtxRetain* primary_retain{};
+        tcuDevicePrimaryCtxRelease* primary_release{};
+        tcuCtxPushCurrent_v2* context_push{};
         tcuCtxPopCurrent_v2* context_pop{};
-        tcuCtxDestroy_v2* context_destroy{};
         std::shared_ptr<void> encode_library;
         std::shared_ptr<void> cuda_library;
     };
@@ -37,6 +39,25 @@ namespace driscord::media::detail {
 
     class NvencSession {
     public:
+        class Current final {
+        public:
+            explicit Current(const NvencSession& session);
+            ~Current();
+            Current(const Current&) = delete;
+            Current& operator=(const Current&) = delete;
+            [[nodiscard]] bool entered() const;
+
+        private:
+            enum class State
+            {
+                Unneeded,
+                Pushed,
+                Failed
+            };
+            const NvencApi& api_;
+            const State state_;
+        };
+
         explicit NvencSession(std::shared_ptr<NvencApi> api);
         ~NvencSession();
         NvencSession(const NvencSession&) = delete;
@@ -49,6 +70,7 @@ namespace driscord::media::detail {
     private:
         std::shared_ptr<NvencApi> api_;
         NV_ENCODE_API_FUNCTION_LIST functions_{};
+        CUdevice device_{};
         CUcontext context_{};
         void* encoder_{};
     };

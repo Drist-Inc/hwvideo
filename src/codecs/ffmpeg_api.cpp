@@ -28,7 +28,11 @@ namespace driscord::media::detail {
         }
 #else
         std::string library_name(const char* name, int major) {
+#if defined(__APPLE__)
+            return "@rpath/lib" + std::string(name) + "." + std::to_string(major) + ".dylib";
+#else
             return "lib" + std::string(name) + ".so." + std::to_string(major);
+#endif
         }
         void* open_library(const std::string& name) { return dlopen(name.c_str(), RTLD_LAZY | RTLD_LOCAL); }
         void close_library(void* library) { dlclose(library); }
