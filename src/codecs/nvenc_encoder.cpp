@@ -139,6 +139,7 @@ namespace driscord::media::detail {
             NvencBackend(const NvencBackend&) = delete;
             NvencBackend& operator=(const NvencBackend&) = delete;
             bool native_input(const webrtc::VideoFrameBuffer& buffer) const override;
+            bool deliver_later(EncodedOutput output) override;
             std::expected<void, EncoderFault> open(const EncoderSettings& settings) override;
             std::expected<EncodedFrame, EncoderFault>
             encode(const webrtc::VideoFrameBuffer& buffer, uint32_t rtp_timestamp, bool key) override;
@@ -203,6 +204,8 @@ namespace driscord::media::detail {
             , d3d_(std::move(d3d))
             , session_(api_) {}
         NvencBackend::~NvencBackend() { close(); }
+
+        bool NvencBackend::deliver_later(EncodedOutput) { return false; }
 
         bool NvencBackend::native_input(const webrtc::VideoFrameBuffer& buffer) const {
             return native_frame(buffer, d3d_, ordinal_);

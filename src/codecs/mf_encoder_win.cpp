@@ -107,6 +107,7 @@ namespace driscord::media::detail {
             MfBackend(const MfBackend&) = delete;
             MfBackend& operator=(const MfBackend&) = delete;
             bool native_input(const webrtc::VideoFrameBuffer& buffer) const override;
+            bool deliver_later(EncodedOutput output) override;
             std::expected<void, EncoderFault> open(const EncoderSettings& params) override;
             std::expected<EncodedFrame, EncoderFault>
             encode(const webrtc::VideoFrameBuffer& buffer, uint32_t rtp_timestamp, bool key) override;
@@ -153,6 +154,8 @@ namespace driscord::media::detail {
             : d3d_(std::move(d3d))
             , mft_name_(std::move(mft_name)) {}
         MfBackend::~MfBackend() { close(); }
+
+        bool MfBackend::deliver_later(EncodedOutput) { return false; }
 
         bool MfBackend::native_input(const webrtc::VideoFrameBuffer& buffer) const {
             const auto* native = D3d11FrameBuffer::from(buffer);

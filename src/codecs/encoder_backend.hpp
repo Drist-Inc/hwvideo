@@ -48,10 +48,13 @@ namespace driscord::media::detail {
         NeedsReopen
     };
 
+    using EncodedOutput = std::function<void(uint32_t rtp_timestamp, std::expected<EncodedFrame, EncoderFault> frame)>;
+
     class EncoderBackend {
     public:
         virtual ~EncoderBackend() = default;
         [[nodiscard]] virtual bool native_input(const webrtc::VideoFrameBuffer& buffer) const = 0;
+        [[nodiscard]] virtual bool deliver_later(EncodedOutput output) = 0;
         virtual std::expected<void, EncoderFault> open(const EncoderSettings& settings) = 0;
         virtual std::expected<EncodedFrame, EncoderFault>
         encode(const webrtc::VideoFrameBuffer& buffer, uint32_t rtp_timestamp, bool key) = 0;

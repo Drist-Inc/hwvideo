@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -54,6 +55,123 @@ namespace driscord::media::detail {
             return webrtc::kVideoCodecGeneric;
         }
 
+        class AsyncFrames final {
+        public:
+            explicit AsyncFrames(webrtc::H264PacketizationMode mode);
+
+            void set_callback(webrtc::EncodedImageCallback* callback);
+            void expect(const webrtc::VideoFrame& frame, bool key, webrtc::VideoContentType content);
+            void forget(uint32_t rtp_timestamp);
+            void clear();
+            [[nodiscard]] std::optional<EncoderFault> take_fault();
+            void deliver(uint32_t rtp_timestamp, std::expected<EncodedFrame, EncoderFault> frame);
+
+        private:
+            struct Pending {
+                uint32_t rtp_timestamp = 0;
+                int64_t ntp_time_ms = 0;
+                int64_t capture_time_ms = 0;
+                webrtc::VideoRotation rotation = webrtc::kVideoRotation_0;
+                std::optional<webrtc::ColorSpace> color_space;
+                int width = 0;
+                int height = 0;
+                bool key = false;
+                webrtc::VideoContentType content = webrtc::VideoContentType::UNSPECIFIED;
+            };
+
+            const webrtc::H264PacketizationMode mode_;
+            std::mutex mutex_;
+            webrtc::EncodedImageCallback* callback_ = nullptr;
+            std::deque<Pending> pending_;
+            std::optional<EncoderFault> fault_;
+            webrtc::H264BitstreamParser parser_;
+        };
+
+        AsyncFrames::AsyncFrames(webrtc::H264PacketizationMode mode)
+            : mode_(mode) {}
+
+        void AsyncFrames::set_callback(webrtc::EncodedImageCallback* callback) {
+            std::scoped_lock lock(mutex_);
+            callback_ = callback;
+        }
+
+        void AsyncFrames::expect(const webrtc::VideoFrame& frame, bool key, webrtc::VideoContentType content) {
+            std::scoped_lock lock(mutex_);
+            pending_.push_back({.rtp_timestamp = frame.rtp_timestamp(),
+                                .ntp_time_ms = frame.ntp_time_ms(),
+                                .capture_time_ms = frame.render_time_ms(),
+                                .rotation = frame.rotation(),
+                                .color_space = frame.color_space(),
+                                .width = frame.width(),
+                                .height = frame.height(),
+                                .key = key,
+                                .content = content});
+        }
+
+        void AsyncFrames::forget(uint32_t rtp_timestamp) {
+            std::scoped_lock lock(mutex_);
+            std::erase_if(pending_,
+                          [rtp_timestamp](const Pending& pending) { return pending.rtp_timestamp == rtp_timestamp; });
+        }
+
+        void AsyncFrames::clear() {
+            std::scoped_lock lock(mutex_);
+            pending_.clear();
+            fault_.reset();
+        }
+
+        std::optional<EncoderFault> AsyncFrames::take_fault() {
+            std::scoped_lock lock(mutex_);
+            return std::exchange(fault_, std::nullopt);
+        }
+
+        void AsyncFrames::deliver(uint32_t rtp_timestamp, std::expected<EncodedFrame, EncoderFault> frame) {
+            std::scoped_lock lock(mutex_);
+            while (!pending_.empty() && pending_.front().rtp_timestamp != rtp_timestamp) {
+                if (callback_)
+                    callback_->OnFrameDropped(pending_.front().rtp_timestamp, 0, true);
+                pending_.pop_front();
+            }
+            if (pending_.empty())
+                return;
+            const Pending source = pending_.front();
+            pending_.pop_front();
+            if (!frame) {
+                if (!fault_)
+                    fault_ = frame.error();
+                return;
+            }
+            if (!frame->data || !frame->data->size()) {
+                if (callback_)
+                    callback_->OnFrameDropped(rtp_timestamp, 0, true);
+                return;
+            }
+            if (source.key && !frame->key) {
+                if (!fault_)
+                    fault_ = EncoderFault{"Encoder did not produce the requested keyframe", false};
+                return;
+            }
+            webrtc::EncodedImage encoded;
+            encoded.SetEncodedData(std::move(frame->data));
+            encoded._encodedWidth = source.width;
+            encoded._encodedHeight = source.height;
+            encoded.SetRtpTimestamp(source.rtp_timestamp);
+            encoded.SetSimulcastIndex(0);
+            encoded.ntp_time_ms_ = source.ntp_time_ms;
+            encoded.capture_time_ms_ = source.capture_time_ms;
+            encoded.rotation_ = source.rotation;
+            encoded.SetColorSpace(source.color_space);
+            encoded.content_type_ = source.content;
+            encoded._frameType =
+                frame->key ? webrtc::VideoFrameType::kVideoFrameKey : webrtc::VideoFrameType::kVideoFrameDelta;
+            encoded.qp_ = -1;
+            encoded.timing_.flags = webrtc::VideoSendTiming::kInvalid;
+            h264_set_qp(parser_, encoded);
+            const auto info = h264_codec_info(mode_, frame->key);
+            if (callback_)
+                callback_->OnEncodedImage(encoded, &info);
+        }
+
         class HardwareEncoder final : public webrtc::VideoEncoder {
         public:
             HardwareEncoder(const webrtc::SdpVideoFormat& format,
@@ -78,6 +196,7 @@ namespace driscord::media::detail {
                 Failed
             };
             int open(int width, int height);
+            void attach_output();
             int fail(const EncoderFault& fault);
             int timed_out(const char* operation);
             void abandon(const char* operation);
@@ -108,6 +227,7 @@ namespace driscord::media::detail {
             double fps_{};
             std::unique_ptr<webrtc::ScalableVideoController> controller_;
             webrtc::H264BitstreamParser parser_;
+            std::shared_ptr<AsyncFrames> async_;
         };
 
         HardwareEncoder::HardwareEncoder(const webrtc::SdpVideoFormat& format,
@@ -120,11 +240,31 @@ namespace driscord::media::detail {
             , make_(std::move(make))
             , backend_(make_())
             , name_(backend_->name())
-            , trusted_rate_control_(backend_->trusted_rate_control()) {}
-        HardwareEncoder::~HardwareEncoder() { close(); }
+            , trusted_rate_control_(backend_->trusted_rate_control()) {
+            if (codec_type_ == VideoCodec::H264)
+                async_ = std::make_shared<AsyncFrames>(h264_mode_);
+            attach_output();
+        }
+        HardwareEncoder::~HardwareEncoder() {
+            close();
+            if (async_)
+                async_->set_callback(nullptr);
+        }
+
+        void HardwareEncoder::attach_output() {
+            if (!async_)
+                return;
+            if (!backend_->deliver_later(
+                    [frames = async_](uint32_t rtp_timestamp, std::expected<EncodedFrame, EncoderFault> frame) {
+                        frames->deliver(rtp_timestamp, std::move(frame));
+                    }))
+                async_.reset();
+        }
 
         void HardwareEncoder::close() {
             controller_.reset();
+            if (async_)
+                async_->clear();
             if (state_ != State::Encoding)
                 return;
             state_ = State::Ready;
@@ -140,6 +280,8 @@ namespace driscord::media::detail {
             hardware_->mark_broken(operation);
             std::scoped_lock lock(abandoned_mutex);
             abandoned.push_back(std::exchange(backend_, make_()));
+            if (async_)
+                attach_output();
         }
 
         int32_t HardwareEncoder::Release() {
@@ -223,6 +365,8 @@ namespace driscord::media::detail {
 
         int32_t HardwareEncoder::RegisterEncodeCompleteCallback(webrtc::EncodedImageCallback* callback) {
             callback_ = callback;
+            if (async_)
+                async_->set_callback(callback);
             return WEBRTC_VIDEO_CODEC_OK;
         }
 
@@ -337,6 +481,28 @@ namespace driscord::media::detail {
             if (controller_)
                 layer = controller_->NextFrameConfig(requested_key).front();
             const bool force_key = layer ? layer->IsKeyframe() : requested_key || sent_ == 0;
+            if (async_) {
+                if (auto fault = async_->take_fault())
+                    return fail(*fault);
+                async_->expect(frame,
+                               force_key,
+                               codec_.mode == webrtc::VideoCodecMode::kScreensharing
+                                   ? webrtc::VideoContentType::SCREENSHARE
+                                   : webrtc::VideoContentType::UNSPECIFIED);
+                auto submitted =
+                    worker_.run(sent_ == 0 ? kHardwareInitDeadline : kHardwareFrameDeadline,
+                                [backend = backend_, buffer, timestamp = frame.rtp_timestamp(), force_key] {
+                                    return backend->encode(*buffer, timestamp, force_key);
+                                });
+                if (!submitted)
+                    return timed_out("encode");
+                if (!*submitted) {
+                    async_->forget(frame.rtp_timestamp());
+                    return fail(submitted->error());
+                }
+                ++sent_;
+                return WEBRTC_VIDEO_CODEC_OK;
+            }
             // A session's first frame also pays for the driver's deferred setup.
             auto result = worker_.run(sent_ == 0 ? kHardwareInitDeadline : kHardwareFrameDeadline,
                                       [backend = backend_, buffer, timestamp = frame.rtp_timestamp(), force_key] {

@@ -49,6 +49,7 @@ namespace driscord::media::detail {
             explicit VaapiBackend(std::string id);
             ~VaapiBackend() override;
             bool native_input(const webrtc::VideoFrameBuffer& buffer) const override;
+            bool deliver_later(EncodedOutput output) override;
             std::expected<void, EncoderFault> open(const EncoderSettings& settings) override;
             std::expected<EncodedFrame, EncoderFault>
             encode(const webrtc::VideoFrameBuffer& buffer, uint32_t rtp_timestamp, bool key) override;
@@ -77,6 +78,8 @@ namespace driscord::media::detail {
             : id_(std::move(id))
             , name_(id_.starts_with(kNodePrefix) ? gpu_name(id_.substr(6)) : id_) {}
         VaapiBackend::~VaapiBackend() { close(); }
+        bool VaapiBackend::deliver_later(EncodedOutput) { return false; }
+
         bool VaapiBackend::native_input(const webrtc::VideoFrameBuffer&) const { return false; }
         std::string VaapiBackend::name() const { return name_; }
         bool VaapiBackend::trusted_rate_control() const { return true; }
