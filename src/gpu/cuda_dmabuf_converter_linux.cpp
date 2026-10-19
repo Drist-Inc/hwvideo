@@ -17,6 +17,7 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -39,6 +40,8 @@ namespace driscord::media::detail {
 
         constexpr GLenum kTextureExternal = 0x8D65;
         constexpr int kMaxTaps = 4;
+        constexpr size_t kMaxImports = 32;
+        constexpr uint64_t kImportIdleFrames = 120;
 
         constexpr const char* kVertexShader = R"(#version 330 core
 void main() {
@@ -212,6 +215,46 @@ void main() {
             GLint plane = -1;
         };
 
+        struct ImportKey {
+            std::array<ino_t, 4> inodes{};
+            std::array<uint32_t, 4> offsets{};
+            std::array<uint32_t, 4> strides{};
+            uint32_t format = 0;
+            uint64_t modifier = 0;
+            int width = 0;
+            int height = 0;
+
+            bool operator==(const ImportKey&) const = default;
+            [[nodiscard]] bool same_layout(const ImportKey& other) const {
+                return format == other.format && modifier == other.modifier && width == other.width &&
+                       height == other.height;
+            }
+        };
+
+        struct Import {
+            ImportKey key;
+            EGLImageKHR image = EGL_NO_IMAGE_KHR;
+            GLuint texture = 0;
+            GLenum kind = GL_TEXTURE_2D;
+            uint64_t used = 0;
+        };
+
+        std::optional<ImportKey> import_key(const webrtc::SharedScreenCastStream::DmaBufFrame& frame) {
+            ImportKey key{.format = frame.drm_format,
+                          .modifier = frame.modifier,
+                          .width = frame.buffer_size.width(),
+                          .height = frame.buffer_size.height()};
+            for (size_t index = 0; index < frame.planes.size(); ++index) {
+                struct stat status{};
+                if (fstat(frame.planes[index].fd, &status) != 0)
+                    return std::nullopt;
+                key.inodes[index] = status.st_ino;
+                key.offsets[index] = frame.planes[index].offset;
+                key.strides[index] = frame.planes[index].stride;
+            }
+            return key;
+        }
+
         class CudaDmaBufConverter final : public DmaBufConverter {
         public:
             CudaDmaBufConverter(const Functions& f,
@@ -224,7 +267,9 @@ void main() {
 
             [[nodiscard]] std::expected<void, std::string> initialize();
             [[nodiscard]] std::expected<webrtc::scoped_refptr<webrtc::VideoFrameBuffer>, std::string>
-            convert(const webrtc::SharedScreenCastStream::DmaBufFrame& frame, FrameSize target) override;
+            convert(const webrtc::SharedScreenCastStream::DmaBufFrame& frame,
+                    FrameSize target,
+                    DmaBufTimings& timings) override;
 
         private:
             [[nodiscard]] bool make_current();
@@ -237,15 +282,22 @@ void main() {
             convert_current(const webrtc::SharedScreenCastStream::DmaBufFrame& frame,
                             const webrtc::DesktopRect& content,
                             FrameSize target,
-                            const CudaNv12Slot& slot);
+                            const CudaNv12Slot& slot,
+                            DmaBufTimings& timings);
             [[nodiscard]] std::expected<void, std::string> prepare(FrameSize target);
             void release_scratch();
+            [[nodiscard]] std::expected<const Import*, std::string>
+            acquire_import(const webrtc::SharedScreenCastStream::DmaBufFrame& frame);
+            void release_import(const Import& entry);
+            void release_idle_imports();
+            void release_imports();
             [[nodiscard]] GLenum source_target(uint32_t format, uint64_t modifier);
             [[nodiscard]] std::expected<void, std::string> render(GLenum target_kind,
                                                                   const webrtc::DesktopSize& buffer,
                                                                   const webrtc::DesktopRect& content,
                                                                   FrameSize target);
-            [[nodiscard]] std::expected<void, std::string> copy(const CudaNv12Slot& slot, FrameSize target);
+            [[nodiscard]] std::expected<void, std::string>
+            copy(const CudaNv12Slot& slot, FrameSize target, DmaBufTimings& timings);
 
             const Functions& f_;
             const std::shared_ptr<const CudaDriver> driver_;
@@ -262,6 +314,8 @@ void main() {
             std::array<CUgraphicsResource, 2> resources_{};
             FrameSize scratch_size_;
             std::shared_ptr<CudaNv12Pool> pool_;
+            std::vector<Import> imports_;
+            uint64_t frame_ = 0;
             uint32_t sampled_format_ = 0;
             uint64_t sampled_modifier_ = DRM_FORMAT_MOD_INVALID;
             GLenum sampled_target_ = GL_TEXTURE_2D;
@@ -283,6 +337,7 @@ void main() {
                     CudaContextScope scope(cu, cuda_context_);
                     if (scope.pushed())
                         release_scratch();
+                    release_imports();
                     release_current();
                 }
                 f_.destroy_context(display_, context_);
@@ -434,7 +489,9 @@ void main() {
         }
 
         std::expected<webrtc::scoped_refptr<webrtc::VideoFrameBuffer>, std::string>
-        CudaDmaBufConverter::convert(const webrtc::SharedScreenCastStream::DmaBufFrame& frame, FrameSize target) {
+        CudaDmaBufConverter::convert(const webrtc::SharedScreenCastStream::DmaBufFrame& frame,
+                                     FrameSize target,
+                                     DmaBufTimings& timings) {
             auto content = frame.content;
             content.IntersectWith(webrtc::DesktopRect::MakeSize(frame.buffer_size));
             if (content.is_empty() || frame.planes.empty() || frame.planes.size() > 4 || target.width < 2 ||
@@ -452,7 +509,7 @@ void main() {
                 return webrtc::scoped_refptr<webrtc::VideoFrameBuffer>();
             if (!make_current())
                 return std::unexpected(hex("cannot make the EGL context current", f_.egl_error()));
-            auto converted = convert_current(frame, content, target, *slot);
+            auto converted = convert_current(frame, content, target, *slot, timings);
             release_current();
             if (!converted)
                 return std::unexpected(converted.error());
@@ -466,12 +523,57 @@ void main() {
         CudaDmaBufConverter::convert_current(const webrtc::SharedScreenCastStream::DmaBufFrame& frame,
                                              const webrtc::DesktopRect& content,
                                              FrameSize target,
-                                             const CudaNv12Slot& slot) {
+                                             const CudaNv12Slot& slot,
+                                             DmaBufTimings& timings) {
             CudaContextScope scope(*driver_->cu, cuda_context_);
             if (!scope.pushed())
                 return std::unexpected("CUDA primary context cannot be made current");
             if (auto prepared = prepare(target); !prepared)
                 return prepared;
+            const auto import_started = std::chrono::steady_clock::now();
+            const auto source = acquire_import(frame);
+            if (!source)
+                return std::unexpected(source.error());
+            const GLenum kind = (*source)->kind;
+            f_.bind_texture(kind, (*source)->texture);
+            const auto render_started = std::chrono::steady_clock::now();
+            timings.import_time = render_started - import_started;
+            auto converted = render(kind, frame.buffer_size, content, target);
+            timings.render_submit_time = std::chrono::steady_clock::now() - render_started;
+            if (converted)
+                converted = copy(slot, target, timings);
+            if (!converted)
+                f_.finish();
+            const auto release_started = std::chrono::steady_clock::now();
+            f_.bind_texture(kind, 0);
+            release_idle_imports();
+            timings.release_time = std::chrono::steady_clock::now() - release_started;
+            return converted;
+        }
+
+        std::expected<const Import*, std::string>
+        CudaDmaBufConverter::acquire_import(const webrtc::SharedScreenCastStream::DmaBufFrame& frame) {
+            ++frame_;
+            const auto key = import_key(frame);
+            if (!key)
+                return std::unexpected("DMA-BUF fstat failed");
+            for (auto& entry : imports_) {
+                if (entry.key == *key) {
+                    entry.used = frame_;
+                    return &entry;
+                }
+            }
+            std::erase_if(imports_, [this, &key](const Import& entry) {
+                if (entry.key.same_layout(*key))
+                    return false;
+                release_import(entry);
+                return true;
+            });
+            if (imports_.size() >= kMaxImports) {
+                const auto oldest = std::ranges::min_element(imports_, {}, &Import::used);
+                release_import(*oldest);
+                imports_.erase(oldest);
+            }
             std::vector<int32_t> attributes{EGL_WIDTH,
                                             frame.buffer_size.width(),
                                             EGL_HEIGHT,
@@ -483,28 +585,42 @@ void main() {
                 append_dma_buf_plane(attributes, index, plane.fd, plane.offset, plane.stride, frame.modifier);
             }
             attributes.push_back(EGL_NONE);
-            EGLImageKHR image =
-                f_.create_image(display_, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attributes.data());
-            if (image == EGL_NO_IMAGE_KHR)
+            Import entry{
+                .key = *key,
+                .image = f_.create_image(display_, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attributes.data()),
+                .kind = source_target(frame.drm_format, frame.modifier),
+                .used = frame_};
+            if (entry.image == EGL_NO_IMAGE_KHR)
                 return std::unexpected(hex("EGL DMA-BUF import failed", f_.egl_error()));
-            const GLenum kind = source_target(frame.drm_format, frame.modifier);
-            GLuint texture = 0;
-            f_.gen_textures(1, &texture);
-            f_.bind_texture(kind, texture);
-            f_.parameter(kind, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            f_.parameter(kind, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            f_.parameter(kind, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            f_.parameter(kind, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            f_.target_texture(kind, image);
-            auto converted = render(kind, frame.buffer_size, content, target);
-            if (converted)
-                converted = copy(slot, target);
-            if (!converted)
-                f_.finish();
-            f_.bind_texture(kind, 0);
-            f_.delete_textures(1, &texture);
-            f_.destroy_image(display_, image);
-            return converted;
+            f_.gen_textures(1, &entry.texture);
+            f_.bind_texture(entry.kind, entry.texture);
+            f_.parameter(entry.kind, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            f_.parameter(entry.kind, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            f_.parameter(entry.kind, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            f_.parameter(entry.kind, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            f_.target_texture(entry.kind, entry.image);
+            f_.bind_texture(entry.kind, 0);
+            imports_.push_back(entry);
+            return &imports_.back();
+        }
+
+        void CudaDmaBufConverter::release_import(const Import& entry) {
+            f_.delete_textures(1, &entry.texture);
+            f_.destroy_image(display_, entry.image);
+        }
+
+        void CudaDmaBufConverter::release_idle_imports() {
+            std::erase_if(imports_, [this](const Import& entry) {
+                if (frame_ - entry.used <= kImportIdleFrames)
+                    return false;
+                release_import(entry);
+                return true;
+            });
+        }
+
+        void CudaDmaBufConverter::release_imports() {
+            for (const auto& entry : imports_) release_import(entry);
+            imports_.clear();
         }
 
         std::expected<void, std::string> CudaDmaBufConverter::prepare(FrameSize target) {
@@ -621,12 +737,16 @@ void main() {
             return {};
         }
 
-        std::expected<void, std::string> CudaDmaBufConverter::copy(const CudaNv12Slot& slot, FrameSize target) {
+        std::expected<void, std::string>
+        CudaDmaBufConverter::copy(const CudaNv12Slot& slot, FrameSize target, DmaBufTimings& timings) {
             const auto& cu = *driver_->cu;
             auto resources = resources_;
+            const auto map_started = std::chrono::steady_clock::now();
             if (cu.cuGraphicsMapResources(static_cast<unsigned>(resources.size()), resources.data(), stream_) !=
                 CUDA_SUCCESS)
                 return std::unexpected("CUDA-GL map failed");
+            const auto copy_started = std::chrono::steady_clock::now();
+            timings.cuda_map_time = copy_started - map_started;
             bool copied = true;
             for (size_t plane = 0; plane < resources.size() && copied; ++plane) {
                 CUarray array = nullptr;
@@ -644,7 +764,10 @@ void main() {
             const bool unmapped =
                 cu.cuGraphicsUnmapResources(static_cast<unsigned>(resources.size()), resources.data(), stream_) ==
                 CUDA_SUCCESS;
+            const auto sync_started = std::chrono::steady_clock::now();
+            timings.copy_submit_time = sync_started - copy_started;
             const bool finished = cu.cuStreamSynchronize(stream_) == CUDA_SUCCESS;
+            timings.sync_time = std::chrono::steady_clock::now() - sync_started;
             if (!copied || !unmapped || !finished)
                 return std::unexpected("CUDA-GL copy failed");
             return {};

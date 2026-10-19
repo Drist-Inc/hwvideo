@@ -1,7 +1,5 @@
 #include "media/video/codecs/factory.hpp"
-#if !defined(__ANDROID__)
 #include "media/video/codecs/ffmpeg_decoder.hpp"
-#endif
 #include "media/video/codecs/hardware_encoding.hpp"
 #include "utils/log.hpp"
 
@@ -76,7 +74,6 @@ namespace driscord::media::detail {
             auto software = software_->Create(env, format);
             if (!software)
                 return nullptr;
-#if !defined(__ANDROID__)
             std::unique_ptr<webrtc::VideoDecoder> hardware;
             const auto codec = decoded_codec(format);
             if (codec && decodes(hardware_->decode_support(), *codec)) {
@@ -87,9 +84,6 @@ namespace driscord::media::detail {
             if (!hardware)
                 return software;
             return webrtc::CreateVideoDecoderSoftwareFallbackWrapper(env, std::move(software), std::move(hardware));
-#else
-            return software;
-#endif
         }
     } // namespace
 

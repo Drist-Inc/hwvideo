@@ -1,7 +1,6 @@
 #include "media/video/codecs/factory.hpp"
 #include "media/video/codecs/h264_bitstream.hpp"
 #include "media/video/codecs/hardware_encoding.hpp"
-#if !defined(__ANDROID__)
 #include "media/video/codecs/nvenc_api.hpp"
 #include "media/video/codecs/nvenc_encoder.hpp"
 
@@ -9,7 +8,6 @@
 #include "media/video/codecs/mf_encoder_win.hpp"
 #else
 #include "media/video/codecs/platform_h264.hpp"
-#endif
 #endif
 
 #include "api/video_codecs/av1_profile.h"
@@ -56,7 +54,6 @@ namespace driscord::media::detail {
         });
     }
 
-#if !defined(__ANDROID__)
     namespace {
         bool hardware_encodes(const HardwareDevice& found, const webrtc::SdpVideoFormat& format) {
             switch (found.backend) {
@@ -224,16 +221,10 @@ namespace driscord::media::detail {
             return active().QueryCodecSupport(format, std::move(scalability_mode), resolution);
         }
     } // namespace
-#endif
 
     std::unique_ptr<webrtc::VideoEncoderFactory>
     create_video_encoder_factory(std::shared_ptr<HardwareEncoding> hardware) {
-#if defined(__ANDROID__)
-        (void) hardware;
-        return webrtc::CreateBuiltinVideoEncoderFactory();
-#else
         return std::make_unique<SwitchableFactory>(std::move(hardware));
-#endif
     }
 
     std::unique_ptr<webrtc::VideoEncoderFactory> create_video_encoder_factory(std::shared_ptr<NvencApi> api) {
