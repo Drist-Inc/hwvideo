@@ -4,7 +4,7 @@
 #include "utils/log.hpp"
 #if defined(_WIN32)
 #include "media/video/codecs/hardware_adapter_win.hpp"
-#else
+#elif !defined(__ANDROID__)
 #include "media/video/codecs/platform_h264.hpp"
 #endif
 #include <algorithm>
@@ -36,13 +36,19 @@ namespace driscord::media::detail {
             const auto result = std::from_chars(id.data() + separator + 1, end, value);
             return result.ec == std::errc{} && result.ptr == end ? std::optional(value) : std::nullopt;
         }
+#if !defined(__ANDROID__)
         std::string nvenc_label(const NvencDevice& device) {
             if (device.av1.supported && device.h264.supported)
                 return " / NVENC (AV1, H.264)";
             return device.av1.supported ? " / NVENC (AV1)" : " / NVENC (H.264)";
         }
+#endif
         std::vector<VideoEncoderInfo> default_encoders() {
+#if defined(__ANDROID__)
+            return {{"auto", "Automatic"}, {"software", "CPU (software)"}};
+#else
             return {{"auto", "Automatic (GPU first)"}, {"software", "CPU (software)"}};
+#endif
         }
         VideoEncodingMode backend_mode(HardwareBackend backend) {
             switch (backend) {
@@ -60,7 +66,10 @@ namespace driscord::media::detail {
         }
         std::vector<VideoEncoderInfo> discover(const NvencLoader& load, bool h264) {
             auto result = default_encoders();
-#if defined(_WIN32)
+#if defined(__ANDROID__)
+            (void) load;
+            (void) h264;
+#elif defined(_WIN32)
             auto api = load();
             for (const auto& adapter : enumerate_hardware_adapters(api ? *api : nullptr)) {
                 const auto& id = adapter.d3d->id;
@@ -93,6 +102,7 @@ namespace driscord::media::detail {
 #endif
             return result;
         }
+#if !defined(__ANDROID__)
         std::expected<HardwareDevice, std::string> probe(const NvencLoader& load, const std::string& id) {
             const auto mode = encoding_mode(id);
             if (!mode || *mode == VideoEncodingMode::Software)
@@ -184,6 +194,7 @@ namespace driscord::media::detail {
             return std::unexpected(error);
 #endif
         }
+#endif
     } // namespace
 
     HardwareEncoding::HardwareEncoding(NvencLoader load, bool software_h264, DecodeProbe decode_probe)
@@ -211,6 +222,12 @@ namespace driscord::media::detail {
         return encoding_mode(encoder_).value_or(VideoEncodingMode::Software);
     }
     void HardwareEncoding::set_encoder(std::string id) {
+#if defined(__ANDROID__)
+        if (id != "software" && id != "auto") {
+            LOG_INFO() << "Video encoder '" << id << "' is unavailable on Android; using software video encoding";
+            id = "auto";
+        }
+#endif
         if (!encoding_mode(id)) {
             RTC_LOG(LS_WARNING) << "Unknown video encoder: " << id;
             return;
@@ -259,6 +276,11 @@ namespace driscord::media::detail {
         return state_ == State::Broken;
     }
     void HardwareEncoding::probe_if_pending() {
+#if defined(__ANDROID__)
+        std::scoped_lock lock(mutex_);
+        if (state_ == State::Pending)
+            state_ = State::Unavailable;
+#else
         std::scoped_lock probe_lock(probe_mutex_);
         std::string selected;
         {
@@ -287,6 +309,7 @@ namespace driscord::media::detail {
             LOG_WARNING() << "Hardware video encoding: " << result->error() << "; using software video encoding";
             state_ = State::Unavailable;
         }
+#endif
     }
     std::optional<HardwareDevice> HardwareEncoding::device() {
         if (encoder() == "software")
