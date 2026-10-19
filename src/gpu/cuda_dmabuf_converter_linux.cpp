@@ -224,7 +224,9 @@ void main() {
 
             [[nodiscard]] std::expected<void, std::string> initialize();
             [[nodiscard]] std::expected<webrtc::scoped_refptr<webrtc::VideoFrameBuffer>, std::string>
-            convert(const webrtc::SharedScreenCastStream::DmaBufFrame& frame, FrameSize target) override;
+            convert(const webrtc::SharedScreenCastStream::DmaBufFrame& frame,
+                    FrameSize target,
+                    DmaBufTimings& timings) override;
 
         private:
             [[nodiscard]] bool make_current();
@@ -237,7 +239,8 @@ void main() {
             convert_current(const webrtc::SharedScreenCastStream::DmaBufFrame& frame,
                             const webrtc::DesktopRect& content,
                             FrameSize target,
-                            const CudaNv12Slot& slot);
+                            const CudaNv12Slot& slot,
+                            DmaBufTimings& timings);
             [[nodiscard]] std::expected<void, std::string> prepare(FrameSize target);
             void release_scratch();
             [[nodiscard]] GLenum source_target(uint32_t format, uint64_t modifier);
@@ -245,7 +248,8 @@ void main() {
                                                                   const webrtc::DesktopSize& buffer,
                                                                   const webrtc::DesktopRect& content,
                                                                   FrameSize target);
-            [[nodiscard]] std::expected<void, std::string> copy(const CudaNv12Slot& slot, FrameSize target);
+            [[nodiscard]] std::expected<void, std::string>
+            copy(const CudaNv12Slot& slot, FrameSize target, DmaBufTimings& timings);
 
             const Functions& f_;
             const std::shared_ptr<const CudaDriver> driver_;
@@ -434,7 +438,9 @@ void main() {
         }
 
         std::expected<webrtc::scoped_refptr<webrtc::VideoFrameBuffer>, std::string>
-        CudaDmaBufConverter::convert(const webrtc::SharedScreenCastStream::DmaBufFrame& frame, FrameSize target) {
+        CudaDmaBufConverter::convert(const webrtc::SharedScreenCastStream::DmaBufFrame& frame,
+                                     FrameSize target,
+                                     DmaBufTimings& timings) {
             auto content = frame.content;
             content.IntersectWith(webrtc::DesktopRect::MakeSize(frame.buffer_size));
             if (content.is_empty() || frame.planes.empty() || frame.planes.size() > 4 || target.width < 2 ||
@@ -452,7 +458,7 @@ void main() {
                 return webrtc::scoped_refptr<webrtc::VideoFrameBuffer>();
             if (!make_current())
                 return std::unexpected(hex("cannot make the EGL context current", f_.egl_error()));
-            auto converted = convert_current(frame, content, target, *slot);
+            auto converted = convert_current(frame, content, target, *slot, timings);
             release_current();
             if (!converted)
                 return std::unexpected(converted.error());
@@ -466,12 +472,14 @@ void main() {
         CudaDmaBufConverter::convert_current(const webrtc::SharedScreenCastStream::DmaBufFrame& frame,
                                              const webrtc::DesktopRect& content,
                                              FrameSize target,
-                                             const CudaNv12Slot& slot) {
+                                             const CudaNv12Slot& slot,
+                                             DmaBufTimings& timings) {
             CudaContextScope scope(*driver_->cu, cuda_context_);
             if (!scope.pushed())
                 return std::unexpected("CUDA primary context cannot be made current");
             if (auto prepared = prepare(target); !prepared)
                 return prepared;
+            const auto import_started = std::chrono::steady_clock::now();
             std::vector<int32_t> attributes{EGL_WIDTH,
                                             frame.buffer_size.width(),
                                             EGL_HEIGHT,
@@ -496,14 +504,19 @@ void main() {
             f_.parameter(kind, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             f_.parameter(kind, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             f_.target_texture(kind, image);
+            const auto render_started = std::chrono::steady_clock::now();
+            timings.import_time = render_started - import_started;
             auto converted = render(kind, frame.buffer_size, content, target);
+            timings.render_submit_time = std::chrono::steady_clock::now() - render_started;
             if (converted)
-                converted = copy(slot, target);
+                converted = copy(slot, target, timings);
             if (!converted)
                 f_.finish();
+            const auto release_started = std::chrono::steady_clock::now();
             f_.bind_texture(kind, 0);
             f_.delete_textures(1, &texture);
             f_.destroy_image(display_, image);
+            timings.release_time = std::chrono::steady_clock::now() - release_started;
             return converted;
         }
 
@@ -621,12 +634,16 @@ void main() {
             return {};
         }
 
-        std::expected<void, std::string> CudaDmaBufConverter::copy(const CudaNv12Slot& slot, FrameSize target) {
+        std::expected<void, std::string>
+        CudaDmaBufConverter::copy(const CudaNv12Slot& slot, FrameSize target, DmaBufTimings& timings) {
             const auto& cu = *driver_->cu;
             auto resources = resources_;
+            const auto map_started = std::chrono::steady_clock::now();
             if (cu.cuGraphicsMapResources(static_cast<unsigned>(resources.size()), resources.data(), stream_) !=
                 CUDA_SUCCESS)
                 return std::unexpected("CUDA-GL map failed");
+            const auto copy_started = std::chrono::steady_clock::now();
+            timings.cuda_map_time = copy_started - map_started;
             bool copied = true;
             for (size_t plane = 0; plane < resources.size() && copied; ++plane) {
                 CUarray array = nullptr;
@@ -644,7 +661,10 @@ void main() {
             const bool unmapped =
                 cu.cuGraphicsUnmapResources(static_cast<unsigned>(resources.size()), resources.data(), stream_) ==
                 CUDA_SUCCESS;
+            const auto sync_started = std::chrono::steady_clock::now();
+            timings.copy_submit_time = sync_started - copy_started;
             const bool finished = cu.cuStreamSynchronize(stream_) == CUDA_SUCCESS;
+            timings.sync_time = std::chrono::steady_clock::now() - sync_started;
             if (!copied || !unmapped || !finished)
                 return std::unexpected("CUDA-GL copy failed");
             return {};
