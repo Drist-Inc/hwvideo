@@ -9,11 +9,13 @@
 #include "third_party/libyuv/include/libyuv/convert.h"
 #include "third_party/libyuv/include/libyuv/convert_from_argb.h"
 
+#include <d3dcompiler.h>
 #include <mferror.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <map>
@@ -29,12 +31,81 @@ namespace driscord::media::detail {
         constexpr DXGI_FORMAT kBgra = DXGI_FORMAT_B8G8R8A8_UNORM;
         constexpr DXGI_FORMAT kNv12 = DXGI_FORMAT_NV12;
         constexpr std::string_view kStorage = "D3D11";
+        constexpr int kMaxTaps = 4;
 
         int even(int value) { return (value + 1) & ~1; }
 
         std::unexpected<HRESULT> failed(HRESULT status) { return std::unexpected(status); }
 
         std::string hex(HRESULT status) { return std::format("0x{:08X}", static_cast<unsigned long>(status)); }
+
+        constexpr std::string_view kBoxShader = R"(Texture2D source : register(t0);
+SamplerState bilinear : register(s0);
+cbuffer Box : register(b0) {
+    float2 origin;
+    float2 extent;
+    float2 inverse_size;
+    int2 taps;
+};
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float2 corner = float2((id << 1) & 2, id & 2);
+    return float4(corner * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+float4 ps(float4 position : SV_Position) : SV_Target {
+    float2 start = origin + floor(position.xy) * extent;
+    float2 stride = extent / float2(taps);
+    float3 sum = float3(0.0, 0.0, 0.0);
+    for (int y = 0; y < taps.y; ++y)
+        for (int x = 0; x < taps.x; ++x)
+            sum += source.SampleLevel(bilinear, (start + (float2(x, y) + 0.5) * stride) * inverse_size, 0).rgb;
+    return float4(sum / float(taps.x * taps.y), 1.0);
+}
+)";
+
+        struct BoxConstants {
+            std::array<float, 2> origin;
+            std::array<float, 2> extent;
+            std::array<float, 2> inverse_size;
+            std::array<int32_t, 2> taps;
+        };
+
+        struct BoxShaderCode {
+            ComPtr<ID3DBlob> vertex;
+            ComPtr<ID3DBlob> pixel;
+        };
+
+        const BoxShaderCode* box_shader_code() {
+            static const std::optional<BoxShaderCode> code = []() -> std::optional<BoxShaderCode> {
+                BoxShaderCode compiled;
+                const auto compile = [](const char* entry, const char* target, ComPtr<ID3DBlob>& blob) {
+                    ComPtr<ID3DBlob> errors;
+                    const HRESULT status = D3DCompile(kBoxShader.data(),
+                                                      kBoxShader.size(),
+                                                      "driscord_box",
+                                                      nullptr,
+                                                      nullptr,
+                                                      entry,
+                                                      target,
+                                                      D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                                                      0,
+                                                      &blob,
+                                                      &errors);
+                    if (FAILED(status))
+                        RTC_LOG(LS_WARNING)
+                            << "D3D11 box filter: " << entry << " " << hex(status) << " "
+                            << (errors ? std::string(static_cast<const char*>(errors->GetBufferPointer()),
+                                                     errors->GetBufferSize())
+                                       : std::string());
+                    return SUCCEEDED(status);
+                };
+                if (!compile("vs", "vs_4_0", compiled.vertex) || !compile("ps", "ps_4_0", compiled.pixel))
+                    return std::nullopt;
+                return compiled;
+            }();
+            return code ? &*code : nullptr;
+        }
+
+        int box_taps(float extent) { return std::clamp(static_cast<int>(std::ceil(extent / 2.0f)), 1, kMaxTaps); }
 
         uint64_t next_pool_revision() {
             static std::atomic<uint64_t> revision{0};
@@ -150,6 +221,7 @@ namespace driscord::media::detail {
     D3d11Converter::D3d11Converter(std::shared_ptr<D3dDevice> d3d)
         : d3d_(std::move(d3d)) {
         d3d_->device->GetImmediateContext(&context_);
+        d3d_->device.As(&multithread_);
         d3d_->device.As(&video_device_);
         context_.As(&video_context_);
     }
@@ -190,6 +262,138 @@ namespace driscord::media::detail {
 
     std::expected<void, HRESULT>
     D3d11Converter::convert(ID3D11Texture2D& source, const TextureView& view, ID3D11Texture2D& target) {
+        if (prefilter_failed_ || (view.source.width <= view.width && view.source.height <= view.height))
+            return blt(source, view, target);
+        if (auto filtered = prefilter(source, view); !filtered) {
+            prefilter_failed_ = true;
+            RTC_LOG(LS_WARNING) << "D3D11 box filter: " << hex(filtered.error())
+                                << "; the video processor scales the frames instead";
+            return blt(source, view, target);
+        }
+        return blt(*scaled_.Get(), TextureView{{0, 0, view.width, view.height}, view.width, view.height}, target);
+    }
+
+    std::expected<void, HRESULT> D3d11Converter::prepare_prefilter(int width, int height) {
+        auto& device = *d3d_->device.Get();
+        if (!pixel_shader_) {
+            const auto* code = box_shader_code();
+            if (!code || !multithread_)
+                return failed(E_NOINTERFACE);
+            HRESULT status = device.CreateVertexShader(code->vertex->GetBufferPointer(),
+                                                       code->vertex->GetBufferSize(),
+                                                       nullptr,
+                                                       &vertex_shader_);
+            if (FAILED(status))
+                return failed(status);
+            D3D11_SAMPLER_DESC sampler{};
+            sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+            sampler.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sampler.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sampler.MaxLOD = D3D11_FLOAT32_MAX;
+            status = device.CreateSamplerState(&sampler, &sampler_);
+            if (FAILED(status))
+                return failed(status);
+            D3D11_RASTERIZER_DESC rasterizer{};
+            rasterizer.FillMode = D3D11_FILL_SOLID;
+            rasterizer.CullMode = D3D11_CULL_NONE;
+            rasterizer.DepthClipEnable = TRUE;
+            status = device.CreateRasterizerState(&rasterizer, &rasterizer_);
+            if (FAILED(status))
+                return failed(status);
+            const D3D11_BUFFER_DESC constants{.ByteWidth = sizeof(BoxConstants),
+                                              .Usage = D3D11_USAGE_DEFAULT,
+                                              .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
+            status = device.CreateBuffer(&constants, nullptr, &constants_);
+            if (FAILED(status))
+                return failed(status);
+            status = device.CreatePixelShader(code->pixel->GetBufferPointer(),
+                                              code->pixel->GetBufferSize(),
+                                              nullptr,
+                                              &pixel_shader_);
+            if (FAILED(status))
+                return failed(status);
+        }
+        if (scaled_) {
+            D3D11_TEXTURE2D_DESC desc{};
+            scaled_->GetDesc(&desc);
+            if (desc.Width == static_cast<UINT>(width) && desc.Height == static_cast<UINT>(height))
+                return {};
+        }
+        scaled_target_.Reset();
+        scaled_.Reset();
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = static_cast<UINT>(width);
+        desc.Height = static_cast<UINT>(height);
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = kBgra;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        HRESULT status = device.CreateTexture2D(&desc, nullptr, &scaled_);
+        if (FAILED(status))
+            return failed(status);
+        status = device.CreateRenderTargetView(scaled_.Get(), nullptr, &scaled_target_);
+        if (FAILED(status)) {
+            scaled_.Reset();
+            return failed(status);
+        }
+        return {};
+    }
+
+    std::expected<void, HRESULT> D3d11Converter::prefilter(ID3D11Texture2D& source, const TextureView& view) {
+        if (auto prepared = prepare_prefilter(view.width, view.height); !prepared)
+            return prepared;
+        auto found = sources_.find(&source);
+        if (found == sources_.end()) {
+            if (sources_.size() >= kCaptureTextureSlots)
+                sources_.clear();
+            ComPtr<ID3D11ShaderResourceView> created;
+            const HRESULT status = d3d_->device->CreateShaderResourceView(&source, nullptr, &created);
+            if (FAILED(status))
+                return failed(status);
+            found = sources_.emplace(&source, std::move(created)).first;
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        source.GetDesc(&desc);
+        const float extent_x = static_cast<float>(view.source.width) / static_cast<float>(view.width);
+        const float extent_y = static_cast<float>(view.source.height) / static_cast<float>(view.height);
+        const BoxConstants constants{
+            .origin = {static_cast<float>(view.source.x), static_cast<float>(view.source.y)},
+            .extent = {extent_x, extent_y},
+            .inverse_size = {1.0f / static_cast<float>(desc.Width), 1.0f / static_cast<float>(desc.Height)},
+            .taps = {box_taps(extent_x), box_taps(extent_y)}};
+        const D3D11_VIEWPORT viewport{0.0f,
+                                      0.0f,
+                                      static_cast<float>(view.width),
+                                      static_cast<float>(view.height),
+                                      0.0f,
+                                      1.0f};
+        ID3D11ShaderResourceView* const unbound = nullptr;
+        multithread_->Enter();
+        context_->UpdateSubresource(constants_.Get(), 0, nullptr, &constants, 0, 0);
+        context_->IASetInputLayout(nullptr);
+        context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context_->VSSetShader(vertex_shader_.Get(), nullptr, 0);
+        context_->PSSetShader(pixel_shader_.Get(), nullptr, 0);
+        context_->PSSetConstantBuffers(0, 1, constants_.GetAddressOf());
+        context_->PSSetSamplers(0, 1, sampler_.GetAddressOf());
+        context_->PSSetShaderResources(0, 1, found->second.GetAddressOf());
+        context_->RSSetState(rasterizer_.Get());
+        context_->RSSetViewports(1, &viewport);
+        context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+        context_->OMSetDepthStencilState(nullptr, 0);
+        context_->OMSetRenderTargets(1, scaled_target_.GetAddressOf(), nullptr);
+        context_->Draw(3, 0);
+        context_->PSSetShaderResources(0, 1, &unbound);
+        context_->OMSetRenderTargets(0, nullptr, nullptr);
+        multithread_->Leave();
+        return {};
+    }
+
+    std::expected<void, HRESULT>
+    D3d11Converter::blt(ID3D11Texture2D& source, const TextureView& view, ID3D11Texture2D& target) {
         D3D11_TEXTURE2D_DESC source_desc{};
         source.GetDesc(&source_desc);
         if (auto prepared = prepare(static_cast<int>(source_desc.Width),

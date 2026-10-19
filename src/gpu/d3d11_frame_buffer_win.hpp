@@ -9,6 +9,7 @@
 #include "api/video/video_frame_buffer.h"
 #include "common_video/include/video_frame_buffer_pool.h"
 
+#include <d3d10.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <wrl/client.h>
@@ -37,9 +38,13 @@ namespace driscord::media::detail {
 
     private:
         std::expected<void, HRESULT> prepare(int source_width, int source_height, int width, int height);
+        std::expected<void, HRESULT> blt(ID3D11Texture2D& source, const TextureView& view, ID3D11Texture2D& target);
+        std::expected<void, HRESULT> prepare_prefilter(int width, int height);
+        std::expected<void, HRESULT> prefilter(ID3D11Texture2D& source, const TextureView& view);
 
         std::shared_ptr<D3dDevice> d3d_;
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+        Microsoft::WRL::ComPtr<ID3D10Multithread> multithread_;
         Microsoft::WRL::ComPtr<ID3D11VideoDevice> video_device_;
         Microsoft::WRL::ComPtr<ID3D11VideoContext> video_context_;
         Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> enumerator_;
@@ -50,6 +55,15 @@ namespace driscord::media::detail {
         int source_height_ = 0;
         int width_ = 0;
         int height_ = 0;
+        Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader_;
+        Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader_;
+        Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler_;
+        Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterizer_;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> constants_;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> scaled_;
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> scaled_target_;
+        std::map<ID3D11Texture2D*, Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>> sources_;
+        bool prefilter_failed_ = false;
     };
 
     struct D3d11Slot {
