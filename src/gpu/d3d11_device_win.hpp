@@ -30,5 +30,7 @@ namespace driscord::media::detail {
     std::vector<std::shared_ptr<D3dDevice>> enumerate_d3d_devices();
     [[nodiscard]] Microsoft::WRL::ComPtr<ID3D11Device> create_d3d_device(int64_t luid);
     [[nodiscard]] int64_t device_luid(ID3D11Device& device);
+    [[nodiscard]] bool raise_gpu_priority(const D3dDevice& d3d);
+    void restore_gpu_priority();
 
 } // namespace driscord::media::detail

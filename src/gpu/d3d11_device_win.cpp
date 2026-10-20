@@ -1,10 +1,14 @@
 #include "media/video/gpu/d3d11_device_win.hpp"
+#include "media/media_config.hpp"
+#include "utils/log.hpp"
 
 #include <d3d10.h>
 #include <dxgi.h>
 #include <mfapi.h>
 #include <objbase.h>
 
+#include <bit>
+#include <format>
 #include <iterator>
 #include <map>
 #include <utility>
@@ -14,6 +18,18 @@ namespace driscord::media::detail {
 
     namespace {
         constexpr uint32_t kMicrosoftVendor = 0x1414;
+        constexpr uint32_t kIntelVendor = 0x8086;
+        constexpr int kSchedulingClassNormal = 2;
+        constexpr int kSchedulingClassHigh = 4;
+
+        using SetSchedulingClass = LONG(WINAPI*)(HANDLE, int);
+
+        SetSchedulingClass scheduling_class_setter() {
+            const HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+            return gdi ? std::bit_cast<SetSchedulingClass>(
+                             GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass"))
+                       : nullptr;
+        }
 
         struct ComGuard {
             ComGuard() { result = CoInitializeEx(nullptr, COINIT_MULTITHREADED); }
@@ -119,6 +135,38 @@ namespace driscord::media::detail {
             FAILED(adapter->GetDesc(&desc)))
             return 0;
         return luid_value(desc.AdapterLuid);
+    }
+
+    bool raise_gpu_priority(const D3dDevice& d3d) {
+        if (d3d.vendor == kIntelVendor)
+            return false;
+        const auto set = scheduling_class_setter();
+        if (!set) {
+            LOG_WARNING() << "GPU priority: D3DKMTSetProcessSchedulingPriorityClass is unavailable";
+            return false;
+        }
+        const LONG process = set(GetCurrentProcess(), kSchedulingClassHigh);
+        ComPtr<IDXGIDevice> dxgi;
+        HRESULT thread = d3d.device.As(&dxgi);
+        INT applied = 0;
+        if (SUCCEEDED(thread))
+            thread = dxgi->SetGPUThreadPriority(kScreenGpuThreadPriority);
+        if (SUCCEEDED(thread))
+            thread = dxgi->GetGPUThreadPriority(&applied);
+        LOG_INFO() << std::format(
+            "GPU priority on {}: process class HIGH ({:#010x}), device thread priority {} ({:#010x})",
+            d3d.name,
+            static_cast<uint32_t>(process),
+            applied,
+            static_cast<uint32_t>(thread));
+        return process >= 0;
+    }
+
+    void restore_gpu_priority() {
+        if (const auto set = scheduling_class_setter()) {
+            const LONG process = set(GetCurrentProcess(), kSchedulingClassNormal);
+            LOG_INFO() << std::format("GPU priority: process class NORMAL ({:#010x})", static_cast<uint32_t>(process));
+        }
     }
 
 } // namespace driscord::media::detail
