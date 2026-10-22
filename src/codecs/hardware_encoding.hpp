@@ -6,6 +6,8 @@
 #include "media/video/codecs/nvenc_api.hpp"
 #include "utils/delayed_worker.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -50,7 +52,9 @@ namespace driscord::media::detail {
         [[nodiscard]] std::vector<VideoEncoderInfo> available_encoders();
         void list_encoders(std::function<void(std::vector<VideoEncoderInfo>)> done);
         void new_call();
-        void mark_broken(const char* reason);
+        void mark_broken(const char* reason, bool device_lost = true);
+        [[nodiscard]] std::shared_ptr<void> operation();
+        bool retry(std::chrono::steady_clock::time_point now);
         [[nodiscard]] bool broken() const;
         [[nodiscard]] std::optional<HardwareDevice> device();
         [[nodiscard]] VideoCodec screen_codec();
@@ -63,6 +67,7 @@ namespace driscord::media::detail {
         {
             Pending,
             Ready,
+            Retry,
             Unavailable,
             Broken
         };
@@ -83,6 +88,8 @@ namespace driscord::media::detail {
         utils::DelayedWorker discovery_worker_;
         State state_ = State::Pending;
         HardwareDevice found_;
+        std::chrono::steady_clock::time_point retry_at_{};
+        const std::shared_ptr<std::atomic<unsigned>> operations_ = std::make_shared<std::atomic<unsigned>>(0);
     };
 
 } // namespace driscord::media::detail

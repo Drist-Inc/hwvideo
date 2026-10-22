@@ -268,7 +268,7 @@ namespace driscord::media::detail {
             if (state_ != State::Encoding)
                 return;
             state_ = State::Ready;
-            auto closed = worker_.run(kHardwareInitDeadline, [backend = backend_] {
+            auto closed = worker_.run(kHardwareInitDeadline, [operation = hardware_->operation(), backend = backend_] {
                 backend->close();
                 return true;
             });
@@ -293,8 +293,7 @@ namespace driscord::media::detail {
         int HardwareEncoder::fail(const EncoderFault& fault) {
             if (state_ != State::Failed)
                 RTC_LOG(LS_WARNING) << name_ << ": " << fault.message << "; falling back to software";
-            if (fault.device_lost)
-                hardware_->mark_broken(fault.message.c_str());
+            hardware_->mark_broken(fault.message.c_str(), fault.device_lost);
             close();
             state_ = State::Failed;
             return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
@@ -315,7 +314,9 @@ namespace driscord::media::detail {
             const EncoderSettings
                 settings{codec_type_, h264_main_, width, height, std::max(1U, bitrate_), fps_, colour_, native_};
             auto opened =
-                worker_.run(kHardwareInitDeadline, [backend = backend_, settings] { return backend->open(settings); });
+                worker_.run(kHardwareInitDeadline, [operation = hardware_->operation(), backend = backend_, settings] {
+                    return backend->open(settings);
+                });
             if (!opened)
                 return timed_out("open");
             state_ = State::Encoding;
@@ -400,7 +401,9 @@ namespace driscord::media::detail {
             if (bitrate_ == bitrate && fps_ == fps)
                 return;
             auto changed = worker_.run(kHardwareFrameDeadline,
-                                       [backend = backend_, bitrate, fps] { return backend->set_rates(bitrate, fps); });
+                                       [operation = hardware_->operation(), backend = backend_, bitrate, fps] {
+                                           return backend->set_rates(bitrate, fps);
+                                       });
             if (!changed) {
                 timed_out("rate change");
                 return;
@@ -489,11 +492,12 @@ namespace driscord::media::detail {
                                codec_.mode == webrtc::VideoCodecMode::kScreensharing
                                    ? webrtc::VideoContentType::SCREENSHARE
                                    : webrtc::VideoContentType::UNSPECIFIED);
-                auto submitted =
-                    worker_.run(sent_ == 0 ? kHardwareInitDeadline : kHardwareFrameDeadline,
-                                [backend = backend_, buffer, timestamp = frame.rtp_timestamp(), force_key] {
-                                    return backend->encode(*buffer, timestamp, force_key);
-                                });
+                auto submitted = worker_.run(sent_ == 0 ? kHardwareInitDeadline : kHardwareFrameDeadline,
+                                             [operation = hardware_->operation(),
+                                              backend = backend_,
+                                              buffer,
+                                              timestamp = frame.rtp_timestamp(),
+                                              force_key] { return backend->encode(*buffer, timestamp, force_key); });
                 if (!submitted)
                     return timed_out("encode");
                 if (!*submitted) {
@@ -505,9 +509,11 @@ namespace driscord::media::detail {
             }
             // A session's first frame also pays for the driver's deferred setup.
             auto result = worker_.run(sent_ == 0 ? kHardwareInitDeadline : kHardwareFrameDeadline,
-                                      [backend = backend_, buffer, timestamp = frame.rtp_timestamp(), force_key] {
-                                          return backend->encode(*buffer, timestamp, force_key);
-                                      });
+                                      [operation = hardware_->operation(),
+                                       backend = backend_,
+                                       buffer,
+                                       timestamp = frame.rtp_timestamp(),
+                                       force_key] { return backend->encode(*buffer, timestamp, force_key); });
             if (!result)
                 return timed_out("encode");
             if (!*result)

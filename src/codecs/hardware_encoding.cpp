@@ -259,17 +259,44 @@ namespace driscord::media::detail {
     }
     void HardwareEncoding::new_call() {
         std::scoped_lock lock(mutex_);
-        if (state_ != State::Broken)
+        if (state_ != State::Broken || operations_->load() != 0)
             return;
         state_ = State::Pending;
         found_ = {};
     }
-    void HardwareEncoding::mark_broken(const char* reason) {
+    void HardwareEncoding::mark_broken(const char* reason, bool device_lost) {
         std::scoped_lock lock(mutex_);
-        if (state_ != State::Broken)
-            RTC_LOG(LS_WARNING) << "Hardware video encoding: " << reason
-                                << "; software video encoding until the next call";
-        state_ = State::Broken;
+        RTC_LOG(LS_WARNING) << "Hardware video encoding: " << reason << "; retrying after a cooldown";
+        if (device_lost || state_ == State::Broken)
+            state_ = State::Broken;
+        else
+            state_ = State::Retry;
+        retry_at_ = std::chrono::steady_clock::now() + kHardwareRetryInterval;
+    }
+    std::shared_ptr<void> HardwareEncoding::operation() {
+        ++*operations_;
+        return std::shared_ptr<void>(nullptr, [pending = operations_](void*) { --*pending; });
+    }
+    bool HardwareEncoding::retry(std::chrono::steady_clock::time_point now) {
+        std::scoped_lock lock(mutex_);
+        if (encoder_ == "software" || now < retry_at_ || operations_->load() != 0)
+            return false;
+        switch (state_) {
+            case State::Pending:
+            case State::Ready:
+                return false;
+            case State::Retry:
+                state_ = State::Ready;
+                break;
+            case State::Unavailable:
+            case State::Broken:
+                state_ = State::Pending;
+                found_ = {};
+                break;
+        }
+        retry_at_ = now + kHardwareRetryInterval;
+        LOG_INFO() << "Hardware video encoding: retrying GPU encoding";
+        return true;
     }
     bool HardwareEncoding::broken() const {
         std::scoped_lock lock(mutex_);
@@ -291,16 +318,16 @@ namespace driscord::media::detail {
         }
         const auto automatic = selected == "auto";
         auto result = worker_.run(automatic ? kHardwareInitDeadline * 2 : kHardwareInitDeadline,
-                                  [load = load_, selected, automatic, h264 = software_h264_] {
+                                  [operation = operation(), load = load_, selected, automatic, h264 = software_h264_] {
                                       return automatic ? probe_auto(load, h264) : probe(load, selected);
                                   });
         std::scoped_lock lock(mutex_);
         if (state_ != State::Pending || encoder_ != selected)
             return;
         if (!result) {
-            RTC_LOG(LS_WARNING)
-                << "Hardware video encoding: probe timed out; software video encoding until the next call";
+            RTC_LOG(LS_WARNING) << "Hardware video encoding: probe timed out; retrying after a cooldown";
             state_ = State::Broken;
+            retry_at_ = std::chrono::steady_clock::now() + kHardwareRetryInterval;
         } else if (*result) {
             found_ = std::move(**result);
             state_ = State::Ready;
@@ -308,6 +335,7 @@ namespace driscord::media::detail {
         } else {
             LOG_WARNING() << "Hardware video encoding: " << result->error() << "; using software video encoding";
             state_ = State::Unavailable;
+            retry_at_ = std::chrono::steady_clock::now() + kHardwareRetryInterval;
         }
 #endif
     }
@@ -316,7 +344,7 @@ namespace driscord::media::detail {
             return std::nullopt;
         probe_if_pending();
         std::scoped_lock lock(mutex_);
-        return state_ == State::Ready ? std::optional(found_) : std::nullopt;
+        return state_ == State::Ready || state_ == State::Retry ? std::optional(found_) : std::nullopt;
     }
     VideoCodec HardwareEncoding::screen_codec() {
         if (encoder() == "auto")

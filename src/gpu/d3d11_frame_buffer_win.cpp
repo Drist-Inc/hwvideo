@@ -9,13 +9,11 @@
 #include "third_party/libyuv/include/libyuv/convert.h"
 #include "third_party/libyuv/include/libyuv/convert_from_argb.h"
 
-#include <d3dcompiler.h>
 #include <mferror.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cmath>
 #include <cstring>
 #include <format>
 #include <map>
@@ -31,89 +29,12 @@ namespace driscord::media::detail {
         constexpr DXGI_FORMAT kBgra = DXGI_FORMAT_B8G8R8A8_UNORM;
         constexpr DXGI_FORMAT kNv12 = DXGI_FORMAT_NV12;
         constexpr std::string_view kStorage = "D3D11";
-        constexpr int kMaxTaps = 4;
 
         int even(int value) { return (value + 1) & ~1; }
 
         std::unexpected<HRESULT> failed(HRESULT status) { return std::unexpected(status); }
 
         std::string hex(HRESULT status) { return std::format("0x{:08X}", static_cast<unsigned long>(status)); }
-
-        constexpr std::string_view kNv12Shader = R"(Texture2D source : register(t0);
-SamplerState bilinear : register(s0);
-cbuffer Box : register(b0) {
-    float2 origin;
-    float2 extent;
-    float2 inverse_size;
-    int2 taps;
-};
-float4 vs(uint id : SV_VertexID) : SV_Position {
-    float2 corner = float2((id << 1) & 2, id & 2);
-    return float4(corner * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
-}
-float3 box(float2 position) {
-    float2 start = origin + floor(position) * extent;
-    float2 stride = extent / float2(taps);
-    float3 sum = float3(0.0, 0.0, 0.0);
-    for (int y = 0; y < taps.y; ++y)
-        for (int x = 0; x < taps.x; ++x)
-            sum += source.SampleLevel(bilinear, (start + (float2(x, y) + 0.5) * stride) * inverse_size, 0).rgb;
-    return sum / float(taps.x * taps.y);
-}
-float luma(float4 position : SV_Position) : SV_Target {
-    return 0.0625 + dot(box(position.xy), float3(0.1826, 0.6142, 0.0620));
-}
-float2 chroma(float4 position : SV_Position) : SV_Target {
-    float3 rgb = box(position.xy);
-    return float2(0.5 + dot(rgb, float3(-0.1006, -0.3386, 0.4392)), 0.5 + dot(rgb, float3(0.4392, -0.3989, -0.0403)));
-}
-)";
-
-        struct BoxConstants {
-            std::array<float, 2> origin;
-            std::array<float, 2> extent;
-            std::array<float, 2> inverse_size;
-            std::array<int32_t, 2> taps;
-        };
-
-        struct Nv12ShaderCode {
-            ComPtr<ID3DBlob> vertex;
-            std::array<ComPtr<ID3DBlob>, 2> pixel;
-        };
-
-        const Nv12ShaderCode* nv12_shader_code() {
-            static const std::optional<Nv12ShaderCode> code = []() -> std::optional<Nv12ShaderCode> {
-                Nv12ShaderCode compiled;
-                const auto compile = [](const char* entry, const char* target, ComPtr<ID3DBlob>& blob) {
-                    ComPtr<ID3DBlob> errors;
-                    const HRESULT status = D3DCompile(kNv12Shader.data(),
-                                                      kNv12Shader.size(),
-                                                      "driscord_nv12",
-                                                      nullptr,
-                                                      nullptr,
-                                                      entry,
-                                                      target,
-                                                      D3DCOMPILE_OPTIMIZATION_LEVEL3,
-                                                      0,
-                                                      &blob,
-                                                      &errors);
-                    if (FAILED(status))
-                        RTC_LOG(LS_WARNING)
-                            << "D3D11 NV12 shader: " << entry << " " << hex(status) << " "
-                            << (errors ? std::string(static_cast<const char*>(errors->GetBufferPointer()),
-                                                     errors->GetBufferSize())
-                                       : std::string());
-                    return SUCCEEDED(status);
-                };
-                if (!compile("vs", "vs_4_0", compiled.vertex) || !compile("luma", "ps_4_0", compiled.pixel[0]) ||
-                    !compile("chroma", "ps_4_0", compiled.pixel[1]))
-                    return std::nullopt;
-                return compiled;
-            }();
-            return code ? &*code : nullptr;
-        }
-
-        int box_taps(float extent) { return std::clamp(static_cast<int>(std::ceil(extent / 2.0f)), 1, kMaxTaps); }
 
         uint64_t next_pool_revision() {
             static std::atomic<uint64_t> revision{0};
@@ -229,7 +150,6 @@ float2 chroma(float4 position : SV_Position) : SV_Target {
     D3d11Converter::D3d11Converter(std::shared_ptr<D3dDevice> d3d)
         : d3d_(std::move(d3d)) {
         d3d_->device->GetImmediateContext(&context_);
-        d3d_->device.As(&multithread_);
         d3d_->device.As(&video_device_);
         context_.As(&video_context_);
     }
@@ -270,138 +190,6 @@ float2 chroma(float4 position : SV_Position) : SV_Target {
 
     std::expected<void, HRESULT>
     D3d11Converter::convert(ID3D11Texture2D& source, const TextureView& view, ID3D11Texture2D& target) {
-        if (shader_failed_ || (view.source.width <= view.width && view.source.height <= view.height))
-            return blt(source, view, target);
-        auto drawn = draw(source, view, target);
-        if (drawn)
-            return drawn;
-        shader_failed_ = true;
-        RTC_LOG(LS_WARNING) << "D3D11 NV12 shader: " << hex(drawn.error())
-                            << "; the video processor scales the frames instead";
-        return blt(source, view, target);
-    }
-
-    std::expected<void, HRESULT> D3d11Converter::prepare_shader() {
-        if (pixel_shaders_[1])
-            return {};
-        auto& device = *d3d_->device.Get();
-        const auto* code = nv12_shader_code();
-        if (!code || !multithread_)
-            return failed(E_NOINTERFACE);
-        HRESULT status = device.CreateVertexShader(code->vertex->GetBufferPointer(),
-                                                   code->vertex->GetBufferSize(),
-                                                   nullptr,
-                                                   &vertex_shader_);
-        if (FAILED(status))
-            return failed(status);
-        D3D11_SAMPLER_DESC sampler{};
-        sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-        sampler.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sampler.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sampler.MaxLOD = D3D11_FLOAT32_MAX;
-        status = device.CreateSamplerState(&sampler, &sampler_);
-        if (FAILED(status))
-            return failed(status);
-        D3D11_RASTERIZER_DESC rasterizer{};
-        rasterizer.FillMode = D3D11_FILL_SOLID;
-        rasterizer.CullMode = D3D11_CULL_NONE;
-        rasterizer.DepthClipEnable = TRUE;
-        status = device.CreateRasterizerState(&rasterizer, &rasterizer_);
-        if (FAILED(status))
-            return failed(status);
-        D3D11_BUFFER_DESC constants{};
-        constants.ByteWidth = sizeof(BoxConstants);
-        constants.Usage = D3D11_USAGE_DEFAULT;
-        constants.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        status = device.CreateBuffer(&constants, nullptr, &constants_);
-        if (FAILED(status))
-            return failed(status);
-        for (size_t plane = 0; plane < pixel_shaders_.size(); ++plane) {
-            status = device.CreatePixelShader(code->pixel[plane]->GetBufferPointer(),
-                                              code->pixel[plane]->GetBufferSize(),
-                                              nullptr,
-                                              &pixel_shaders_[plane]);
-            if (FAILED(status))
-                return failed(status);
-        }
-        return {};
-    }
-
-    std::expected<void, HRESULT>
-    D3d11Converter::draw(ID3D11Texture2D& source, const TextureView& view, ID3D11Texture2D& target) {
-        if (auto prepared = prepare_shader(); !prepared)
-            return prepared;
-        auto input = sources_.find(&source);
-        if (input == sources_.end()) {
-            if (sources_.size() >= kCaptureTextureSlots)
-                sources_.clear();
-            ComPtr<ID3D11ShaderResourceView> created;
-            const HRESULT status = d3d_->device->CreateShaderResourceView(&source, nullptr, &created);
-            if (FAILED(status))
-                return failed(status);
-            input = sources_.emplace(&source, std::move(created)).first;
-        }
-        auto output = planes_.find(&target);
-        if (output == planes_.end()) {
-            if (planes_.size() >= kEncoderTextureRing)
-                planes_.clear();
-            std::array<ComPtr<ID3D11RenderTargetView>, 2> created;
-            constexpr std::array<DXGI_FORMAT, 2> formats{DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM};
-            for (size_t plane = 0; plane < created.size(); ++plane) {
-                D3D11_RENDER_TARGET_VIEW_DESC desc{};
-                desc.Format = formats[plane];
-                desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-                const HRESULT status = d3d_->device->CreateRenderTargetView(&target, &desc, &created[plane]);
-                if (FAILED(status))
-                    return failed(status);
-            }
-            output = planes_.emplace(&target, std::move(created)).first;
-        }
-        D3D11_TEXTURE2D_DESC desc{};
-        source.GetDesc(&desc);
-        const std::array<FrameSize, 2> sizes{FrameSize{view.width, view.height},
-                                             FrameSize{even(view.width) / 2, even(view.height) / 2}};
-        ID3D11ShaderResourceView* const unbound = nullptr;
-        multithread_->Enter();
-        context_->IASetInputLayout(nullptr);
-        context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        context_->VSSetShader(vertex_shader_.Get(), nullptr, 0);
-        context_->PSSetConstantBuffers(0, 1, constants_.GetAddressOf());
-        context_->PSSetSamplers(0, 1, sampler_.GetAddressOf());
-        context_->PSSetShaderResources(0, 1, input->second.GetAddressOf());
-        context_->RSSetState(rasterizer_.Get());
-        context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
-        context_->OMSetDepthStencilState(nullptr, 0);
-        for (size_t plane = 0; plane < sizes.size(); ++plane) {
-            const auto [width, height] = sizes[plane];
-            const float extent_x = static_cast<float>(view.source.width) / static_cast<float>(width);
-            const float extent_y = static_cast<float>(view.source.height) / static_cast<float>(height);
-            const BoxConstants constants{
-                .origin = {static_cast<float>(view.source.x), static_cast<float>(view.source.y)},
-                .extent = {extent_x, extent_y},
-                .inverse_size = {1.0f / static_cast<float>(desc.Width), 1.0f / static_cast<float>(desc.Height)},
-                .taps = {box_taps(extent_x), box_taps(extent_y)}};
-            const D3D11_VIEWPORT viewport{0.0f,
-                                          0.0f,
-                                          static_cast<float>(width),
-                                          static_cast<float>(height),
-                                          0.0f,
-                                          1.0f};
-            context_->UpdateSubresource(constants_.Get(), 0, nullptr, &constants, 0, 0);
-            context_->PSSetShader(pixel_shaders_[plane].Get(), nullptr, 0);
-            context_->RSSetViewports(1, &viewport);
-            context_->OMSetRenderTargets(1, output->second[plane].GetAddressOf(), nullptr);
-            context_->Draw(3, 0);
-        }
-        context_->PSSetShaderResources(0, 1, &unbound);
-        context_->OMSetRenderTargets(0, nullptr, nullptr);
-        multithread_->Leave();
-        return {};
-    }
-
-    std::expected<void, HRESULT>
-    D3d11Converter::blt(ID3D11Texture2D& source, const TextureView& view, ID3D11Texture2D& target) {
         D3D11_TEXTURE2D_DESC source_desc{};
         source.GetDesc(&source_desc);
         if (auto prepared = prepare(static_cast<int>(source_desc.Width),
