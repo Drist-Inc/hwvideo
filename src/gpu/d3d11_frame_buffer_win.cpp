@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <format>
 #include <map>
@@ -30,6 +31,90 @@ namespace driscord::media::detail {
         constexpr DXGI_FORMAT kNv12 = DXGI_FORMAT_NV12;
         constexpr std::string_view kStorage = "D3D11";
 
+        using TraceClock = std::chrono::steady_clock;
+
+        bool screen_trace_enabled() {
+            wchar_t value[2]{};
+            return GetEnvironmentVariableW(L"DRISCORD_SCREEN_TRACE", value, 2) == 1 && value[0] == L'1';
+        }
+
+        struct CpuTiming {
+            uint64_t calls = 0;
+            int64_t total_us = 0;
+            int64_t max_us = 0;
+
+            void add(TraceClock::duration elapsed) {
+                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+                ++calls;
+                total_us += us;
+                max_us = std::max(max_us, us);
+            }
+
+            int64_t average_us() const { return calls ? total_us / static_cast<int64_t>(calls) : 0; }
+        };
+
+        struct D3d11Trace {
+            const bool enabled = screen_trace_enabled();
+            TraceClock::time_point reported = enabled ? TraceClock::now() : TraceClock::time_point{};
+            CpuTiming convert;
+            CpuTiming blt;
+            CpuTiming flush;
+            CpuTiming preview_blt;
+            CpuTiming preview_flush;
+            uint64_t acquire_calls = 0;
+            uint64_t acquire_misses = 0;
+            size_t capture_busy = 0;
+            size_t capture_busy_peak = 0;
+            size_t external_active = 0;
+            size_t external_peak = 0;
+            int64_t external_oldest_us = 0;
+
+            TraceClock::time_point start() const { return enabled ? TraceClock::now() : TraceClock::time_point{}; }
+
+            void record(CpuTiming& timing, TraceClock::time_point started) {
+                if (enabled)
+                    timing.add(TraceClock::now() - started);
+            }
+
+            void report() {
+                if (!enabled)
+                    return;
+                const auto now = TraceClock::now();
+                if (now - reported < kScreenTraceInterval)
+                    return;
+                LOG_INFO() << "Screen trace D3D11 thread=" << GetCurrentThreadId() << " window_ms="
+                           << std::chrono::duration_cast<std::chrono::milliseconds>(now - reported).count()
+                           << " convert_n=" << convert.calls << " convert_avg_us=" << convert.average_us()
+                           << " convert_max_us=" << convert.max_us << " blt_n=" << blt.calls
+                           << " blt_avg_us=" << blt.average_us() << " blt_max_us=" << blt.max_us
+                           << " flush_n=" << flush.calls << " flush_avg_us=" << flush.average_us()
+                           << " flush_max_us=" << flush.max_us << " preview_blt_n=" << preview_blt.calls
+                           << " preview_blt_avg_us=" << preview_blt.average_us()
+                           << " preview_blt_max_us=" << preview_blt.max_us << " preview_flush_n=" << preview_flush.calls
+                           << " preview_flush_avg_us=" << preview_flush.average_us()
+                           << " preview_flush_max_us=" << preview_flush.max_us << " acquire_n=" << acquire_calls
+                           << " acquire_miss=" << acquire_misses << " capture_busy=" << capture_busy
+                           << " capture_busy_peak=" << capture_busy_peak << " external_active=" << external_active
+                           << " external_peak=" << external_peak << " external_oldest_max_us=" << external_oldest_us;
+                reported = now;
+                convert = {};
+                blt = {};
+                flush = {};
+                preview_blt = {};
+                preview_flush = {};
+                acquire_calls = 0;
+                acquire_misses = 0;
+                capture_busy_peak = capture_busy;
+                external_peak = external_active;
+                external_oldest_us = 0;
+            }
+        };
+
+        D3d11Trace& screen_trace() {
+            thread_local D3d11Trace trace;
+            return trace;
+        }
+
         int even(int value) { return (value + 1) & ~1; }
 
         std::unexpected<HRESULT> failed(HRESULT status) { return std::unexpected(status); }
@@ -42,8 +127,27 @@ namespace driscord::media::detail {
         }
 
         struct ExternalLease {
+            ExternalLease(std::shared_ptr<D3d11Slot> acquired, ComPtr<IUnknown> retained, std::atomic<int64_t>* since)
+                : slot(std::move(acquired))
+                , keep_alive(std::move(retained))
+                , retained_since_us(since) {
+                if (retained_since_us)
+                    retained_since_us->store(
+                        std::chrono::duration_cast<std::chrono::microseconds>(TraceClock::now().time_since_epoch())
+                            .count(),
+                        std::memory_order_relaxed);
+            }
+
+            ~ExternalLease() {
+                if (retained_since_us)
+                    retained_since_us->store(0, std::memory_order_relaxed);
+            }
+            ExternalLease(const ExternalLease&) = delete;
+            ExternalLease& operator=(const ExternalLease&) = delete;
+
             std::shared_ptr<D3d11Slot> slot;
             ComPtr<IUnknown> keep_alive;
+            std::atomic<int64_t>* retained_since_us = nullptr;
         };
 
         std::expected<ComPtr<ID3D11Texture2D>, HRESULT>
@@ -190,6 +294,8 @@ namespace driscord::media::detail {
 
     std::expected<void, HRESULT>
     D3d11Converter::convert(ID3D11Texture2D& source, const TextureView& view, ID3D11Texture2D& target) {
+        auto& trace = screen_trace();
+        const auto started = trace.start();
         D3D11_TEXTURE2D_DESC source_desc{};
         source.GetDesc(&source_desc);
         if (auto prepared = prepare(static_cast<int>(source_desc.Width),
@@ -235,7 +341,10 @@ namespace driscord::media::detail {
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
         stream.pInputSurface = input->second.Get();
+        const auto blt_started = trace.start();
         const HRESULT status = video_context_->VideoProcessorBlt(processor_.Get(), output->second.Get(), 0, 1, &stream);
+        trace.record(trace.blt, blt_started);
+        trace.record(trace.convert, started);
         if (FAILED(status))
             return failed(status);
         return {};
@@ -254,6 +363,7 @@ namespace driscord::media::detail {
         };
 
         std::atomic<uint64_t> epoch{0};
+        std::atomic<int64_t> retained_since_us{0};
         std::mutex mutex;
         std::array<std::unique_ptr<Entry>, kEncoderConversionViews> entries;
     };
@@ -273,6 +383,27 @@ namespace driscord::media::detail {
     }
 
     const std::shared_ptr<D3dDevice>& D3d11TexturePool::d3d() const { return d3d_; }
+
+    void D3d11TexturePool::trace_capture_pressure() {
+        auto& trace = screen_trace();
+        if (!trace.enabled)
+            return;
+        trace.capture_busy = 0;
+        trace.external_active = 0;
+        const auto now_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(TraceClock::now().time_since_epoch()).count();
+        for (const auto& slot : slots_) {
+            trace.capture_busy += slot.use_count() > 1;
+            const auto since = slot->nv12_->retained_since_us.load(std::memory_order_relaxed);
+            if (since) {
+                ++trace.external_active;
+                trace.external_oldest_us = std::max(trace.external_oldest_us, now_us - since);
+            }
+        }
+        trace.capture_busy_peak = std::max(trace.capture_busy_peak, trace.capture_busy);
+        trace.external_peak = std::max(trace.external_peak, trace.external_active);
+        trace.report();
+    }
 
     std::expected<void, HRESULT> D3d11TexturePool::create_slots(size_t count) {
         if (count > kCaptureTextureSlots - slots_.size())
@@ -317,17 +448,27 @@ namespace driscord::media::detail {
             desc.Format != kBgra)
             return nullptr;
         auto slot = acquire();
-        if (!slot)
+        if (!slot) {
+            screen_trace().report();
             return nullptr;
+        }
         slot->texture = std::move(texture);
-        auto lease = std::make_shared<ExternalLease>(ExternalLease{std::move(slot), std::move(keep_alive)});
+        auto& trace = screen_trace();
+        auto* retained_since_us = trace.enabled ? &slot->nv12_->retained_since_us : nullptr;
+        auto lease = std::make_shared<ExternalLease>(std::move(slot), std::move(keep_alive), retained_since_us);
+        trace_capture_pressure();
         return std::shared_ptr<D3d11Slot>(lease, lease->slot.get());
     }
 
     std::shared_ptr<D3d11Slot> D3d11TexturePool::acquire() {
+        auto& trace = screen_trace();
         std::array<bool, kCaptureTextureSlots> busy{};
         for (size_t i = 0; i < slots_.size(); ++i) busy[i] = slots_[i].use_count() > 1;
         const auto index = next_free_slot(std::span<const bool>(busy.data(), slots_.size()), cursor_);
+        if (trace.enabled) {
+            ++trace.acquire_calls;
+            trace.acquire_misses += !index;
+        }
         if (!index)
             return nullptr;
         cursor_ = (*index + 1) % slots_.size();
@@ -384,7 +525,10 @@ namespace driscord::media::detail {
             entry.view = view;
             if (auto converted = entry.converter.convert(*slot->texture.Get(), view, *entry.texture.Get()); !converted)
                 return failed(converted.error());
+            auto& trace = screen_trace();
+            const auto started = trace.start();
             context_->Flush();
+            trace.record(trace.flush, started);
             entry.converted_epoch = epoch;
         }
         return D3d11SharedNv12{revision_, slot->index_, entry.allocation_revision, entry.texture, slot};
@@ -608,13 +752,16 @@ namespace driscord::media::detail {
     uint64_t D3d11FrameBuffer::pool_revision() const { return pool_->revision_; }
 
     std::expected<std::optional<D3d11SharedNv12>, HRESULT> D3d11FrameBuffer::shared_nv12() const {
-        return pool_->shared_nv12(slot_, view_);
+        auto shared = pool_->shared_nv12(slot_, view_);
+        screen_trace().report();
+        return shared;
     }
 
     std::string D3d11FrameBuffer::storage_representation() const { return std::string(kStorage); }
 
     webrtc::scoped_refptr<webrtc::NV12BufferInterface> D3d11FrameBuffer::mapped_nv12() {
         std::call_once(nv12_once_, [this] { nv12_ = D3d11TexturePool::map_nv12(pool_, slot_, view_); });
+        screen_trace().report();
         return nv12_;
     }
 
@@ -685,7 +832,11 @@ namespace driscord::media::detail {
         cursor_ = (cursor_ + 1) % ring_.size();
         if (auto converted = converter_.convert(frame.texture(), frame.view(), *ring_[index].Get()); !converted)
             return failed(converted.error());
+        auto& trace = screen_trace();
+        const auto started = trace.start();
         context_->Flush();
+        trace.record(trace.flush, started);
+        trace.report();
         return Nv12{index, ring_[index].Get()};
     }
 
@@ -919,7 +1070,10 @@ namespace driscord::media::detail {
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
         stream.pInputSurface = found->second.Get();
+        auto& trace = screen_trace();
+        const auto started = trace.start();
         const HRESULT status = video_context->VideoProcessorBlt(processor.Get(), &target_view, 0, 1, &stream);
+        trace.record(trace.preview_blt, started);
         if (FAILED(status))
             return failed(status);
         return {};
@@ -938,7 +1092,10 @@ namespace driscord::media::detail {
         context->CopyResource(slot.staging.Get(), target.Get());
         // Submit the copy even when dynacast has paused the hardware encoder.
         // Flush submits commands without waiting for the GPU to finish them.
+        auto& trace = screen_trace();
+        const auto started = trace.start();
         context->Flush();
+        trace.record(trace.preview_flush, started);
         slot.state = SlotState::Pending;
         slot.sequence = ++sequence;
         slot.timestamp_us = timestamp_us;
@@ -981,7 +1138,11 @@ namespace driscord::media::detail {
 
     D3d11PreviewReader::~D3d11PreviewReader() = default;
 
-    std::expected<std::optional<BgraVideoFrameView>, HRESULT> D3d11PreviewReader::collect() { return impl_->collect(); }
+    std::expected<std::optional<BgraVideoFrameView>, HRESULT> D3d11PreviewReader::collect() {
+        auto collected = impl_->collect();
+        screen_trace().report();
+        return collected;
+    }
 
     std::expected<std::optional<BgraVideoFrameView>, HRESULT>
     D3d11PreviewReader::poll(const D3d11FrameBuffer& frame, int64_t timestamp_us, Mode mode) {
@@ -994,6 +1155,7 @@ namespace driscord::media::detail {
             return ready;
         if (auto queued = impl_->enqueue(frame, timestamp_us); !queued)
             return failed(queued.error());
+        screen_trace().report();
         return ready;
     }
 
@@ -1003,7 +1165,9 @@ namespace driscord::media::detail {
             return failed(E_INVALIDARG);
         if (auto configured = impl_->configure(frame, mode, kNv12); !configured)
             return failed(configured.error());
-        return impl_->draw(frame, timestamp_us);
+        auto drawn = impl_->draw(frame, timestamp_us);
+        screen_trace().report();
+        return drawn;
     }
 
 } // namespace driscord::media::detail

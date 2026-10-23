@@ -343,6 +343,9 @@ namespace driscord::media::detail {
         if (encoder() == "software")
             return std::nullopt;
         probe_if_pending();
+        return device_snapshot();
+    }
+    std::optional<HardwareDevice> HardwareEncoding::device_snapshot() const {
         std::scoped_lock lock(mutex_);
         return state_ == State::Ready || state_ == State::Retry ? std::optional(found_) : std::nullopt;
     }

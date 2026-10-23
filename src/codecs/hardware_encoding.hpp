@@ -57,6 +57,7 @@ namespace driscord::media::detail {
         bool retry(std::chrono::steady_clock::time_point now);
         [[nodiscard]] bool broken() const;
         [[nodiscard]] std::optional<HardwareDevice> device();
+        [[nodiscard]] std::optional<HardwareDevice> device_snapshot() const;
         [[nodiscard]] VideoCodec screen_codec();
         void set_render_adapter(int64_t luid);
         [[nodiscard]] int64_t render_adapter() const;

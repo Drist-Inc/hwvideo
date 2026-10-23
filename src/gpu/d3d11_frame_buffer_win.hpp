@@ -85,6 +85,7 @@ namespace driscord::media::detail {
         [[nodiscard]] std::shared_ptr<D3d11Slot> acquire(Microsoft::WRL::ComPtr<ID3D11Texture2D> texture,
                                                          Microsoft::WRL::ComPtr<IUnknown> keep_alive);
         [[nodiscard]] const std::shared_ptr<D3dDevice>& d3d() const;
+        void trace_capture_pressure();
 
     private:
         friend class D3d11FrameBuffer;

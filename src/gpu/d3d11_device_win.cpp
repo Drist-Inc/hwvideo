@@ -21,6 +21,7 @@ namespace driscord::media::detail {
         constexpr uint32_t kIntelVendor = 0x8086;
         constexpr int kSchedulingClassNormal = 2;
         constexpr int kSchedulingClassHigh = 4;
+        constexpr int kSchedulingClassRealtime = 5;
 
         using SetSchedulingClass = LONG(WINAPI*)(HANDLE, int);
 
@@ -145,7 +146,20 @@ namespace driscord::media::detail {
             LOG_WARNING() << "GPU priority: D3DKMTSetProcessSchedulingPriorityClass is unavailable";
             return false;
         }
-        const LONG process = set(GetCurrentProcess(), kSchedulingClassHigh);
+        const LONG realtime_process = set(GetCurrentProcess(), kSchedulingClassRealtime);
+        int selected_class = kSchedulingClassRealtime;
+        LONG process = realtime_process;
+        if (realtime_process < 0) {
+            LOG_WARNING() << std::format("GPU priority: process class REALTIME failed ({:#010x}); falling back to HIGH",
+                                         static_cast<uint32_t>(realtime_process));
+            selected_class = kSchedulingClassHigh;
+            process = set(GetCurrentProcess(), selected_class);
+        }
+        const char* selected_class_name = selected_class == kSchedulingClassRealtime ? "REALTIME" : "HIGH";
+        if (process < 0)
+            LOG_WARNING() << std::format("GPU priority: process class {} failed ({:#010x})",
+                                         selected_class_name,
+                                         static_cast<uint32_t>(process));
         ComPtr<IDXGIDevice> dxgi;
         HRESULT thread = d3d.device.As(&dxgi);
         INT applied = 0;
@@ -154,8 +168,9 @@ namespace driscord::media::detail {
         if (SUCCEEDED(thread))
             thread = dxgi->GetGPUThreadPriority(&applied);
         LOG_INFO() << std::format(
-            "GPU priority on {}: process class HIGH ({:#010x}), device thread priority {} ({:#010x})",
+            "GPU priority on {}: process class {} ({:#010x}), device thread priority {} ({:#010x})",
             d3d.name,
+            selected_class_name,
             static_cast<uint32_t>(process),
             applied,
             static_cast<uint32_t>(thread));
