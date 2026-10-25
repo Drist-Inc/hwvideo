@@ -63,7 +63,6 @@ namespace driscord::media::detail {
             const bool enabled = screen_trace_enabled();
             TraceClock::time_point reported = enabled ? TraceClock::now() : TraceClock::time_point{};
             CpuTiming acquire;
-            CpuTiming reader_wait;
             CpuTiming flush;
             uint64_t acquire_misses = 0;
             uint64_t pending_readers = 0;
@@ -89,13 +88,10 @@ namespace driscord::media::detail {
                            << " acquire_n=" << acquire.calls << " acquire_avg_us=" << acquire.average_us()
                            << " acquire_max_us=" << acquire.max_us << " acquire_miss=" << acquire_misses
                            << " leased_peak=" << leased_peak << " reader_fence_pending=" << pending_readers
-                           << " reader_fence_pending_peak=" << pending_readers_peak
-                           << " queue_wait_n=" << reader_wait.calls << " queue_wait_avg_us=" << reader_wait.average_us()
-                           << " queue_wait_max_us=" << reader_wait.max_us << " flush_n=" << flush.calls
+                           << " reader_fence_pending_peak=" << pending_readers_peak << " flush_n=" << flush.calls
                            << " flush_avg_us=" << flush.average_us() << " flush_max_us=" << flush.max_us;
                 reported = now;
                 acquire = {};
-                reader_wait = {};
                 flush = {};
                 acquire_misses = 0;
                 pending_readers = 0;
@@ -117,14 +113,13 @@ namespace driscord::media::detail {
         }
 
         struct ReaderFence {
-            explicit ReaderFence(HANDLE fence)
-                : handle(fence)
+            explicit ReaderFence(ComPtr<ID3D11Fence> fence)
+                : fence(std::move(fence))
                 , id(next_reader_id()) {}
-            ~ReaderFence() { CloseHandle(handle); }
             ReaderFence(const ReaderFence&) = delete;
             ReaderFence& operator=(const ReaderFence&) = delete;
 
-            const HANDLE handle;
+            const ComPtr<ID3D11Fence> fence;
             const uint64_t id;
         };
 
@@ -144,7 +139,6 @@ namespace driscord::media::detail {
         };
 
         D3d11SharedFrames(ComPtr<ID3D11Device> device,
-                          ComPtr<ID3D11Device5> device5,
                           ComPtr<ID3D11DeviceContext4> context,
                           ComPtr<ID3D11Fence> fence,
                           HANDLE fence_handle,
@@ -177,7 +171,7 @@ namespace driscord::media::detail {
             Leased
         };
         struct Mark {
-            std::weak_ptr<ReaderFence> reader;
+            std::shared_ptr<ReaderFence> reader;
             uint64_t id = 0;
             uint64_t value = 0;
         };
@@ -200,11 +194,9 @@ namespace driscord::media::detail {
 
         [[nodiscard]] std::optional<size_t> find_slot(int width, int height);
         [[nodiscard]] bool prepare(Slot& slot, int width, int height);
-        void wait_for_readers(const std::vector<Mark>& marks);
-        [[nodiscard]] ID3D11Fence* reader_fence(const std::shared_ptr<ReaderFence>& reader);
+        [[nodiscard]] bool readers_ready(const std::vector<Mark>& marks);
 
         const ComPtr<ID3D11Device> device_;
-        const ComPtr<ID3D11Device5> device5_;
         const ComPtr<ID3D11DeviceContext4> context_;
         const ComPtr<ID3D11Fence> fence_;
         const HANDLE fence_handle_;
@@ -213,8 +205,6 @@ namespace driscord::media::detail {
         std::recursive_mutex device_lock_;
         uint64_t fence_value_ = 0;
         ComPtr<ID3D11Texture2D> staging_;
-        std::vector<Opened<ID3D11Fence>> reader_fences_;
-        bool reader_fence_warned_ = false;
         std::mutex slots_mutex_;
         std::vector<Slot> slots_;
         std::vector<Opened<ID3D11Fence>> decoded_fences_;
@@ -306,13 +296,11 @@ namespace driscord::media::detail {
     } // namespace
 
     D3d11SharedFrames::D3d11SharedFrames(ComPtr<ID3D11Device> device,
-                                         ComPtr<ID3D11Device5> device5,
                                          ComPtr<ID3D11DeviceContext4> context,
                                          ComPtr<ID3D11Fence> fence,
                                          HANDLE fence_handle,
                                          UINT bind)
         : device_(std::move(device))
-        , device5_(std::move(device5))
         , context_(std::move(context))
         , fence_(std::move(fence))
         , fence_handle_(fence_handle)
@@ -343,7 +331,6 @@ namespace driscord::media::detail {
             FAILED(fence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &handle)))
             return nullptr;
         return std::make_shared<D3d11SharedFrames>(std::move(device),
-                                                   std::move(device5),
                                                    std::move(context4),
                                                    std::move(fence),
                                                    handle,
@@ -361,7 +348,7 @@ namespace driscord::media::detail {
         std::optional<size_t> other;
         for (size_t index = 0; index < slots_.size(); ++index) {
             const auto& slot = slots_[index];
-            if (slot.state != SlotState::Free)
+            if (slot.state != SlotState::Free || !readers_ready(slot.marks))
                 continue;
             auto& best = slot.texture && slot.width == width && slot.height == height ? same : other;
             if (!best || slot.written < slots_[*best].written)
@@ -397,38 +384,20 @@ namespace driscord::media::detail {
         return true;
     }
 
-    ID3D11Fence* D3d11SharedFrames::reader_fence(const std::shared_ptr<ReaderFence>& reader) {
-        std::erase_if(reader_fences_, [](const auto& opened) { return opened.reader.expired(); });
-        const auto found = std::ranges::find(reader_fences_, reader->id, &Opened<ID3D11Fence>::id);
-        if (found != reader_fences_.end())
-            return found->object.Get();
-        ComPtr<ID3D11Fence> fence;
-        if (FAILED(device5_->OpenSharedFence(reader->handle, IID_PPV_ARGS(&fence)))) {
-            if (!std::exchange(reader_fence_warned_, true))
-                LOG_WARNING() << "D3D11VA: cannot open a renderer fence; frames may be reused before display";
-            return nullptr;
-        }
-        return reader_fences_.emplace_back(Opened<ID3D11Fence>{reader, reader->id, std::move(fence)}).object.Get();
-    }
-
-    void D3d11SharedFrames::wait_for_readers(const std::vector<Mark>& marks) {
+    bool D3d11SharedFrames::readers_ready(const std::vector<Mark>& marks) {
         auto& trace = preview_trace();
         size_t pending = 0;
         for (const auto& mark : marks) {
-            const auto reader = mark.reader.lock();
-            auto* fence = reader ? reader_fence(reader) : nullptr;
-            if (fence && fence->GetCompletedValue() < mark.value) {
-                const auto started = trace.start();
-                context_->Wait(fence, mark.value);
-                trace.record(trace.reader_wait, started);
-                if (trace.enabled)
-                    ++pending;
-            }
+            const auto completed = mark.reader && mark.reader->fence ? mark.reader->fence->GetCompletedValue()
+                                                                     : std::numeric_limits<uint64_t>::max();
+            if (completed == std::numeric_limits<uint64_t>::max() || completed < mark.value)
+                ++pending;
         }
         if (trace.enabled) {
             trace.pending_readers += pending;
             trace.pending_readers_peak = std::max(trace.pending_readers_peak, pending);
         }
+        return pending == 0;
     }
 
     std::optional<D3d11SharedFrames::Target> D3d11SharedFrames::acquire(int width, int height) {
@@ -458,6 +427,7 @@ namespace driscord::media::detail {
             if (trace.enabled)
                 trace.leased_peak = std::max(trace.leased_peak, leased_);
         }
+        marks.clear();
         std::scoped_lock device(device_lock_);
         auto& slot = slots_[index];
         if (!prepare(slot, texture_width, texture_height)) {
@@ -465,7 +435,6 @@ namespace driscord::media::detail {
             trace.record(trace.acquire, started);
             return std::nullopt;
         }
-        wait_for_readers(marks);
         trace.record(trace.acquire, started);
         return Target{index, slot.texture.Get()};
     }
@@ -540,7 +509,6 @@ namespace driscord::media::detail {
     void D3d11SharedFrames::mark_read(size_t slot, const std::shared_ptr<ReaderFence>& reader, uint64_t value) {
         std::scoped_lock lock(slots_mutex_);
         auto& marks = slots_[slot].marks;
-        std::erase_if(marks, [](const Mark& mark) { return mark.reader.expired(); });
         const auto found = std::ranges::find(marks, reader->id, &Mark::id);
         if (found == marks.end())
             marks.push_back({reader, reader->id, value});
@@ -777,14 +745,12 @@ namespace driscord::media {
         if (!device || !context || !detail::samples_nv12(*device))
             return nullptr;
         auto impl = std::make_shared<Impl>();
-        HANDLE handle = nullptr;
         if (FAILED(device->QueryInterface(IID_PPV_ARGS(&impl->device))) ||
             FAILED(device->QueryInterface(IID_PPV_ARGS(&impl->device5))) ||
             FAILED(context->QueryInterface(IID_PPV_ARGS(&impl->context))) ||
-            FAILED(impl->device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&impl->fence))) ||
-            FAILED(impl->fence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &handle)))
+            FAILED(impl->device5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&impl->fence))))
             return nullptr;
-        impl->shared = std::make_shared<detail::ReaderFence>(handle);
+        impl->shared = std::make_shared<detail::ReaderFence>(impl->fence);
         impl->luid = detail::device_luid(*device);
         return std::make_unique<GpuFrameReader>(std::move(impl));
     }

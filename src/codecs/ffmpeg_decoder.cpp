@@ -85,6 +85,9 @@ namespace driscord::media::detail {
                 uint64_t drops = 0;
                 Clock::duration decode_total{};
                 Clock::duration decode_max{};
+                Clock::duration send_total{};
+                Clock::duration receive_total{};
+                Clock::duration export_total{};
             };
 
             static AVPixelFormat select_format(AVCodecContext* context, const AVPixelFormat* formats);
@@ -244,21 +247,27 @@ namespace driscord::media::detail {
             packet_->size = static_cast<int>(image.size());
             packet_->pts = pts;
             packet_->flags = image.IsKey() ? AV_PKT_FLAG_KEY : 0;
+            const auto send_started = Clock::now();
             const int sent = api_->avcodec_send_packet(context_, packet_);
+            stats_.send_total += Clock::now() - send_started;
             packet_->data = nullptr;
             packet_->size = 0;
             if (sent < 0)
                 return fail("packet decoding", sent);
             bool delivered = false;
             while (true) {
+                const auto receive_started = Clock::now();
                 const int received = api_->avcodec_receive_frame(context_, frame_);
+                stats_.receive_total += Clock::now() - receive_started;
                 if (received == AVERROR(EAGAIN))
                     break;
                 if (received < 0)
                     return fail("frame decoding", received);
                 const auto status = output(started);
-                if (status != WEBRTC_VIDEO_CODEC_OK && status != WEBRTC_VIDEO_CODEC_NO_OUTPUT)
+                if (status != WEBRTC_VIDEO_CODEC_OK && status != WEBRTC_VIDEO_CODEC_NO_OUTPUT) {
+                    record(started);
                     return status;
+                }
                 delivered = delivered || status == WEBRTC_VIDEO_CODEC_OK;
             }
             pending_.erase(pending_.begin(), pending_.upper_bound(pts));
@@ -291,7 +300,9 @@ namespace driscord::media::detail {
             const int width = frame_->width;
             const int height = frame_->height;
             const auto colour = stamp.colour.value_or(frame_colour(*frame_));
+            const auto export_started = Clock::now();
             auto gpu = frames_->take(*frame_);
+            stats_.export_total += Clock::now() - export_started;
             api_->av_frame_unref(frame_);
             if (!gpu) {
                 ++stats_.drops;
@@ -332,8 +343,11 @@ namespace driscord::media::detail {
                        << height_ << " interval_s=" << seconds << " frames=" << stats_.frames
                        << " fps=" << stats_.frames / seconds
                        << " decode_ms_avg=" << milliseconds(stats_.decode_total) / static_cast<double>(stats_.calls)
-                       << " decode_ms_max=" << milliseconds(stats_.decode_max) << " drops=" << stats_.drops
-                       << " leased_peak=" << frames_->take_leased_peak();
+                       << " decode_ms_max=" << milliseconds(stats_.decode_max)
+                       << " send_ms_avg=" << milliseconds(stats_.send_total) / static_cast<double>(stats_.calls)
+                       << " receive_ms_avg=" << milliseconds(stats_.receive_total) / static_cast<double>(stats_.calls)
+                       << " export_ms_avg=" << milliseconds(stats_.export_total) / static_cast<double>(stats_.calls)
+                       << " drops=" << stats_.drops << " leased_peak=" << frames_->take_leased_peak();
             stats_ = {};
             stats_.started = now;
         }
