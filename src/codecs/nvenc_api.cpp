@@ -26,7 +26,17 @@ namespace driscord::media::detail {
 #else
             (void) name;
 #endif
-            return {handle, [](void*) {}};
+            return {handle, [](void* library) {
+#if defined(_WIN32)
+                        if (library)
+                            FreeLibrary(static_cast<HMODULE>(library));
+#elif defined(__linux__)
+                        if (library)
+                            dlclose(library);
+#else
+                        (void) library;
+#endif
+                    }};
         }
 
         template<typename T>

@@ -1,7 +1,8 @@
 #include "media/media_config.hpp"
 #include "media/video/codecs/h264_bitstream.hpp"
 #include "media/video/codecs/platform_h264.hpp"
-#include "media/video/gpu/cv_pixel_frame_mac.hpp"
+#include "media/video/gpu/macos/cv_pixel_frame.hpp"
+#include "utils/metrics.hpp"
 
 #include "third_party/libyuv/include/libyuv/convert.h"
 
@@ -468,9 +469,9 @@ namespace driscord::media::detail {
                                                 &kCFTypeDictionaryKeyCallBacks,
                                                 &kCFTypeDictionaryValueCallBacks);
             }
-            const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
-                                 std::chrono::steady_clock::now().time_since_epoch())
-                                 .count();
+            const auto now =
+                std::chrono::duration_cast<std::chrono::microseconds>(utils::MetricsClock::now().time_since_epoch())
+                    .count();
             const auto encoded =
                 VTCompressionSessionEncodeFrame(session_,
                                                 *input,

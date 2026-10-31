@@ -1,4 +1,4 @@
-#include "media/video/gpu/d3d11_device_win.hpp"
+#include "media/video/gpu/windows/d3d11_device.hpp"
 #include "media/media_config.hpp"
 #include "utils/log.hpp"
 

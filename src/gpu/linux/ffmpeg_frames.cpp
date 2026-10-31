@@ -1,4 +1,4 @@
-#include "media/video/gpu/ffmpeg_frames_linux.hpp"
+#include "media/video/gpu/linux/ffmpeg_frames.hpp"
 
 #include "media/video/codecs/hardware_encoding.hpp"
 #include "utils/log.hpp"
@@ -231,12 +231,10 @@ namespace driscord::media::detail {
             [[nodiscard]] AVBufferRef* device(const FfmpegApi& api) override;
             [[nodiscard]] AVPixelFormat format() const override;
             [[nodiscard]] std::shared_ptr<const GpuFrame> take(const AVFrame& frame) override;
-            [[nodiscard]] size_t take_leased_peak() override;
 
         private:
             const std::shared_ptr<const FfmpegApi> api_;
             const std::string node_;
-            const std::shared_ptr<FrameLeases> leases_ = std::make_shared<FrameLeases>();
             bool export_failed_ = false;
         };
 
@@ -271,10 +269,8 @@ namespace driscord::media::detail {
                 api_->av_frame_free(&drm);
                 return nullptr;
             }
-            return std::make_shared<VaapiFrame>(api_, leases_, source, drm);
+            return std::make_shared<VaapiFrame>(api_, source, drm);
         }
-
-        size_t VaapiFrames::take_leased_peak() { return leases_->take_peak(); }
 
         class CudaFrames final : public FfmpegFrames {
         public:
@@ -283,13 +279,11 @@ namespace driscord::media::detail {
             [[nodiscard]] AVBufferRef* device(const FfmpegApi& api) override;
             [[nodiscard]] AVPixelFormat format() const override;
             [[nodiscard]] std::shared_ptr<const GpuFrame> take(const AVFrame& frame) override;
-            [[nodiscard]] size_t take_leased_peak() override;
 
         private:
             const std::shared_ptr<const FfmpegApi> api_;
             const std::shared_ptr<const CudaDriver> driver_;
             const int ordinal_;
-            const std::shared_ptr<FrameLeases> leases_ = std::make_shared<FrameLeases>();
         };
 
         CudaFrames::CudaFrames(std::shared_ptr<const FfmpegApi> api,
@@ -318,10 +312,8 @@ namespace driscord::media::detail {
             AVFrame* source = api_->av_frame_clone(&frame);
             if (!source)
                 return nullptr;
-            return nvdec_frame(api_, driver_, leases_, source);
+            return nvdec_frame(api_, driver_, source);
         }
-
-        size_t CudaFrames::take_leased_peak() { return leases_->take_peak(); }
     } // namespace
 
     CudaDriver::~CudaDriver() {
@@ -349,16 +341,11 @@ namespace driscord::media::detail {
         return cu.cuDevicePrimaryCtxRetain(&context, device) == CUDA_SUCCESS;
     }
 
-    VaapiFrame::VaapiFrame(std::shared_ptr<const FfmpegApi> api,
-                           std::shared_ptr<FrameLeases> leases,
-                           AVFrame* source,
-                           AVFrame* drm)
+    VaapiFrame::VaapiFrame(std::shared_ptr<const FfmpegApi> api, AVFrame* source, AVFrame* drm)
         : GpuFrame(GpuFrameBackend::Vaapi)
         , api_(std::move(api))
-        , leases_(std::move(leases))
         , source_(source)
         , drm_(drm) {
-        leases_->acquire();
         const auto* frame = descriptor();
         for (int object = 0; frame && object < std::min(frame->nb_objects, static_cast<int>(AV_DRM_MAX_PLANES));
              ++object) {
@@ -371,7 +358,6 @@ namespace driscord::media::detail {
     VaapiFrame::~VaapiFrame() {
         api_->av_frame_free(&drm_);
         api_->av_frame_free(&source_);
-        leases_->release();
     }
 
     std::optional<DecodedVideoFrameView> VaapiFrame::read_back(const GpuVideoFrameView& view) const {
@@ -458,10 +444,8 @@ namespace driscord::media::detail {
 
     const std::array<CudaPlane, 2>& CudaFrame::planes() const { return planes_; }
 
-    std::shared_ptr<const CudaFrame> nvdec_frame(std::shared_ptr<const FfmpegApi> api,
-                                                 std::shared_ptr<const CudaDriver> driver,
-                                                 std::shared_ptr<FrameLeases> leases,
-                                                 AVFrame* source) {
+    std::shared_ptr<const CudaFrame>
+    nvdec_frame(std::shared_ptr<const FfmpegApi> api, std::shared_ptr<const CudaDriver> driver, AVFrame* source) {
         CUcontext context = nullptr;
         if (source->hw_frames_ctx) {
             const auto* frames = reinterpret_cast<const AVHWFramesContext*>(source->hw_frames_ctx->data);
@@ -471,11 +455,8 @@ namespace driscord::media::detail {
             {reinterpret_cast<CUdeviceptr>(source->data[0]), static_cast<size_t>(source->linesize[0])},
             {reinterpret_cast<CUdeviceptr>(source->data[1]), static_cast<size_t>(source->linesize[1])},
         }};
-        leases->acquire();
-        std::shared_ptr<const AVFrame> owner(source, [api = std::move(api), leases](AVFrame* frame) {
-            api->av_frame_free(&frame);
-            leases->release();
-        });
+        std::shared_ptr<const AVFrame> owner(source,
+                                             [api = std::move(api)](AVFrame* frame) { api->av_frame_free(&frame); });
         return std::make_shared<CudaFrame>(std::move(driver), context, planes, std::move(owner));
     }
 

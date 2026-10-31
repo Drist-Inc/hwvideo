@@ -1,6 +1,6 @@
 #include "media/media_config.hpp"
-#include "media/video/gpu/ffmpeg_frames_linux.hpp"
 #include "media/video/gpu/frame_reader.hpp"
+#include "media/video/gpu/linux/ffmpeg_frames.hpp"
 #include "utils/log.hpp"
 
 #define EGL_NO_X11

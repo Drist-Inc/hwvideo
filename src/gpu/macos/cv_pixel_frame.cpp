@@ -1,4 +1,4 @@
-#include "media/video/gpu/cv_pixel_frame_mac.hpp"
+#include "media/video/gpu/macos/cv_pixel_frame.hpp"
 
 #include "utils/log.hpp"
 
@@ -133,13 +133,15 @@ namespace driscord::media::detail {
     GpuVideoFrameView CvPixelFrameBuffer::gpu_view(int64_t timestamp_us) const {
         const auto width = static_cast<int>(CVPixelBufferGetWidth(buffer_));
         const auto height = static_cast<int>(CVPixelBufferGetHeight(buffer_));
-        return {.frame = pixel_buffer_frame(buffer_),
-                .width = width,
-                .height = height,
-                .encoded_width = width,
-                .encoded_height = height,
-                .timestamp_us = timestamp_us,
-                .color = VideoColor::Bt709Limited};
+        return {
+            .frame = pixel_buffer_frame(buffer_),
+            .width = width,
+            .height = height,
+            .encoded_width = width,
+            .encoded_height = height,
+            .timestamp_us = timestamp_us,
+            .color = VideoColor::Bt709Limited,
+        };
     }
 
     webrtc::scoped_refptr<webrtc::NV12BufferInterface> CvPixelFrameBuffer::mapped_nv12() {

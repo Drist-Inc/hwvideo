@@ -6,7 +6,7 @@
 #include "media/video/codecs/nvenc_encoder.hpp"
 
 #if defined(_WIN32)
-#include "media/video/codecs/mf_encoder_win.hpp"
+#include "media/video/codecs/windows/mf_encoder.hpp"
 #else
 #include "media/video/codecs/platform_h264.hpp"
 #endif

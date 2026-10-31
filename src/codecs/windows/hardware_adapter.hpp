@@ -2,7 +2,7 @@
 
 #include "media/video/codecs/adapter_choice.hpp"
 #include "media/video/codecs/nvenc_api.hpp"
-#include "media/video/gpu/d3d11_device_win.hpp"
+#include "media/video/gpu/windows/d3d11_device.hpp"
 
 #include <mfidl.h>
 #include <wrl/client.h>

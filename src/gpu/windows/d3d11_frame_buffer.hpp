@@ -1,8 +1,8 @@
 #pragma once
 
 #include "media/types.hpp"
-#include "media/video/gpu/d3d11_device_win.hpp"
 #include "media/video/gpu/frame_geometry.hpp"
+#include "media/video/gpu/windows/d3d11_device.hpp"
 
 #include "api/scoped_refptr.h"
 #include "api/video/i420_buffer.h"

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "media/video/screen/pipewire_gpu_capture_linux.hpp"
+#include "media/video/screen/linux/pipewire_gpu_capture.hpp"
 
 #include <expected>
 #include <memory>

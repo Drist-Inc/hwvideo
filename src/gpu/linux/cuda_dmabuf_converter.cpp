@@ -1,8 +1,8 @@
-#include "media/video/gpu/cuda_dmabuf_converter_linux.hpp"
+#include "media/video/gpu/linux/cuda_dmabuf_converter.hpp"
 
 #include "media/media_config.hpp"
-#include "media/video/gpu/cuda_frames_linux.hpp"
-#include "media/video/gpu/ffmpeg_frames_linux.hpp"
+#include "media/video/gpu/linux/cuda_frames.hpp"
+#include "media/video/gpu/linux/ffmpeg_frames.hpp"
 
 #include "api/make_ref_counted.h"
 
@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -81,6 +82,7 @@ void main() {
         struct Functions {
             PFNEGLGETPLATFORMDISPLAYEXTPROC platform_display = nullptr;
             decltype(&::eglInitialize) initialize = nullptr;
+            decltype(&::eglTerminate) terminate = nullptr;
             decltype(&::eglQueryString) query_string = nullptr;
             decltype(&::eglBindAPI) bind_api = nullptr;
             decltype(&::eglCreateContext) create_context = nullptr;
@@ -131,8 +133,11 @@ void main() {
             const auto get = library
                                  ? reinterpret_cast<decltype(&::eglGetProcAddress)>(dlsym(library, "eglGetProcAddress"))
                                  : nullptr;
-            if (!get)
+            if (!get) {
+                if (library)
+                    dlclose(library);
                 return std::nullopt;
+            }
             const auto load = [&]<class T>(T& target, const char* name) {
                 target = reinterpret_cast<T>(get(name));
                 if (!target)
@@ -142,11 +147,11 @@ void main() {
             Functions f;
             const bool loaded =
                 load(f.platform_display, "eglGetPlatformDisplayEXT") && load(f.initialize, "eglInitialize") &&
-                load(f.query_string, "eglQueryString") && load(f.bind_api, "eglBindAPI") &&
-                load(f.create_context, "eglCreateContext") && load(f.destroy_context, "eglDestroyContext") &&
-                load(f.make_current, "eglMakeCurrent") && load(f.egl_error, "eglGetError") &&
-                load(f.create_image, "eglCreateImageKHR") && load(f.destroy_image, "eglDestroyImageKHR") &&
-                load(f.query_modifiers, "eglQueryDmaBufModifiersEXT") &&
+                load(f.terminate, "eglTerminate") && load(f.query_string, "eglQueryString") &&
+                load(f.bind_api, "eglBindAPI") && load(f.create_context, "eglCreateContext") &&
+                load(f.destroy_context, "eglDestroyContext") && load(f.make_current, "eglMakeCurrent") &&
+                load(f.egl_error, "eglGetError") && load(f.create_image, "eglCreateImageKHR") &&
+                load(f.destroy_image, "eglDestroyImageKHR") && load(f.query_modifiers, "eglQueryDmaBufModifiersEXT") &&
                 load(f.target_texture, "glEGLImageTargetTexture2DOES") && load(f.error, "glGetError") &&
                 load(f.integer, "glGetIntegerv") && load(f.string_at, "glGetStringi") &&
                 load(f.gen_textures, "glGenTextures") && load(f.delete_textures, "glDeleteTextures") &&
@@ -165,8 +170,12 @@ void main() {
                 load(f.use_program, "glUseProgram") && load(f.uniform_location, "glGetUniformLocation") &&
                 load(f.uniform_int, "glUniform1i") && load(f.uniform_ints, "glUniform2i") &&
                 load(f.uniform_floats, "glUniform2f");
-            if (!loaded)
+            if (!loaded) {
+                dlclose(library);
                 return std::nullopt;
+            }
+
+            // The cached function pointers require libEGL to stay loaded for the process lifetime.
             return f;
         }
 
@@ -181,12 +190,31 @@ void main() {
             return text.data();
         }
 
+        struct NodeDisplay {
+            NodeDisplay(const Functions& functions, int fd, gbm_device* device, EGLDisplay display)
+                : functions(functions)
+                , fd(fd)
+                , device(device)
+                , display(display) {}
+
+            ~NodeDisplay() {
+                functions.terminate(display);
+                gbm_device_destroy(device);
+                close(fd);
+            }
+
+            const Functions& functions;
+            int fd;
+            gbm_device* device;
+            EGLDisplay display;
+        };
+
         std::expected<EGLDisplay, std::string> node_display(const Functions& f, const std::filesystem::path& node) {
             static std::mutex mutex;
-            static std::map<std::filesystem::path, EGLDisplay> displays;
+            static std::map<std::filesystem::path, std::unique_ptr<NodeDisplay>> displays;
             std::scoped_lock lock(mutex);
             if (const auto found = displays.find(node); found != displays.end())
-                return found->second;
+                return found->second->display;
             const int fd = open(node.c_str(), O_RDWR | O_CLOEXEC);
             if (fd < 0)
                 return std::unexpected("cannot open " + node.string());
@@ -195,12 +223,14 @@ void main() {
             EGLint major = 0;
             EGLint minor = 0;
             if (display == EGL_NO_DISPLAY || !f.initialize(display, &major, &minor)) {
+                if (display != EGL_NO_DISPLAY)
+                    f.terminate(display);
                 if (device)
                     gbm_device_destroy(device);
                 close(fd);
                 return std::unexpected("no GBM EGL display on " + node.string());
             }
-            displays.emplace(node, display);
+            displays.emplace(node, std::make_unique<NodeDisplay>(f, fd, device, display));
             return display;
         }
 
@@ -240,10 +270,12 @@ void main() {
         };
 
         std::optional<ImportKey> import_key(const webrtc::SharedScreenCastStream::DmaBufFrame& frame) {
-            ImportKey key{.format = frame.drm_format,
-                          .modifier = frame.modifier,
-                          .width = frame.buffer_size.width(),
-                          .height = frame.buffer_size.height()};
+            ImportKey key{
+                .format = frame.drm_format,
+                .modifier = frame.modifier,
+                .width = frame.buffer_size.width(),
+                .height = frame.buffer_size.height(),
+            };
             for (size_t index = 0; index < frame.planes.size(); ++index) {
                 struct stat status{};
                 if (fstat(frame.planes[index].fd, &status) != 0)
@@ -267,9 +299,7 @@ void main() {
 
             [[nodiscard]] std::expected<void, std::string> initialize();
             [[nodiscard]] std::expected<webrtc::scoped_refptr<webrtc::VideoFrameBuffer>, std::string>
-            convert(const webrtc::SharedScreenCastStream::DmaBufFrame& frame,
-                    FrameSize target,
-                    DmaBufTimings& timings) override;
+            convert(const webrtc::SharedScreenCastStream::DmaBufFrame& frame, FrameSize target) override;
 
         private:
             [[nodiscard]] bool make_current();
@@ -282,8 +312,7 @@ void main() {
             convert_current(const webrtc::SharedScreenCastStream::DmaBufFrame& frame,
                             const webrtc::DesktopRect& content,
                             FrameSize target,
-                            const CudaNv12Slot& slot,
-                            DmaBufTimings& timings);
+                            const CudaNv12Slot& slot);
             [[nodiscard]] std::expected<void, std::string> prepare(FrameSize target);
             void release_scratch();
             [[nodiscard]] std::expected<const Import*, std::string>
@@ -296,8 +325,7 @@ void main() {
                                                                   const webrtc::DesktopSize& buffer,
                                                                   const webrtc::DesktopRect& content,
                                                                   FrameSize target);
-            [[nodiscard]] std::expected<void, std::string>
-            copy(const CudaNv12Slot& slot, FrameSize target, DmaBufTimings& timings);
+            [[nodiscard]] std::expected<void, std::string> copy(const CudaNv12Slot& slot, FrameSize target);
 
             const Functions& f_;
             const std::shared_ptr<const CudaDriver> driver_;
@@ -468,7 +496,9 @@ void main() {
                 f_.delete_shader(*vertex);
                 return std::unexpected(fragment.error());
             }
-            Program program{.id = f_.create_program()};
+            Program program{
+                .id = f_.create_program(),
+            };
             f_.attach_shader(program.id, *vertex);
             f_.attach_shader(program.id, *fragment);
             f_.link_program(program.id);
@@ -489,9 +519,7 @@ void main() {
         }
 
         std::expected<webrtc::scoped_refptr<webrtc::VideoFrameBuffer>, std::string>
-        CudaDmaBufConverter::convert(const webrtc::SharedScreenCastStream::DmaBufFrame& frame,
-                                     FrameSize target,
-                                     DmaBufTimings& timings) {
+        CudaDmaBufConverter::convert(const webrtc::SharedScreenCastStream::DmaBufFrame& frame, FrameSize target) {
             auto content = frame.content;
             content.IntersectWith(webrtc::DesktopRect::MakeSize(frame.buffer_size));
             if (content.is_empty() || frame.planes.empty() || frame.planes.size() > 4 || target.width < 2 ||
@@ -509,7 +537,7 @@ void main() {
                 return webrtc::scoped_refptr<webrtc::VideoFrameBuffer>();
             if (!make_current())
                 return std::unexpected(hex("cannot make the EGL context current", f_.egl_error()));
-            auto converted = convert_current(frame, content, target, *slot, timings);
+            auto converted = convert_current(frame, content, target, *slot);
             release_current();
             if (!converted)
                 return std::unexpected(converted.error());
@@ -523,31 +551,24 @@ void main() {
         CudaDmaBufConverter::convert_current(const webrtc::SharedScreenCastStream::DmaBufFrame& frame,
                                              const webrtc::DesktopRect& content,
                                              FrameSize target,
-                                             const CudaNv12Slot& slot,
-                                             DmaBufTimings& timings) {
+                                             const CudaNv12Slot& slot) {
             CudaContextScope scope(*driver_->cu, cuda_context_);
             if (!scope.pushed())
                 return std::unexpected("CUDA primary context cannot be made current");
             if (auto prepared = prepare(target); !prepared)
                 return prepared;
-            const auto import_started = std::chrono::steady_clock::now();
             const auto source = acquire_import(frame);
             if (!source)
                 return std::unexpected(source.error());
             const GLenum kind = (*source)->kind;
             f_.bind_texture(kind, (*source)->texture);
-            const auto render_started = std::chrono::steady_clock::now();
-            timings.import_time = render_started - import_started;
             auto converted = render(kind, frame.buffer_size, content, target);
-            timings.render_submit_time = std::chrono::steady_clock::now() - render_started;
             if (converted)
-                converted = copy(slot, target, timings);
+                converted = copy(slot, target);
             if (!converted)
                 f_.finish();
-            const auto release_started = std::chrono::steady_clock::now();
             f_.bind_texture(kind, 0);
             release_idle_imports();
-            timings.release_time = std::chrono::steady_clock::now() - release_started;
             return converted;
         }
 
@@ -589,7 +610,8 @@ void main() {
                 .key = *key,
                 .image = f_.create_image(display_, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attributes.data()),
                 .kind = source_target(frame.drm_format, frame.modifier),
-                .used = frame_};
+                .used = frame_,
+            };
             if (entry.image == EGL_NO_IMAGE_KHR)
                 return std::unexpected(hex("EGL DMA-BUF import failed", f_.egl_error()));
             f_.gen_textures(1, &entry.texture);
@@ -737,16 +759,12 @@ void main() {
             return {};
         }
 
-        std::expected<void, std::string>
-        CudaDmaBufConverter::copy(const CudaNv12Slot& slot, FrameSize target, DmaBufTimings& timings) {
+        std::expected<void, std::string> CudaDmaBufConverter::copy(const CudaNv12Slot& slot, FrameSize target) {
             const auto& cu = *driver_->cu;
             auto resources = resources_;
-            const auto map_started = std::chrono::steady_clock::now();
             if (cu.cuGraphicsMapResources(static_cast<unsigned>(resources.size()), resources.data(), stream_) !=
                 CUDA_SUCCESS)
                 return std::unexpected("CUDA-GL map failed");
-            const auto copy_started = std::chrono::steady_clock::now();
-            timings.cuda_map_time = copy_started - map_started;
             bool copied = true;
             for (size_t plane = 0; plane < resources.size() && copied; ++plane) {
                 CUarray array = nullptr;
@@ -764,10 +782,7 @@ void main() {
             const bool unmapped =
                 cu.cuGraphicsUnmapResources(static_cast<unsigned>(resources.size()), resources.data(), stream_) ==
                 CUDA_SUCCESS;
-            const auto sync_started = std::chrono::steady_clock::now();
-            timings.copy_submit_time = sync_started - copy_started;
             const bool finished = cu.cuStreamSynchronize(stream_) == CUDA_SUCCESS;
-            timings.sync_time = std::chrono::steady_clock::now() - sync_started;
             if (!copied || !unmapped || !finished)
                 return std::unexpected("CUDA-GL copy failed");
             return {};

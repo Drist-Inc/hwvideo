@@ -6,40 +6,11 @@
 
 #include <cmath>
 #include <filesystem>
-#include <fstream>
 #include <string_view>
 #include <utility>
 
 namespace driscord::media::detail {
     namespace {
-        std::string gpu_name(const std::string& node) {
-            const auto base =
-                std::filesystem::path("/sys/class/drm") / std::filesystem::path(node).filename() / "device";
-            std::string vendor, device;
-            std::ifstream(base / "vendor") >> vendor;
-            std::ifstream(base / "device") >> device;
-            std::string name = vendor == "0x8086"   ? "Intel GPU"
-                               : vendor == "0x1002" ? "AMD GPU"
-                               : vendor == "0x10de" ? "NVIDIA GPU"
-                                                    : "GPU";
-            for (const auto* path : {"/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"}) {
-                std::ifstream ids(path);
-                if (!ids || vendor.size() < 6 || device.size() < 6)
-                    continue;
-                bool in_vendor = false;
-                for (std::string line; std::getline(ids, line);) {
-                    if (line.empty() || line.front() == '#')
-                        continue;
-                    if (line.front() != '\t')
-                        in_vendor = line.starts_with(vendor.substr(2) + " ");
-                    else if (in_vendor && line.starts_with("\t" + device.substr(2) + "  ")) {
-                        name = line.substr(7);
-                        break;
-                    }
-                }
-            }
-            return name + " / VA-API H.264 (" + std::filesystem::path(node).filename().string() + ")";
-        }
         std::unexpected<EncoderFault> fault(std::string message) {
             return std::unexpected(EncoderFault{std::move(message), true});
         }
@@ -76,7 +47,9 @@ namespace driscord::media::detail {
 
         VaapiBackend::VaapiBackend(std::string id)
             : id_(std::move(id))
-            , name_(id_.starts_with(kNodePrefix) ? gpu_name(id_.substr(6)) : id_) {}
+            , name_(id_.starts_with(kNodePrefix)
+                        ? "VA-API H.264 (" + std::filesystem::path(id_.substr(6)).filename().string() + ")"
+                        : id_) {}
         VaapiBackend::~VaapiBackend() { close(); }
         bool VaapiBackend::deliver_later(EncodedOutput) { return false; }
 

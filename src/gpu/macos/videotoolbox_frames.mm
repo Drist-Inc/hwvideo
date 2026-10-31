@@ -1,5 +1,5 @@
-#include "media/video/gpu/cv_pixel_frame_mac.hpp"
 #include "media/video/gpu/frame_reader.hpp"
+#include "media/video/gpu/macos/cv_pixel_frame.hpp"
 
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
@@ -24,7 +24,7 @@ namespace driscord::media::detail {
 
         class VtFrame final : public GpuFrame {
         public:
-            VtFrame(CVPixelBufferRef buffer, std::shared_ptr<FrameLeases> leases);
+            explicit VtFrame(CVPixelBufferRef buffer);
             ~VtFrame() override;
             VtFrame(const VtFrame&) = delete;
             VtFrame& operator=(const VtFrame&) = delete;
@@ -34,7 +34,6 @@ namespace driscord::media::detail {
 
         private:
             CVPixelBufferRef const buffer_;
-            const std::shared_ptr<FrameLeases> leases_;
         };
 
         std::shared_ptr<uint8_t[]> padded_nv12(CVPixelBufferRef buffer, size_t width, size_t height) {
@@ -59,19 +58,11 @@ namespace driscord::media::detail {
             return pixels;
         }
 
-        VtFrame::VtFrame(CVPixelBufferRef buffer, std::shared_ptr<FrameLeases> leases)
+        VtFrame::VtFrame(CVPixelBufferRef buffer)
             : GpuFrame(GpuFrameBackend::VideoToolbox)
-            , buffer_(CVPixelBufferRetain(buffer))
-            , leases_(std::move(leases)) {
-            if (leases_)
-                leases_->acquire();
-        }
+            , buffer_(CVPixelBufferRetain(buffer)) {}
 
-        VtFrame::~VtFrame() {
-            CVPixelBufferRelease(buffer_);
-            if (leases_)
-                leases_->release();
-        }
+        VtFrame::~VtFrame() { CVPixelBufferRelease(buffer_); }
 
         CVPixelBufferRef VtFrame::buffer() const noexcept { return buffer_; }
 
@@ -125,10 +116,6 @@ namespace driscord::media::detail {
             [[nodiscard]] AVBufferRef* device(const FfmpegApi& api) override;
             [[nodiscard]] AVPixelFormat format() const override;
             [[nodiscard]] std::shared_ptr<const GpuFrame> take(const AVFrame& frame) override;
-            [[nodiscard]] size_t take_leased_peak() override;
-
-        private:
-            const std::shared_ptr<FrameLeases> leases_ = std::make_shared<FrameLeases>();
         };
 
         const char* VideoToolboxFrames::name() const { return "VideoToolbox"; }
@@ -150,16 +137,14 @@ namespace driscord::media::detail {
             if (format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
                 format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
                 return nullptr;
-            return std::make_shared<VtFrame>(buffer, leases_);
+            return std::make_shared<VtFrame>(buffer);
         }
-
-        size_t VideoToolboxFrames::take_leased_peak() { return leases_->take_peak(); }
     } // namespace
 
     std::shared_ptr<const GpuFrame> pixel_buffer_frame(CVPixelBufferRef buffer) {
         if (!buffer || !CVPixelBufferGetIOSurface(buffer))
             return nullptr;
-        return std::make_shared<VtFrame>(buffer, nullptr);
+        return std::make_shared<VtFrame>(buffer);
     }
 
     std::unique_ptr<FfmpegFrames> create_decode_frames(std::shared_ptr<const FfmpegApi>, int64_t) {
@@ -254,7 +239,7 @@ namespace driscord::media {
                     return;
                 MetalTextures* held = textures_.release();
                 [fence addCompletedHandler:^(id<MTLCommandBuffer>) {
-                    delete held;
+                  delete held;
                 }];
                 [fence commit];
             }

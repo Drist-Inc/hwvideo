@@ -3,13 +3,14 @@
 #include "media/video/codecs/h264_bitstream.hpp"
 #include "media/video/codecs/hardware_encoder.hpp"
 #include "media/video/codecs/nvenc_api.hpp"
+#include "utils/metrics.hpp"
 
 #if defined(_WIN32)
-#include "media/video/gpu/d3d11_device_win.hpp"
-#include "media/video/gpu/d3d11_frame_buffer_win.hpp"
+#include "media/video/gpu/windows/d3d11_device.hpp"
+#include "media/video/gpu/windows/d3d11_frame_buffer.hpp"
 #include <format>
 #elif defined(__linux__)
-#include "media/video/gpu/cuda_frames_linux.hpp"
+#include "media/video/gpu/linux/cuda_frames.hpp"
 #endif
 
 #include "api/video/i420_buffer.h"
@@ -30,7 +31,7 @@
 
 namespace driscord::media::detail {
     namespace {
-        using TraceClock = std::chrono::steady_clock;
+        using TraceClock = utils::MetricsClock;
 
         bool screen_trace_enabled() {
 #if defined(_WIN32)
@@ -49,59 +50,25 @@ namespace driscord::media::detail {
 #endif
         }
 
-        struct CpuTiming {
-            uint64_t calls = 0;
-            int64_t total_us = 0;
-            int64_t max_us = 0;
-
-            void add(TraceClock::duration elapsed) {
-                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
-                ++calls;
-                total_us += us;
-                max_us = std::max(max_us, us);
-            }
-
-            int64_t average_us() const { return calls ? total_us / static_cast<int64_t>(calls) : 0; }
-        };
-
         struct NvencTrace {
             const bool enabled = screen_trace_enabled();
-            const bool trusted_rc = nvenc_rc_is_trusted();
             TraceClock::time_point reported = enabled ? TraceClock::now() : TraceClock::time_point{};
             TraceClock::time_point target_accounted = reported;
             uint32_t target_bps = 0;
-            double configured_fps = 0;
-            uint32_t vbv_bits = 0;
             double target_budget_bits = 0;
             uint64_t output_n = 0;
             uint64_t output_bytes = 0;
-            uint64_t key_n = 0;
-            CpuTiming frame;
-            CpuTiming shared_nv12;
-            CpuTiming map;
-            CpuTiming picture;
-            CpuTiming lock;
-            CpuTiming unmap;
-
-            TraceClock::time_point start() const { return enabled ? TraceClock::now() : TraceClock::time_point{}; }
-
-            void record(CpuTiming& timing, TraceClock::time_point started) {
-                if (enabled)
-                    timing.add(TraceClock::now() - started);
-            }
 
             void account_target(TraceClock::time_point now) {
-                target_budget_bits += target_bps * std::chrono::duration<double>(now - target_accounted).count();
+                target_budget_bits += target_bps * utils::seconds(now - target_accounted);
                 target_accounted = now;
             }
 
-            void accept_rates(uint32_t bitrate, double fps, uint32_t vbv) {
+            void accept_rates(uint32_t bitrate) {
                 if (!enabled)
                     return;
                 account_target(TraceClock::now());
                 target_bps = bitrate;
-                configured_fps = fps;
-                vbv_bits = vbv;
             }
 
             void stop_rates() {
@@ -109,8 +76,6 @@ namespace driscord::media::detail {
                     return;
                 account_target(TraceClock::now());
                 target_bps = 0;
-                configured_fps = 0;
-                vbv_bits = 0;
             }
 
             void output(const EncodedFrame& encoded) {
@@ -118,8 +83,6 @@ namespace driscord::media::detail {
                     return;
                 ++output_n;
                 output_bytes += encoded.data->size();
-                if (encoded.key)
-                    ++key_n;
             }
 
             void report(VideoCodec codec, bool native) {
@@ -129,36 +92,16 @@ namespace driscord::media::detail {
                 if (now - reported < kScreenTraceInterval)
                     return;
                 account_target(now);
-                const double seconds = std::chrono::duration<double>(now - reported).count();
+                const double seconds = utils::seconds(now - reported);
                 const double output_bits = static_cast<double>(output_bytes) * 8;
                 LOG_INFO() << "Screen trace NVENC codec=" << (codec == VideoCodec::Av1 ? "AV1" : "H264")
-                           << " native=" << native << " window_ms="
-                           << std::chrono::duration_cast<std::chrono::milliseconds>(now - reported).count()
-                           << " frame_n=" << frame.calls << " frame_avg_us=" << frame.average_us()
-                           << " frame_max_us=" << frame.max_us << " shared_nv12_n=" << shared_nv12.calls
-                           << " shared_nv12_avg_us=" << shared_nv12.average_us()
-                           << " shared_nv12_max_us=" << shared_nv12.max_us << " map_n=" << map.calls
-                           << " map_avg_us=" << map.average_us() << " map_max_us=" << map.max_us
-                           << " picture_n=" << picture.calls << " picture_avg_us=" << picture.average_us()
-                           << " picture_max_us=" << picture.max_us << " lock_n=" << lock.calls
-                           << " lock_avg_us=" << lock.average_us() << " lock_max_us=" << lock.max_us
-                           << " unmap_n=" << unmap.calls << " unmap_avg_us=" << unmap.average_us()
-                           << " unmap_max_us=" << unmap.max_us << " trusted_rc=" << trusted_rc
-                           << " output_n=" << output_n << " output_bytes=" << output_bytes << " key_n=" << key_n
-                           << " output_bps=" << output_bits / seconds << " target_bps=" << target_bps
+                           << " native=" << native << " seconds=" << seconds << " output_n=" << output_n
+                           << " output_bps=" << output_bits / seconds
                            << " target_avg_bps=" << target_budget_bits / seconds
-                           << " target_budget_bits=" << target_budget_bits
-                           << " rate_ratio=" << (target_budget_bits > 0 ? output_bits / target_budget_bits : 0)
-                           << " configured_fps=" << configured_fps << " vbv_bits=" << vbv_bits;
+                           << " rate_ratio=" << (target_budget_bits > 0 ? output_bits / target_budget_bits : 0);
                 reported = now;
                 target_budget_bits = 0;
-                output_n = output_bytes = key_n = 0;
-                frame = {};
-                shared_nv12 = {};
-                map = {};
-                picture = {};
-                lock = {};
-                unmap = {};
+                output_n = output_bytes = 0;
             }
         };
 
@@ -485,7 +428,7 @@ namespace driscord::media::detail {
                 buffer.output = output.bitstreamBuffer;
             }
             frame_index_ = 0;
-            trace_.accept_rates(open_params.bitrate, open_params.fps, config_.rcParams.vbvBufferSize);
+            trace_.accept_rates(open_params.bitrate);
             return {};
         }
 
@@ -497,19 +440,17 @@ namespace driscord::media::detail {
             const auto status = session_.functions().nvEncReconfigureEncoder(session_.handle(), &reconfigure);
             if (status != NV_ENC_SUCCESS)
                 return std::unexpected(driver_error("nvEncReconfigureEncoder", status));
-            trace_.accept_rates(bitrate, fps, config_.rcParams.vbvBufferSize);
+            trace_.accept_rates(bitrate);
             return RateChange::Applied;
         }
 
         std::expected<EncodedFrame, EncoderFault>
         NvencBackend::encode(const webrtc::VideoFrameBuffer& buffer, uint32_t rtp_timestamp, bool key) {
-            const auto started = trace_.start();
             const NvencSession::Current current(session_);
             if (!current.entered())
                 return std::unexpected(driver_error("cuCtxPushCurrent", NV_ENC_ERR_GENERIC));
             if (native_) {
                 auto encoded = encode_native(buffer, rtp_timestamp, key);
-                trace_.record(trace_.frame, started);
                 if (encoded)
                     trace_.output(*encoded);
                 trace_.report(codec_, native_);
@@ -519,7 +460,6 @@ namespace driscord::media::detail {
             if (!i420)
                 return std::unexpected(driver_error("Not an I420 frame", NV_ENC_ERR_INVALID_PARAM));
             auto encoded = encode_i420(*i420, rtp_timestamp, key);
-            trace_.record(trace_.frame, started);
             if (encoded)
                 trace_.output(*encoded);
             trace_.report(codec_, native_);
@@ -574,9 +514,7 @@ namespace driscord::media::detail {
                     return std::unexpected(released.error());
                 shared_pool_revision_ = native->pool_revision();
             }
-            const auto shared_started = trace_.start();
             auto shared = native->shared_nv12();
-            trace_.record(trace_.shared_nv12, shared_started);
             if (!shared)
                 return std::unexpected(
                     driver_error("Shared BGRA to NV12 video processor", nvenc_status(shared.error(), d3d_)));
@@ -684,22 +622,15 @@ namespace driscord::media::detail {
             NV_ENC_MAP_INPUT_RESOURCE mapping{};
             mapping.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
             mapping.registeredResource = resource;
-            const auto started = trace_.start();
             const auto status = f.nvEncMapInputResource(session_.handle(), &mapping);
-            trace_.record(trace_.map, started);
             if (status != NV_ENC_SUCCESS)
                 return std::unexpected(driver_error("nvEncMapInputResource", status));
             struct Mapped {
                 const NV_ENCODE_API_FUNCTION_LIST& functions;
                 void* session;
                 NV_ENC_INPUT_PTR input;
-                NvencTrace& trace;
-                ~Mapped() {
-                    const auto started = trace.start();
-                    functions.nvEncUnmapInputResource(session, input);
-                    trace.record(trace.unmap, started);
-                }
-            } mapped{f, session_.handle(), mapping.mappedResource, trace_};
+                ~Mapped() { functions.nvEncUnmapInputResource(session, input); }
+            } mapped{f, session_.handle(), mapping.mappedResource};
             return submit(mapping.mappedResource, mapping.mappedBufferFmt, pitch, rtp_timestamp, force_key);
         }
 
@@ -723,17 +654,13 @@ namespace driscord::media::detail {
             picture.frameIdx = frame_index_++;
             if (force_key)
                 picture.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
-            const auto picture_started = trace_.start();
             auto status = f.nvEncEncodePicture(session_.handle(), &picture);
-            trace_.record(trace_.picture, picture_started);
             if (status != NV_ENC_SUCCESS)
                 return std::unexpected(driver_error("nvEncEncodePicture", status));
             NV_ENC_LOCK_BITSTREAM output{};
             output.version = NV_ENC_LOCK_BITSTREAM_VER;
             output.outputBitstream = buffer.output;
-            const auto lock_started = trace_.start();
             status = f.nvEncLockBitstream(session_.handle(), &output);
-            trace_.record(trace_.lock, lock_started);
             if (status != NV_ENC_SUCCESS)
                 return std::unexpected(driver_error("nvEncLockBitstream", status));
             const auto* bytes = static_cast<const uint8_t*>(output.bitstreamBufferPtr);

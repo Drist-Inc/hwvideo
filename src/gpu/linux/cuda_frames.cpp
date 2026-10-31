@@ -1,5 +1,5 @@
-#include "media/video/gpu/cuda_frames_linux.hpp"
-#include "media/video/gpu/ffmpeg_frames_linux.hpp"
+#include "media/video/gpu/linux/cuda_frames.hpp"
+#include "media/video/gpu/linux/ffmpeg_frames.hpp"
 
 #include "api/make_ref_counted.h"
 #include "libyuv/convert.h"
@@ -69,7 +69,9 @@ namespace driscord::media::detail {
             return std::unexpected("CUDA primary context cannot be made current");
         pool->slots_.reserve(slots);
         for (size_t index = 0; index < slots; ++index) {
-            CudaNv12Slot slot{.index = index};
+            CudaNv12Slot slot{
+                .index = index,
+            };
             if (cu.cuMemAllocPitch(&slot.nv12,
                                    &slot.pitch,
                                    static_cast<size_t>(width),
@@ -220,16 +222,18 @@ namespace driscord::media::detail {
         const CUdeviceptr luma = slot_->nv12 + static_cast<size_t>(crop.y) * pitch + static_cast<size_t>(crop.x);
         const CUdeviceptr chroma = slot_->nv12 + pitch * static_cast<size_t>(pool_->height()) +
                                    static_cast<size_t>(crop.y / 2) * pitch + static_cast<size_t>(crop.x);
-        return {.frame = std::make_shared<CudaFrame>(pool_->driver_,
-                                                     pool_->context(),
-                                                     std::array<CudaPlane, 2>{{{luma, pitch}, {chroma, pitch}}},
-                                                     slot_),
-                .width = crop.width,
-                .height = crop.height,
-                .encoded_width = crop.width,
-                .encoded_height = crop.height,
-                .timestamp_us = timestamp_us,
-                .color = VideoColor::Bt709Limited};
+        return {
+            .frame = std::make_shared<CudaFrame>(pool_->driver_,
+                                                 pool_->context(),
+                                                 std::array<CudaPlane, 2>{{{luma, pitch}, {chroma, pitch}}},
+                                                 slot_),
+            .width = crop.width,
+            .height = crop.height,
+            .encoded_width = crop.width,
+            .encoded_height = crop.height,
+            .timestamp_us = timestamp_us,
+            .color = VideoColor::Bt709Limited,
+        };
     }
 
     webrtc::scoped_refptr<webrtc::NV12BufferInterface> CudaFrameBuffer::mapped_nv12() {

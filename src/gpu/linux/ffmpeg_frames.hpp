@@ -48,10 +48,7 @@ namespace driscord::media::detail {
 
     class VaapiFrame final : public GpuFrame {
     public:
-        VaapiFrame(std::shared_ptr<const FfmpegApi> api,
-                   std::shared_ptr<FrameLeases> leases,
-                   AVFrame* source,
-                   AVFrame* drm);
+        VaapiFrame(std::shared_ptr<const FfmpegApi> api, AVFrame* source, AVFrame* drm);
         ~VaapiFrame() override;
 
         [[nodiscard]] std::optional<DecodedVideoFrameView> read_back(const GpuVideoFrameView& view) const override;
@@ -60,7 +57,6 @@ namespace driscord::media::detail {
 
     private:
         const std::shared_ptr<const FfmpegApi> api_;
-        const std::shared_ptr<FrameLeases> leases_;
         AVFrame* source_;
         AVFrame* drm_;
         DmaBufIdentity identity_{};
@@ -103,10 +99,8 @@ namespace driscord::media::detail {
         const std::shared_ptr<const void> owner_;
     };
 
-    [[nodiscard]] std::shared_ptr<const CudaFrame> nvdec_frame(std::shared_ptr<const FfmpegApi> api,
-                                                               std::shared_ptr<const CudaDriver> driver,
-                                                               std::shared_ptr<FrameLeases> leases,
-                                                               AVFrame* source);
+    [[nodiscard]] std::shared_ptr<const CudaFrame>
+    nvdec_frame(std::shared_ptr<const FfmpegApi> api, std::shared_ptr<const CudaDriver> driver, AVFrame* source);
 
     [[nodiscard]] std::unique_ptr<FfmpegFrames> create_vaapi_frames(std::shared_ptr<const FfmpegApi> api,
                                                                     std::string node);

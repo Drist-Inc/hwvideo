@@ -1,4 +1,4 @@
-#include "media/video/codecs/hardware_adapter_win.hpp"
+#include "media/video/codecs/windows/hardware_adapter.hpp"
 
 #include "rtc_base/logging.h"
 

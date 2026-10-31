@@ -1,12 +1,13 @@
-#include "media/video/gpu/d3d11_shared_frames_win.hpp"
+#include "media/video/gpu/windows/d3d11_shared_frames.hpp"
 
 #include "media/media_config.hpp"
 #include "media/video/codecs/ffmpeg_decoder.hpp"
 #include "media/video/codecs/hardware_encoding.hpp"
-#include "media/video/gpu/d3d11_device_win.hpp"
-#include "media/video/gpu/d3d11_frame_buffer_win.hpp"
 #include "media/video/gpu/frame_reader.hpp"
+#include "media/video/gpu/windows/d3d11_device.hpp"
+#include "media/video/gpu/windows/d3d11_frame_buffer.hpp"
 #include "utils/log.hpp"
+#include "utils/metrics.hpp"
 
 extern "C" {
 #include <libavutil/hwcontext_d3d11va.h>
@@ -37,44 +38,18 @@ namespace driscord::media::detail {
         constexpr GUID kH264FilmGrain{0x1b81be69, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
         constexpr UINT kSharedMisc = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
 
-        using TraceClock = std::chrono::steady_clock;
+        using TraceClock = utils::MetricsClock;
 
         bool screen_trace_enabled() {
             wchar_t value[2]{};
             return GetEnvironmentVariableW(L"DRISCORD_SCREEN_TRACE", value, 2) == 1 && value[0] == L'1';
         }
 
-        struct CpuTiming {
-            uint64_t calls = 0;
-            int64_t total_us = 0;
-            int64_t max_us = 0;
-
-            void add(TraceClock::duration elapsed) {
-                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
-                ++calls;
-                total_us += us;
-                max_us = std::max(max_us, us);
-            }
-
-            int64_t average_us() const { return calls ? total_us / static_cast<int64_t>(calls) : 0; }
-        };
-
         struct PreviewTrace {
             const bool enabled = screen_trace_enabled();
             TraceClock::time_point reported = enabled ? TraceClock::now() : TraceClock::time_point{};
-            CpuTiming acquire;
-            CpuTiming flush;
             uint64_t acquire_misses = 0;
-            uint64_t pending_readers = 0;
             size_t pending_readers_peak = 0;
-            size_t leased_peak = 0;
-
-            TraceClock::time_point start() const { return enabled ? TraceClock::now() : TraceClock::time_point{}; }
-
-            void record(CpuTiming& timing, TraceClock::time_point started) {
-                if (enabled)
-                    timing.add(TraceClock::now() - started);
-            }
 
             void report(UINT bind) {
                 if (!enabled)
@@ -85,18 +60,11 @@ namespace driscord::media::detail {
                 LOG_INFO() << "Screen trace preview thread=" << GetCurrentThreadId() << " bind=" << bind
                            << " window_ms="
                            << std::chrono::duration_cast<std::chrono::milliseconds>(now - reported).count()
-                           << " acquire_n=" << acquire.calls << " acquire_avg_us=" << acquire.average_us()
-                           << " acquire_max_us=" << acquire.max_us << " acquire_miss=" << acquire_misses
-                           << " leased_peak=" << leased_peak << " reader_fence_pending=" << pending_readers
-                           << " reader_fence_pending_peak=" << pending_readers_peak << " flush_n=" << flush.calls
-                           << " flush_avg_us=" << flush.average_us() << " flush_max_us=" << flush.max_us;
+                           << " acquire_miss=" << acquire_misses
+                           << " reader_fence_pending_peak=" << pending_readers_peak;
                 reported = now;
-                acquire = {};
-                flush = {};
                 acquire_misses = 0;
-                pending_readers = 0;
                 pending_readers_peak = 0;
-                leased_peak = 0;
             }
         };
 
@@ -162,7 +130,6 @@ namespace driscord::media::detail {
         void mark_read(size_t slot, const std::shared_ptr<ReaderFence>& reader, uint64_t value);
         [[nodiscard]] std::optional<DecodedVideoFrameView> read_back(const D3d11Frame& frame,
                                                                      const GpuVideoFrameView& view);
-        [[nodiscard]] size_t take_leased_peak();
 
     private:
         enum class SlotState
@@ -208,8 +175,6 @@ namespace driscord::media::detail {
         std::mutex slots_mutex_;
         std::vector<Slot> slots_;
         std::vector<Opened<ID3D11Fence>> decoded_fences_;
-        size_t leased_ = 0;
-        size_t leased_peak_ = 0;
     };
 
     namespace {
@@ -394,7 +359,6 @@ namespace driscord::media::detail {
                 ++pending;
         }
         if (trace.enabled) {
-            trace.pending_readers += pending;
             trace.pending_readers_peak = std::max(trace.pending_readers_peak, pending);
         }
         return pending == 0;
@@ -402,7 +366,6 @@ namespace driscord::media::detail {
 
     std::optional<D3d11SharedFrames::Target> D3d11SharedFrames::acquire(int width, int height) {
         auto& trace = preview_trace();
-        const auto started = trace.start();
         const int texture_width = even(width);
         const int texture_height = even(height);
         size_t index = 0;
@@ -414,7 +377,6 @@ namespace driscord::media::detail {
             if (!chosen) {
                 if (trace.enabled)
                     ++trace.acquire_misses;
-                trace.record(trace.acquire, started);
                 return std::nullopt;
             }
             index = *chosen;
@@ -423,19 +385,14 @@ namespace driscord::media::detail {
             marks = std::exchange(slot.marks, {});
             if (slot.width != texture_width || slot.height != texture_height)
                 stale = std::exchange(slot.opened, {});
-            leased_peak_ = std::max(leased_peak_, ++leased_);
-            if (trace.enabled)
-                trace.leased_peak = std::max(trace.leased_peak, leased_);
         }
         marks.clear();
         std::scoped_lock device(device_lock_);
         auto& slot = slots_[index];
         if (!prepare(slot, texture_width, texture_height)) {
             release(index);
-            trace.record(trace.acquire, started);
             return std::nullopt;
         }
-        trace.record(trace.acquire, started);
         return Target{index, slot.texture.Get()};
     }
 
@@ -443,10 +400,7 @@ namespace driscord::media::detail {
         std::scoped_lock device(device_lock_);
         auto& slot = slots_[target.slot];
         context_->Signal(fence_.Get(), ++fence_value_);
-        auto& trace = preview_trace();
-        const auto started = trace.start();
         context_->Flush();
-        trace.record(trace.flush, started);
         slot.written = fence_value_;
         return std::make_shared<D3d11Frame>(shared_from_this(), target.slot, slot.texture, slot.handle, fence_value_);
     }
@@ -465,7 +419,6 @@ namespace driscord::media::detail {
     void D3d11SharedFrames::release(size_t slot) {
         std::scoped_lock lock(slots_mutex_);
         slots_[slot].state = SlotState::Free;
-        --leased_;
     }
 
     std::optional<OpenedRead> D3d11SharedFrames::open(const D3d11Frame& frame,
@@ -566,11 +519,6 @@ namespace driscord::media::detail {
         };
     }
 
-    size_t D3d11SharedFrames::take_leased_peak() {
-        std::scoped_lock lock(slots_mutex_);
-        return std::exchange(leased_peak_, leased_);
-    }
-
     namespace {
         class D3d11DecodeFrames final : public FfmpegFrames {
         public:
@@ -579,7 +527,6 @@ namespace driscord::media::detail {
             [[nodiscard]] AVBufferRef* device(const FfmpegApi& api) override;
             [[nodiscard]] AVPixelFormat format() const override;
             [[nodiscard]] std::shared_ptr<const GpuFrame> take(const AVFrame& frame) override;
-            [[nodiscard]] size_t take_leased_peak() override;
 
         private:
             const std::shared_ptr<D3d11SharedFrames> shared_;
@@ -617,7 +564,6 @@ namespace driscord::media::detail {
             return decoded;
         }
 
-        size_t D3d11DecodeFrames::take_leased_peak() { return shared_->take_leased_peak(); }
     } // namespace
 
     std::unique_ptr<FfmpegFrames> create_decode_frames(std::shared_ptr<const FfmpegApi>, int64_t render_adapter) {

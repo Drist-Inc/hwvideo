@@ -5,10 +5,8 @@
 
 #include "api/video_codecs/video_decoder.h"
 
-#include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 
 namespace driscord::media::detail {
 
@@ -21,19 +19,6 @@ namespace driscord::media::detail {
         [[nodiscard]] virtual AVBufferRef* device(const FfmpegApi& api) = 0;
         [[nodiscard]] virtual AVPixelFormat format() const = 0;
         [[nodiscard]] virtual std::shared_ptr<const GpuFrame> take(const AVFrame& frame) = 0;
-        [[nodiscard]] virtual size_t take_leased_peak() = 0;
-    };
-
-    class FrameLeases {
-    public:
-        void acquire();
-        void release();
-        [[nodiscard]] size_t take_peak();
-
-    private:
-        std::mutex mutex_;
-        size_t live_ = 0;
-        size_t peak_ = 0;
     };
 
     [[nodiscard]] const AVCodec* find_hardware_decoder(const FfmpegApi& api, VideoCodec codec, AVPixelFormat format);
