@@ -334,6 +334,7 @@ namespace driscord::media::detail {
         if (slot.handle)
             CloseHandle(std::exchange(slot.handle, nullptr));
         slot.texture.Reset();
+        slot.opened.clear();
         slot.width = 0;
         slot.height = 0;
         auto texture = create_nv12_texture(*device_.Get(), width, height, D3D11_USAGE_DEFAULT, bind_, 0, kSharedMisc);

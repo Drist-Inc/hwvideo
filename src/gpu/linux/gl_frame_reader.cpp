@@ -737,7 +737,9 @@ namespace driscord::media {
     int64_t gl_render_adapter(void* egl_display, GpuFrameReader::GlProc gl_proc) {
         if (!gl_proc)
             return 0;
-        const auto node = egl_display ? egl_render_node(egl_display, gl_proc) : glx_render_node(gl_proc);
+        auto node = egl_display ? egl_render_node(egl_display, gl_proc) : std::nullopt;
+        if (!node)
+            node = glx_render_node(gl_proc);
         LOG_INFO() << "GL render node: " << (node ? node->string() : "none");
         return node ? detail::device_number(*node) : 0;
     }

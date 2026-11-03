@@ -1,4 +1,5 @@
 #include "media/video/codecs/ffmpeg_decoder.hpp"
+#include "media/media_config.hpp"
 #include "media/video/sinks.hpp"
 
 #include "api/make_ref_counted.h"
@@ -219,6 +220,18 @@ namespace driscord::media::detail {
                 return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
             if (state_ == State::AwaitingKeyframe && !image.IsKey())
                 return WEBRTC_VIDEO_CODEC_ERROR;
+            if (codec_ == VideoCodec::Av1 && image.IsKey() && context_->width > 0 && image._encodedWidth > 0 &&
+                image._encodedHeight > 0 &&
+                (image._encodedWidth != static_cast<uint32_t>(context_->width) ||
+                 image._encodedHeight != static_cast<uint32_t>(context_->height))) {
+                // FFmpeg 7.1 keeps AV1 hardware surfaces at the previous sequence size.
+                LOG_INFO() << frames_->name() << " av1 resolution changed: " << context_->width << "x"
+                           << context_->height << " -> " << image._encodedWidth << "x" << image._encodedHeight;
+                Settings settings;
+                settings.set_codec_type(webrtc::kVideoCodecAV1);
+                if (!Configure(settings))
+                    return fail("resolution change", AVERROR(EIO));
+            }
             state_ = State::Decoding;
             const auto started = Clock::now();
             const auto pts = ++next_pts_;
