@@ -106,6 +106,29 @@ namespace driscord::media::detail {
         ++*operations_;
         return std::shared_ptr<void>(nullptr, [pending = operations_](void*) { --*pending; });
     }
+    std::shared_ptr<void> HardwareEncoding::backend_lifetime(uint64_t backend_id) {
+        ++*backends_;
+        return std::shared_ptr<void>(
+            nullptr,
+            [active = backends_, backend_id, hardware_owner = static_cast<const void*>(this)](void*) {
+                --*active;
+                LOG_INFO() << "Hardware encoder backend released id=" << backend_id
+                           << " hardware_owner=" << hardware_owner << " active_backend_objects=" << active->load();
+            });
+    }
+    std::shared_ptr<void> HardwareEncoding::pending_cleanup() {
+        ++*cleanup_;
+        return std::shared_ptr<void>(nullptr,
+                                     [pending = cleanup_, hardware_owner = static_cast<const void*>(this)](void*) {
+                                         --*pending;
+                                         LOG_INFO()
+                                             << "Hardware encoder cleanup resources hardware_owner=" << hardware_owner
+                                             << " pending_cleanup=" << pending->load();
+                                     });
+    }
+    EncoderResources HardwareEncoding::resources() const {
+        return {backends_->load(), operations_->load(), cleanup_->load()};
+    }
     bool HardwareEncoding::retry(Clock::time_point now) {
         std::scoped_lock lock(mutex_);
         if (encoder_ == "software" || now < retry_at_ || operations_->load() != 0)

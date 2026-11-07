@@ -1,4 +1,5 @@
 #include "media/video/codecs/ffmpeg_api.hpp"
+#include "utils/log.hpp"
 
 #include <bit>
 #include <mutex>
@@ -75,6 +76,12 @@ namespace driscord::media::detail {
         if ((api->avcodec_version() >> 16) != LIBAVCODEC_VERSION_MAJOR ||
             (api->avutil_version() >> 16) != LIBAVUTIL_VERSION_MAJOR)
             return nullptr;
+        const auto version = [](unsigned value) {
+            return std::to_string(value >> 16) + "." + std::to_string((value >> 8) & 255) + "." +
+                   std::to_string(value & 255);
+        };
+        LOG_INFO() << "FFmpeg loaded avcodec_version=" << version(api->avcodec_version())
+                   << " avutil_version=" << version(api->avutil_version());
         cached = api;
         return api;
     }

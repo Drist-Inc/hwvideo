@@ -23,31 +23,112 @@
 
 namespace driscord::media::detail {
     namespace {
+        using Clock = utils::MetricsClock;
+
+        double milliseconds(Clock::duration elapsed) {
+            return std::chrono::duration<double, std::milli>(elapsed).count();
+        }
+
         std::atomic<uint64_t> next_backend_id{0};
 
+        struct CleanupTiming {
+            enum class Phase
+            {
+                Operating,
+                Cleaning,
+                Finished
+            };
+            explicit CleanupTiming(const void* owner)
+                : hardware_owner(owner) {}
+            const void* hardware_owner;
+            std::mutex mutex;
+            std::optional<Clock::time_point> retired_at;
+            std::shared_ptr<void> pending;
+            Phase phase = Phase::Operating;
+            const char* operation = "unknown";
+            Clock::time_point previous_sample_at{};
+        };
+
+        void observe_cleanup(std::weak_ptr<CleanupTiming> weak, uint64_t backend_id) {
+            static utils::DelayedWorker observer;
+            observer.schedule_after(std::chrono::seconds(10), [weak, backend_id] {
+                auto timing = weak.lock();
+                if (!timing)
+                    return;
+                double age_ms = 0;
+                bool cleaning = false;
+                double interval_ms = 0;
+                const char* operation = nullptr;
+                {
+                    std::scoped_lock lock(timing->mutex);
+                    if (timing->phase == CleanupTiming::Phase::Finished || !timing->retired_at)
+                        return;
+                    const auto now = Clock::now();
+                    age_ms = milliseconds(now - *timing->retired_at);
+                    interval_ms = milliseconds(now - timing->previous_sample_at);
+                    timing->previous_sample_at = now;
+                    operation = timing->operation;
+                    cleaning = timing->phase == CleanupTiming::Phase::Cleaning;
+                }
+                LOG_WARNING() << "Hardware encoder cleanup pending id=" << backend_id
+                              << " hardware_owner=" << timing->hardware_owner << " operation=" << operation
+                              << " phase=" << (cleaning ? "destruction" : "driver_operation")
+                              << " wait_after_timeout_ms=" << age_ms << " sample_interval_ms=" << interval_ms;
+                timing.reset();
+                observe_cleanup(weak, backend_id);
+            });
+        }
+
         struct BackendOperation {
-            BackendOperation(std::shared_ptr<void> guard, std::shared_ptr<EncoderBackend> backend, uint64_t id);
+            BackendOperation(std::shared_ptr<void> guard,
+                             std::shared_ptr<EncoderBackend> backend,
+                             uint64_t id,
+                             std::shared_ptr<CleanupTiming> timing);
             ~BackendOperation();
 
             std::shared_ptr<void> guard;
             std::shared_ptr<EncoderBackend> backend;
             uint64_t id;
+            std::shared_ptr<CleanupTiming> timing;
         };
 
         BackendOperation::BackendOperation(std::shared_ptr<void> guard,
                                            std::shared_ptr<EncoderBackend> backend,
-                                           uint64_t id)
+                                           uint64_t id,
+                                           std::shared_ptr<CleanupTiming> timing)
             : guard(std::move(guard))
             , backend(std::move(backend))
-            , id(id) {}
+            , id(id)
+            , timing(std::move(timing)) {}
 
         BackendOperation::~BackendOperation() {
             if (!backend)
                 return;
-            LOG_INFO() << "Hardware encoder cleanup started id=" << id;
+            const auto started = Clock::now();
+            double wait_ms = 0;
+            {
+                std::scoped_lock lock(timing->mutex);
+                if (timing->retired_at)
+                    wait_ms = std::max(0.0, milliseconds(started - *timing->retired_at));
+                timing->phase = CleanupTiming::Phase::Cleaning;
+            }
+            LOG_INFO() << "Hardware encoder cleanup started id=" << id << " hardware_owner=" << timing->hardware_owner
+                       << " wait_after_timeout_ms=" << wait_ms;
             // Keep the operation guard until driver destruction finishes, including a stalled close.
             backend.reset();
-            LOG_INFO() << "Hardware encoder cleanup finished id=" << id;
+            const auto finished = Clock::now();
+            std::optional<Clock::time_point> retired_at;
+            std::shared_ptr<void> pending;
+            {
+                std::scoped_lock lock(timing->mutex);
+                timing->phase = CleanupTiming::Phase::Finished;
+                retired_at = timing->retired_at;
+                pending = std::move(timing->pending);
+            }
+            pending.reset();
+            LOG_INFO() << "Hardware encoder cleanup finished id=" << id << " hardware_owner=" << timing->hardware_owner
+                       << " duration_ms=" << milliseconds(finished - started) << " total_after_timeout_ms="
+                       << (retired_at ? std::max(0.0, milliseconds(finished - *retired_at)) : 0);
         }
 
         EncoderColour colour_of(const std::optional<webrtc::ColorSpace>& space) {
@@ -82,7 +163,8 @@ namespace driscord::media::detail {
 
         class AsyncFrames final {
         public:
-            explicit AsyncFrames(webrtc::H264PacketizationMode mode);
+            AsyncFrames(webrtc::H264PacketizationMode mode, uint64_t backend_id, const void* hardware_owner);
+            [[nodiscard]] size_t pending();
 
             void set_callback(webrtc::EncodedImageCallback* callback);
             void expect(const webrtc::VideoFrame& frame, bool key, webrtc::VideoContentType content);
@@ -105,6 +187,9 @@ namespace driscord::media::detail {
             };
 
             const webrtc::H264PacketizationMode mode_;
+            const uint64_t backend_id_;
+            const void* hardware_owner_;
+            bool active_logged_ = false;
             std::mutex mutex_;
             webrtc::EncodedImageCallback* callback_ = nullptr;
             std::deque<Pending> pending_;
@@ -112,8 +197,15 @@ namespace driscord::media::detail {
             webrtc::H264BitstreamParser parser_;
         };
 
-        AsyncFrames::AsyncFrames(webrtc::H264PacketizationMode mode)
-            : mode_(mode) {}
+        AsyncFrames::AsyncFrames(webrtc::H264PacketizationMode mode, uint64_t backend_id, const void* hardware_owner)
+            : mode_(mode)
+            , backend_id_(backend_id)
+            , hardware_owner_(hardware_owner) {}
+
+        size_t AsyncFrames::pending() {
+            std::scoped_lock lock(mutex_);
+            return pending_.size();
+        }
 
         void AsyncFrames::set_callback(webrtc::EncodedImageCallback* callback) {
             std::scoped_lock lock(mutex_);
@@ -143,6 +235,7 @@ namespace driscord::media::detail {
             std::scoped_lock lock(mutex_);
             pending_.clear();
             fault_.reset();
+            active_logged_ = false;
         }
 
         std::optional<EncoderFault> AsyncFrames::take_fault() {
@@ -175,6 +268,11 @@ namespace driscord::media::detail {
                 if (!fault_)
                     fault_ = EncoderFault{"Encoder did not produce the requested keyframe", false};
                 return;
+            }
+            if (!active_logged_) {
+                active_logged_ = true;
+                LOG_INFO() << "Hardware encoder output id=" << backend_id_ << " hardware_owner=" << hardware_owner_
+                           << " path=hardware result=frame_encoded";
             }
             webrtc::EncodedImage encoded;
             encoded.SetEncodedData(std::move(frame->data));
@@ -220,14 +318,17 @@ namespace driscord::media::detail {
                 Encoding,
                 Failed
             };
-            int open(int width, int height);
+            int open(int width, int height, const char* reason);
+            std::shared_ptr<EncoderBackend> make_backend();
+            void log_resources(const char* reason);
+            void hardware_active();
             void attach_output();
             int fail(const EncoderFault& fault);
             int timed_out(const char* operation);
             void abandon(const char* operation);
-            void close();
+            void close(const char* reason);
             template<class Function>
-            auto run(utils::DeadlineWorker::Clock::duration deadline, Function function)
+            auto run(utils::DeadlineWorker::Clock::duration deadline, const char* operation, Function function)
                 -> std::expected<std::invoke_result_t<Function&, EncoderBackend&>, utils::Timeout>;
             std::optional<webrtc::CodecSpecificInfo>
             codec_info(webrtc::EncodedImage& image,
@@ -240,8 +341,9 @@ namespace driscord::media::detail {
             const std::shared_ptr<HardwareEncoding> hardware_;
             const EncoderBackendFactory make_;
             utils::DeadlineWorker worker_;
-            std::shared_ptr<EncoderBackend> backend_;
             uint64_t backend_id_ = ++next_backend_id;
+            std::shared_ptr<EncoderBackend> backend_;
+            std::shared_ptr<CleanupTiming> cleanup_timing_ = std::make_shared<CleanupTiming>(hardware_.get());
             std::string name_;
             const bool trusted_rate_control_;
             State state_{State::Closed};
@@ -257,6 +359,10 @@ namespace driscord::media::detail {
             std::unique_ptr<webrtc::ScalableVideoController> controller_;
             webrtc::H264BitstreamParser parser_;
             std::shared_ptr<AsyncFrames> async_;
+            std::optional<EncoderSettings> opened_settings_;
+            const char* open_reason_ = "initial_frame";
+            Clock::time_point last_resources_at_{};
+            bool active_logged_ = false;
         };
 
         HardwareEncoder::HardwareEncoder(const webrtc::SdpVideoFormat& format,
@@ -267,17 +373,50 @@ namespace driscord::media::detail {
             , h264_mode_(h264_packetization_mode(format).value_or(webrtc::H264PacketizationMode::SingleNalUnit))
             , hardware_(std::move(hardware))
             , make_(std::move(make))
-            , backend_(make_())
+            , backend_(make_backend())
             , name_(backend_->name())
             , trusted_rate_control_(backend_->trusted_rate_control()) {
             if (codec_type_ == VideoCodec::H264)
-                async_ = std::make_shared<AsyncFrames>(h264_mode_);
+                async_ = std::make_shared<AsyncFrames>(h264_mode_, backend_id_, hardware_.get());
             attach_output();
         }
         HardwareEncoder::~HardwareEncoder() {
-            close();
+            close("destroy");
             if (async_)
                 async_->set_callback(nullptr);
+        }
+
+        std::shared_ptr<EncoderBackend> HardwareEncoder::make_backend() {
+            auto backend = make_();
+            auto* pointer = backend.get();
+            return std::shared_ptr<EncoderBackend>(
+                pointer,
+                [backend = std::move(backend),
+                 lifetime = hardware_->backend_lifetime(backend_id_)](EncoderBackend*) mutable {
+                    backend.reset();
+                    lifetime.reset();
+                });
+        }
+
+        void HardwareEncoder::log_resources(const char* reason) {
+            const auto now = Clock::now();
+            const auto resources = hardware_->resources();
+            LOG_INFO() << "Hardware encoder resources id=" << backend_id_ << " hardware_owner=" << hardware_.get()
+                       << " encoder=" << name_ << " reason=" << reason
+                       << " active_backend_objects=" << resources.active_backends
+                       << " outstanding_operations=" << resources.outstanding_operations
+                       << " pending_cleanup=" << resources.pending_cleanup
+                       << " async_frames_pending=" << (async_ ? async_->pending() : 0) << " sample_interval_ms="
+                       << (last_resources_at_ == Clock::time_point{} ? 0 : milliseconds(now - last_resources_at_));
+            last_resources_at_ = now;
+        }
+
+        void HardwareEncoder::hardware_active() {
+            if (active_logged_)
+                return;
+            active_logged_ = true;
+            LOG_INFO() << "Hardware encoder output id=" << backend_id_ << " hardware_owner=" << hardware_.get()
+                       << " encoder=" << name_ << " path=hardware result=frame_encoded";
         }
 
         void HardwareEncoder::attach_output() {
@@ -291,54 +430,83 @@ namespace driscord::media::detail {
         }
 
         template<class Function>
-        auto HardwareEncoder::run(utils::DeadlineWorker::Clock::duration deadline, Function function)
+        auto
+        HardwareEncoder::run(utils::DeadlineWorker::Clock::duration deadline, const char* operation, Function function)
             -> std::expected<std::invoke_result_t<Function&, EncoderBackend&>, utils::Timeout> {
-            auto result = worker_.run(
-                deadline,
-                [owner = std::make_shared<BackendOperation>(hardware_->operation(), std::move(backend_), backend_id_),
-                 function = std::move(function)]() mutable {
-                    auto value = function(*owner->backend);
-                    return std::pair(std::move(owner), std::move(value));
-                });
+            auto timing = cleanup_timing_;
+            auto result = worker_.run(deadline,
+                                      [owner = std::make_shared<BackendOperation>(hardware_->operation(),
+                                                                                  std::move(backend_),
+                                                                                  backend_id_,
+                                                                                  timing),
+                                       function = std::move(function)]() mutable {
+                                          auto value = function(*owner->backend);
+                                          return std::pair(std::move(owner), std::move(value));
+                                      });
+            if (!result) {
+                bool pending = false;
+                {
+                    std::scoped_lock lock(timing->mutex);
+                    if (timing->phase != CleanupTiming::Phase::Finished) {
+                        timing->retired_at = Clock::now();
+                        timing->previous_sample_at = *timing->retired_at;
+                        timing->operation = operation;
+                        timing->pending = hardware_->pending_cleanup();
+                        pending = true;
+                    }
+                }
+                if (pending)
+                    observe_cleanup(timing, backend_id_);
+            }
+
             if (!result)
                 return std::unexpected(result.error());
             backend_ = std::move(result->first->backend);
             return std::move(result->second);
         }
 
-        void HardwareEncoder::close() {
+        void HardwareEncoder::close(const char* reason) {
             controller_.reset();
             if (async_)
                 async_->clear();
             if (state_ != State::Encoding)
                 return;
             state_ = State::Ready;
-            auto closed = run(kHardwareInitDeadline, [](EncoderBackend& backend) {
+            const auto started = Clock::now();
+            LOG_INFO() << "Hardware encoder close started id=" << backend_id_ << " hardware_owner=" << hardware_.get()
+                       << " encoder=" << name_ << " reason=" << reason;
+            auto closed = run(kHardwareInitDeadline, "close", [](EncoderBackend& backend) {
                 backend.close();
                 return true;
             });
+            LOG_INFO() << "Hardware encoder close finished id=" << backend_id_ << " hardware_owner=" << hardware_.get()
+                       << " encoder=" << name_ << " reason=" << reason << " result=" << (closed ? "ok" : "timeout")
+                       << " duration_ms=" << milliseconds(Clock::now() - started);
             if (!closed)
                 abandon("close timed out");
+            log_resources("close");
         }
 
         void HardwareEncoder::abandon(const char* operation) {
             hardware_->mark_broken(operation);
-            LOG_WARNING() << "Hardware encoder retired id=" << backend_id_ << " encoder=" << name_
-                          << " operation=" << operation << " size=" << width_ << "x" << height_ << " native=" << native_
-                          << "; cleanup waits for the driver";
-            backend_ = make_();
+            LOG_WARNING() << "Hardware encoder retired id=" << backend_id_ << " hardware_owner=" << hardware_.get()
+                          << " encoder=" << name_ << " operation=" << operation << " size=" << width_ << "x" << height_
+                          << " native=" << native_ << "; cleanup waits for the driver";
             backend_id_ = ++next_backend_id;
+            backend_ = make_backend();
+            cleanup_timing_ = std::make_shared<CleanupTiming>(hardware_.get());
+            log_resources("retired");
             if (async_) {
                 async_->set_callback(nullptr);
                 async_->clear();
-                async_ = std::make_shared<AsyncFrames>(h264_mode_);
+                async_ = std::make_shared<AsyncFrames>(h264_mode_, backend_id_, hardware_.get());
                 async_->set_callback(callback_);
                 attach_output();
             }
         }
 
         int32_t HardwareEncoder::Release() {
-            close();
+            close("release");
             state_ = State::Closed;
             return WEBRTC_VIDEO_CODEC_OK;
         }
@@ -346,34 +514,62 @@ namespace driscord::media::detail {
         int HardwareEncoder::fail(const EncoderFault& fault) {
             if (state_ != State::Failed)
                 RTC_LOG(LS_WARNING) << name_ << ": " << fault.message << "; falling back to software";
+            LOG_WARNING() << "Hardware encoder fallback_requested id=" << backend_id_
+                          << " hardware_owner=" << hardware_.get() << " encoder=" << name_
+                          << " reason=" << fault.message << " device_lost=" << fault.device_lost;
             hardware_->mark_broken(fault.message.c_str(), fault.device_lost);
-            close();
+            close("fault");
             state_ = State::Failed;
             return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
         }
 
         int HardwareEncoder::timed_out(const char* operation) {
             RTC_LOG(LS_WARNING) << name_ << ": " << operation << " timed out; falling back to software";
+            LOG_WARNING() << "Hardware encoder fallback_requested id=" << backend_id_
+                          << " hardware_owner=" << hardware_.get() << " encoder=" << name_ << " reason=" << operation
+                          << " result=timeout";
             abandon(operation);
             controller_.reset();
             state_ = State::Failed;
             return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
         }
 
-        int HardwareEncoder::open(int width, int height) {
-            close();
-            if (hardware_->broken())
+        int HardwareEncoder::open(int width, int height, const char* reason) {
+            const auto started = Clock::now();
+            const bool reopening = opened_settings_.has_value();
+            const auto old = opened_settings_.value_or(EncoderSettings{codec_type_, h264_main_, 0, 0, 0, 0, {}, false});
+            LOG_INFO() << "Hardware encoder " << (reopening ? "reopen" : "open") << " started id=" << backend_id_
+                       << " hardware_owner=" << hardware_.get() << " encoder=" << name_ << " reason=" << reason
+                       << " old_width=" << old.width << " old_height=" << old.height << " old_fps=" << old.fps
+                       << " old_bitrate_bps=" << old.bitrate << " width=" << width << " height=" << height
+                       << " fps=" << fps_ << " bitrate_bps=" << bitrate_ << " native=" << native_;
+            close(reason);
+            if (hardware_->broken()) {
+                LOG_WARNING() << "Hardware encoder open finished id=" << backend_id_
+                              << " hardware_owner=" << hardware_.get() << " reason=" << reason
+                              << " result=unavailable duration_ms=" << milliseconds(Clock::now() - started);
                 return fail({"hardware device unavailable", true});
+            }
             const EncoderSettings
                 settings{codec_type_, h264_main_, width, height, std::max(1U, bitrate_), fps_, colour_, native_};
-            auto opened =
-                run(kHardwareInitDeadline, [settings](EncoderBackend& backend) { return backend.open(settings); });
+            auto opened = run(kHardwareInitDeadline, "open", [settings](EncoderBackend& backend) {
+                return backend.open(settings);
+            });
+            LOG_INFO() << "Hardware encoder " << (reopening ? "reopen" : "open") << " finished id=" << backend_id_
+                       << " hardware_owner=" << hardware_.get() << " encoder=" << name_ << " reason=" << reason
+                       << " result=" << (!opened ? "timeout" : (*opened ? "ok" : "error"))
+                       << " duration_ms=" << milliseconds(Clock::now() - started)
+                       << " error=" << (opened && !*opened ? opened->error().message : "");
             if (!opened)
                 return timed_out("open");
             state_ = State::Encoding;
             if (!*opened)
                 return fail(opened->error());
             name_ = backend_->name();
+            opened_settings_ = settings;
+            active_logged_ = false;
+            open_reason_ = "frame_change";
+            log_resources(reopening ? "reopened" : "opened");
             width_ = width;
             height_ = height;
             sent_ = 0;
@@ -408,6 +604,7 @@ namespace driscord::media::detail {
             fps_ = codec_.maxFramerate;
             colour_ = {};
             native_ = false;
+            open_reason_ = "initial_frame";
             width_ = codec_.width;
             height_ = codec_.height;
             sent_ = 0;
@@ -428,7 +625,8 @@ namespace driscord::media::detail {
             uint32_t bitrate = rates.bitrate.get_sum_bps();
             if (!bitrate) {
                 bitrate_ = 0;
-                close();
+                close("pause");
+                open_reason_ = "resume";
                 sent_ = 0;
                 state_ = State::Paused;
                 return;
@@ -451,8 +649,19 @@ namespace driscord::media::detail {
             }
             if (bitrate_ == bitrate && fps_ == fps)
                 return;
-            auto changed = run(kHardwareFrameDeadline,
-                               [bitrate, fps](EncoderBackend& backend) { return backend.set_rates(bitrate, fps); });
+            const auto started = Clock::now();
+            LOG_INFO() << "Hardware encoder rates started id=" << backend_id_ << " hardware_owner=" << hardware_.get()
+                       << " encoder=" << name_ << " old_bitrate_bps=" << bitrate_ << " old_fps=" << fps_
+                       << " bitrate_bps=" << bitrate << " fps=" << fps;
+            auto changed = run(kHardwareFrameDeadline, "rate_change", [bitrate, fps](EncoderBackend& backend) {
+                return backend.set_rates(bitrate, fps);
+            });
+            LOG_INFO() << "Hardware encoder rates finished id=" << backend_id_ << " hardware_owner=" << hardware_.get()
+                       << " encoder=" << name_ << " result="
+                       << (!changed ? "timeout"
+                                    : (!*changed ? "error"
+                                                 : (**changed == RateChange::Applied ? "applied" : "needs_reopen")))
+                       << " duration_ms=" << milliseconds(Clock::now() - started);
             if (!changed) {
                 timed_out("rate change");
                 return;
@@ -465,9 +674,14 @@ namespace driscord::media::detail {
             fps_ = fps;
             switch (**changed) {
                 case RateChange::Applied:
+                    if (opened_settings_) {
+                        opened_settings_->bitrate = bitrate;
+                        opened_settings_->fps = fps;
+                    }
                     return;
                 case RateChange::NeedsReopen:
-                    close();
+                    close("rate_change");
+                    open_reason_ = "rate_change";
                     state_ = State::Ready;
                     return;
             }
@@ -500,6 +714,9 @@ namespace driscord::media::detail {
 
         int32_t HardwareEncoder::Encode(const webrtc::VideoFrame& frame,
                                         const std::vector<webrtc::VideoFrameType>* frame_types) {
+            if (last_resources_at_ == Clock::time_point{} ||
+                Clock::now() - last_resources_at_ >= std::chrono::seconds(10))
+                log_resources("interval");
             if (state_ == State::Failed)
                 return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
             if (state_ == State::Closed || !callback_)
@@ -515,9 +732,14 @@ namespace driscord::media::detail {
             const bool native = backend_->native_input(*buffer);
             if (state_ == State::Ready || frame.width() != width_ || frame.height() != height_ || colour != colour_ ||
                 native != native_) {
+                const char* reason = state_ == State::Ready
+                                         ? open_reason_
+                                         : (frame.width() != width_ || frame.height() != height_
+                                                ? "resize"
+                                                : (native != native_ ? "input_path_change" : "colour_change"));
                 colour_ = colour;
                 native_ = native;
-                const int result = open(frame.width(), frame.height());
+                const int result = open(frame.width(), frame.height(), reason);
                 if (result != WEBRTC_VIDEO_CODEC_OK)
                     return result;
             }
@@ -542,6 +764,7 @@ namespace driscord::media::detail {
                                    ? webrtc::VideoContentType::SCREENSHARE
                                    : webrtc::VideoContentType::UNSPECIFIED);
                 auto submitted = run(sent_ == 0 ? kHardwareInitDeadline : kHardwareFrameDeadline,
+                                     "encode",
                                      [buffer, timestamp = frame.rtp_timestamp(), force_key](EncoderBackend& backend) {
                                          return backend.encode(*buffer, timestamp, force_key);
                                      });
@@ -556,6 +779,7 @@ namespace driscord::media::detail {
             }
             // A session's first frame also pays for the driver's deferred setup.
             auto result = run(sent_ == 0 ? kHardwareInitDeadline : kHardwareFrameDeadline,
+                              "encode",
                               [buffer, timestamp = frame.rtp_timestamp(), force_key](EncoderBackend& backend) {
                                   return backend.encode(*buffer, timestamp, force_key);
                               });
@@ -566,6 +790,7 @@ namespace driscord::media::detail {
             if (!(*result)->data || !(*result)->data->size())
                 return fail({"Encoder returned an empty frame", false});
             ++sent_;
+            hardware_active();
             webrtc::EncodedImage encoded;
             encoded.SetEncodedData(std::move((*result)->data));
             encoded._encodedWidth = frame.width();

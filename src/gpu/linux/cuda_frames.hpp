@@ -2,6 +2,7 @@
 
 #include "media/types.hpp"
 #include "media/video/gpu/frame_geometry.hpp"
+#include "utils/metrics.hpp"
 
 #include "api/scoped_refptr.h"
 #include "api/video/i420_buffer.h"
@@ -41,6 +42,17 @@ namespace driscord::media::detail {
         CudaNv12Pool& operator=(const CudaNv12Pool&) = delete;
 
         [[nodiscard]] std::shared_ptr<const CudaNv12Slot> acquire();
+        struct Metrics {
+            uint64_t allocations = 0;
+            uint64_t no_free_slot = 0;
+            size_t live_buffers = 0;
+            size_t live_bytes_estimate = 0;
+            size_t peak_buffers = 0;
+            size_t peak_bytes_estimate = 0;
+            size_t occupied_slots = 0;
+            size_t peak_occupied_slots = 0;
+        };
+        [[nodiscard]] Metrics metrics();
 
         [[nodiscard]] const CudaDriver& driver() const;
         [[nodiscard]] CUcontext context() const;
@@ -53,6 +65,10 @@ namespace driscord::media::detail {
         friend class CudaFrameBuffer;
 
         CudaNv12Pool(std::shared_ptr<const CudaDriver> driver, int ordinal, int width, int height);
+
+        void log_metrics(bool final = false);
+        Metrics metrics_;
+        utils::MetricsClock::time_point metrics_reported_ = utils::MetricsClock::now();
 
         webrtc::scoped_refptr<webrtc::NV12BufferInterface> read_nv12(const CudaNv12Slot& slot, const TextureView& view);
         webrtc::scoped_refptr<webrtc::I420BufferInterface> to_i420(const webrtc::NV12BufferInterface& nv12);

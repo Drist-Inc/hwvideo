@@ -123,6 +123,7 @@ namespace driscord::media::detail {
         [[nodiscard]] std::shared_ptr<const GpuFrame> publish(const Target& target);
         [[nodiscard]] std::shared_ptr<const GpuFrame> write(ID3D11Texture2D& source, UINT slice, int width, int height);
         void release(size_t slot);
+        void log_metrics(bool final = false);
         [[nodiscard]] std::optional<OpenedRead> open(const D3d11Frame& frame,
                                                      ID3D11Device1& device,
                                                      ID3D11Device5& device5,
@@ -162,6 +163,21 @@ namespace driscord::media::detail {
         [[nodiscard]] std::optional<size_t> find_slot(int width, int height);
         [[nodiscard]] bool prepare(Slot& slot, int width, int height);
         [[nodiscard]] bool readers_ready(const std::vector<Mark>& marks);
+
+        const uint64_t metrics_id_ = next_reader_id();
+        TraceClock::time_point metrics_reported_ = TraceClock::now();
+        struct Metrics {
+            uint64_t allocations = 0;
+            uint64_t no_free_slot = 0;
+            size_t live_buffers = 0;
+            size_t live_bytes_estimate = 0;
+            size_t peak_buffers = 0;
+            size_t peak_bytes_estimate = 0;
+            size_t occupied_slots = 0;
+            size_t peak_occupied_slots = 0;
+            size_t slots_waiting_readers = 0;
+            size_t peak_slots_waiting_readers = 0;
+        } metrics_;
 
         const ComPtr<ID3D11Device> device_;
         const ComPtr<ID3D11DeviceContext4> context_;
@@ -280,6 +296,37 @@ namespace driscord::media::detail {
                 CloseHandle(slot.handle);
         }
         CloseHandle(fence_handle_);
+        slots_.clear();
+        metrics_.live_buffers = 0;
+        metrics_.live_bytes_estimate = 0;
+        metrics_.slots_waiting_readers = 0;
+        log_metrics(true);
+    }
+
+    void D3d11SharedFrames::log_metrics(bool final) {
+        const auto now = TraceClock::now();
+        Metrics snapshot;
+        TraceClock::time_point reported;
+        {
+            std::scoped_lock lock(slots_mutex_);
+            if (!final && now - metrics_reported_ < std::chrono::seconds(10))
+                return;
+            snapshot = metrics_;
+            reported = metrics_reported_;
+            metrics_reported_ = now;
+        }
+        LOG_INFO() << "D3D11 frame pool summary pool_id=" << metrics_id_ << " bind=" << bind_ << " final=" << final
+                   << " sample_interval_ms="
+                   << std::chrono::duration_cast<std::chrono::milliseconds>(now - reported).count()
+                   << " allocations=" << snapshot.allocations << " live_buffers=" << snapshot.live_buffers
+                   << " live_bytes_estimate=" << snapshot.live_bytes_estimate
+                   << " peak_buffers=" << snapshot.peak_buffers
+                   << " peak_bytes_estimate=" << snapshot.peak_bytes_estimate
+                   << " leased_slots=" << snapshot.occupied_slots
+                   << " peak_leased_slots=" << snapshot.peak_occupied_slots
+                   << " slots_waiting_readers_last_scan=" << snapshot.slots_waiting_readers
+                   << " peak_slots_waiting_readers=" << snapshot.peak_slots_waiting_readers
+                   << " no_free_slot=" << snapshot.no_free_slot;
     }
 
     std::shared_ptr<D3d11SharedFrames> D3d11SharedFrames::create(ComPtr<ID3D11Device> device, UINT bind) {
@@ -311,14 +358,21 @@ namespace driscord::media::detail {
     std::optional<size_t> D3d11SharedFrames::find_slot(int width, int height) {
         std::optional<size_t> same;
         std::optional<size_t> other;
+        size_t waiting_readers = 0;
         for (size_t index = 0; index < slots_.size(); ++index) {
             const auto& slot = slots_[index];
-            if (slot.state != SlotState::Free || !readers_ready(slot.marks))
+            if (slot.state != SlotState::Free)
                 continue;
+            if (!readers_ready(slot.marks)) {
+                ++waiting_readers;
+                continue;
+            }
             auto& best = slot.texture && slot.width == width && slot.height == height ? same : other;
             if (!best || slot.written < slots_[*best].written)
                 best = index;
         }
+        metrics_.slots_waiting_readers = waiting_readers;
+        metrics_.peak_slots_waiting_readers = std::max(metrics_.peak_slots_waiting_readers, waiting_readers);
         if (same || other)
             return same ? same : other;
         if (slots_.size() < kDecodedTextureRing) {
@@ -333,6 +387,13 @@ namespace driscord::media::detail {
             return true;
         if (slot.handle)
             CloseHandle(std::exchange(slot.handle, nullptr));
+        {
+            std::scoped_lock lock(slots_mutex_);
+            if (slot.texture) {
+                --metrics_.live_buffers;
+                metrics_.live_bytes_estimate -= static_cast<size_t>(slot.width) * slot.height * 3 / 2;
+            }
+        }
         slot.texture.Reset();
         slot.opened.clear();
         slot.width = 0;
@@ -347,6 +408,14 @@ namespace driscord::media::detail {
         slot.handle = handle;
         slot.width = width;
         slot.height = height;
+        {
+            std::scoped_lock lock(slots_mutex_);
+            ++metrics_.allocations;
+            ++metrics_.live_buffers;
+            metrics_.live_bytes_estimate += static_cast<size_t>(width) * height * 3 / 2;
+            metrics_.peak_buffers = std::max(metrics_.peak_buffers, metrics_.live_buffers);
+            metrics_.peak_bytes_estimate = std::max(metrics_.peak_bytes_estimate, metrics_.live_bytes_estimate);
+        }
         return true;
     }
 
@@ -376,6 +445,7 @@ namespace driscord::media::detail {
             std::scoped_lock lock(slots_mutex_);
             const auto chosen = find_slot(texture_width, texture_height);
             if (!chosen) {
+                ++metrics_.no_free_slot;
                 if (trace.enabled)
                     ++trace.acquire_misses;
                 return std::nullopt;
@@ -383,6 +453,8 @@ namespace driscord::media::detail {
             index = *chosen;
             auto& slot = slots_[index];
             slot.state = SlotState::Leased;
+            ++metrics_.occupied_slots;
+            metrics_.peak_occupied_slots = std::max(metrics_.peak_occupied_slots, metrics_.occupied_slots);
             marks = std::exchange(slot.marks, {});
             if (slot.width != texture_width || slot.height != texture_height)
                 stale = std::exchange(slot.opened, {});
@@ -408,18 +480,25 @@ namespace driscord::media::detail {
 
     std::shared_ptr<const GpuFrame>
     D3d11SharedFrames::write(ID3D11Texture2D& source, UINT slice, int width, int height) {
-        std::scoped_lock device(device_lock_);
-        const auto target = acquire(width, height);
-        if (!target)
-            return nullptr;
-        const D3D11_BOX box{0, 0, 0, static_cast<UINT>(even(width)), static_cast<UINT>(even(height)), 1};
-        context_->CopySubresourceRegion(target->texture, 0, 0, 0, 0, &source, slice, &box);
-        return publish(*target);
+        std::shared_ptr<const GpuFrame> result;
+        {
+            std::scoped_lock device(device_lock_);
+            if (const auto target = acquire(width, height)) {
+                const D3D11_BOX box{0, 0, 0, static_cast<UINT>(even(width)), static_cast<UINT>(even(height)), 1};
+                context_->CopySubresourceRegion(target->texture, 0, 0, 0, 0, &source, slice, &box);
+                result = publish(*target);
+            }
+        }
+        log_metrics();
+        return result;
     }
 
     void D3d11SharedFrames::release(size_t slot) {
-        std::scoped_lock lock(slots_mutex_);
-        slots_[slot].state = SlotState::Free;
+        {
+            std::scoped_lock lock(slots_mutex_);
+            slots_[slot].state = SlotState::Free;
+            --metrics_.occupied_slots;
+        }
     }
 
     std::optional<OpenedRead> D3d11SharedFrames::open(const D3d11Frame& frame,
@@ -627,6 +706,7 @@ namespace driscord::media::detail {
                 }
             }
         }
+        frames.log_metrics();
         preview_trace().report(D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
         return rendered;
     }

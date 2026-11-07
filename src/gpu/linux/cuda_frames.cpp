@@ -79,8 +79,16 @@ namespace driscord::media::detail {
                                    16) != CUDA_SUCCESS)
                 return std::unexpected("CUDA NV12 slot allocation failed");
             pool->slots_.push_back(slot);
+            ++pool->metrics_.allocations;
+            ++pool->metrics_.live_buffers;
+            pool->metrics_.live_bytes_estimate += slot.pitch * static_cast<size_t>(height) * 3 / 2;
+            pool->metrics_.peak_buffers = pool->metrics_.live_buffers;
+            pool->metrics_.peak_bytes_estimate = pool->metrics_.live_bytes_estimate;
         }
         pool->busy_ = std::make_unique<bool[]>(slots);
+        LOG_INFO() << "CUDA frame pool opened pool_id=" << pool->revision_ << " width=" << width << " height=" << height
+                   << " live_buffers=" << pool->metrics_.live_buffers
+                   << " live_bytes_estimate=" << pool->metrics_.live_bytes_estimate;
         return pool;
     }
 
@@ -91,22 +99,68 @@ namespace driscord::media::detail {
         {
             CudaContextScope scope(cu, context_);
             if (scope.pushed()) {
-                for (const auto& slot : slots_) cu.cuMemFree(slot.nv12);
+                for (const auto& slot : slots_) {
+                    if (cu.cuMemFree(slot.nv12) == CUDA_SUCCESS) {
+                        --metrics_.live_buffers;
+                        metrics_.live_bytes_estimate -= slot.pitch * static_cast<size_t>(height_) * 3 / 2;
+                    }
+                }
             }
         }
         cu.cuDevicePrimaryCtxRelease(device_);
+        log_metrics(true);
+    }
+
+    CudaNv12Pool::Metrics CudaNv12Pool::metrics() {
+        std::scoped_lock lock(mutex_);
+        return metrics_;
+    }
+
+    void CudaNv12Pool::log_metrics(bool final) {
+        const auto now = utils::MetricsClock::now();
+        Metrics snapshot;
+        utils::MetricsClock::time_point reported;
+        {
+            std::scoped_lock lock(mutex_);
+            if (!final && now - metrics_reported_ < std::chrono::seconds(10))
+                return;
+            snapshot = metrics_;
+            reported = metrics_reported_;
+            metrics_reported_ = now;
+        }
+        LOG_INFO() << "CUDA frame pool summary pool_id=" << revision_ << " final=" << final << " sample_interval_ms="
+                   << std::chrono::duration_cast<std::chrono::milliseconds>(now - reported).count()
+                   << " allocations=" << snapshot.allocations << " live_buffers=" << snapshot.live_buffers
+                   << " live_bytes_estimate=" << snapshot.live_bytes_estimate
+                   << " peak_buffers=" << snapshot.peak_buffers
+                   << " peak_bytes_estimate=" << snapshot.peak_bytes_estimate
+                   << " occupied_slots=" << snapshot.occupied_slots
+                   << " peak_occupied_slots=" << snapshot.peak_occupied_slots
+                   << " no_free_slot=" << snapshot.no_free_slot;
     }
 
     std::shared_ptr<const CudaNv12Slot> CudaNv12Pool::acquire() {
-        std::scoped_lock lock(mutex_);
+        std::unique_lock lock(mutex_);
         const auto index = next_free_slot(std::span<const bool>(busy_.get(), slots_.size()), cursor_);
-        if (!index)
+        if (!index) {
+            ++metrics_.no_free_slot;
+            lock.unlock();
+            log_metrics();
             return nullptr;
+        }
         busy_[*index] = true;
+        ++metrics_.occupied_slots;
+        metrics_.peak_occupied_slots = std::max(metrics_.peak_occupied_slots, metrics_.occupied_slots);
         cursor_ = (*index + 1) % slots_.size();
+        lock.unlock();
+        log_metrics();
         return {&slots_[*index], [pool = shared_from_this(), index = *index](const CudaNv12Slot*) {
-                    std::scoped_lock lock(pool->mutex_);
-                    pool->busy_[index] = false;
+                    {
+                        std::scoped_lock lock(pool->mutex_);
+                        pool->busy_[index] = false;
+                        --pool->metrics_.occupied_slots;
+                    }
+                    pool->log_metrics();
                 }};
     }
 

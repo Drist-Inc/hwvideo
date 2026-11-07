@@ -42,6 +42,12 @@ namespace driscord::media::detail {
         std::string name;
     };
 
+    struct EncoderResources {
+        unsigned active_backends = 0;
+        unsigned outstanding_operations = 0;
+        unsigned pending_cleanup = 0;
+    };
+
     class HardwareEncoding final {
     public:
         HardwareEncoding(NvencLoader load, bool software_h264, DecodeProbe decode_probe = {});
@@ -55,6 +61,9 @@ namespace driscord::media::detail {
         void new_call();
         void mark_broken(const char* reason, bool device_lost = true);
         [[nodiscard]] std::shared_ptr<void> operation();
+        [[nodiscard]] std::shared_ptr<void> backend_lifetime(uint64_t backend_id);
+        [[nodiscard]] std::shared_ptr<void> pending_cleanup();
+        [[nodiscard]] EncoderResources resources() const;
         bool retry(utils::MetricsClock::time_point now);
         [[nodiscard]] bool broken() const;
         [[nodiscard]] std::optional<HardwareDevice> device();
@@ -92,6 +101,8 @@ namespace driscord::media::detail {
         HardwareDevice found_;
         utils::MetricsClock::time_point retry_at_{};
         const std::shared_ptr<std::atomic<unsigned>> operations_ = std::make_shared<std::atomic<unsigned>>(0);
+        const std::shared_ptr<std::atomic<unsigned>> backends_ = std::make_shared<std::atomic<unsigned>>(0);
+        const std::shared_ptr<std::atomic<unsigned>> cleanup_ = std::make_shared<std::atomic<unsigned>>(0);
     };
 
 } // namespace driscord::media::detail
