@@ -60,6 +60,7 @@ namespace driscord::media::detail {
         encode(const webrtc::VideoFrameBuffer& buffer, uint32_t rtp_timestamp, bool key) = 0;
         virtual std::expected<RateChange, EncoderFault> set_rates(uint32_t bitrate, double fps) = 0;
         virtual void close() = 0;
+        virtual void release_resources();
         [[nodiscard]] virtual std::string name() const = 0;
         [[nodiscard]] virtual bool trusted_rate_control() const = 0;
     };

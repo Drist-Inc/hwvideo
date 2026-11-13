@@ -17,8 +17,9 @@ namespace driscord::media::detail {
 
         class VaapiBackend final : public EncoderBackend {
         public:
-            explicit VaapiBackend(std::string id);
+            VaapiBackend(std::string id, std::shared_ptr<const FfmpegApi> api);
             ~VaapiBackend() override;
+            void release_resources() override;
             bool native_input(const webrtc::VideoFrameBuffer& buffer) const override;
             bool deliver_later(EncodedOutput output) override;
             std::expected<void, EncoderFault> open(const EncoderSettings& settings) override;
@@ -45,15 +46,19 @@ namespace driscord::media::detail {
         };
         constexpr std::string_view kNodePrefix = "vaapi:/dev/dri/renderD";
 
-        VaapiBackend::VaapiBackend(std::string id)
+        VaapiBackend::VaapiBackend(std::string id, std::shared_ptr<const FfmpegApi> api)
             : id_(std::move(id))
             , name_(id_.starts_with(kNodePrefix)
                         ? "VA-API H.264 (" + std::filesystem::path(id_.substr(6)).filename().string() + ")"
-                        : id_) {}
-        VaapiBackend::~VaapiBackend() {
+                        : id_)
+            , api_(std::move(api)) {}
+        VaapiBackend::~VaapiBackend() { release_resources(); }
+        void VaapiBackend::release_resources() {
             close();
-            if (api_)
+            if (api_) {
+                api_->av_buffer_unref(&pool_);
                 api_->av_buffer_unref(&device_);
+            }
         }
         bool VaapiBackend::deliver_later(EncodedOutput) { return false; }
 
@@ -71,7 +76,6 @@ namespace driscord::media::detail {
             api_->av_frame_free(&mapped_);
             api_->av_frame_free(&hardware_);
             api_->avcodec_free_context(&context_);
-            api_->av_buffer_unref(&pool_);
         }
         std::expected<void, EncoderFault> VaapiBackend::open(const EncoderSettings& settings) {
             close();
@@ -90,17 +94,26 @@ namespace driscord::media::detail {
             if (!device_ &&
                 api_->av_hwdevice_ctx_create(&device_, AV_HWDEVICE_TYPE_VAAPI, node.c_str(), nullptr, 0) < 0)
                 return fault("Cannot open VA-API render device " + node);
-            pool_ = api_->av_hwframe_ctx_alloc(device_);
-            if (!pool_)
-                return fault("Cannot allocate VA-API frame pool");
-            auto* frames = reinterpret_cast<AVHWFramesContext*>(pool_->data);
-            frames->format = AV_PIX_FMT_VAAPI;
-            frames->sw_format = AV_PIX_FMT_NV12;
-            frames->width = settings.width;
-            frames->height = settings.height;
-            frames->initial_pool_size = 4;
-            if (api_->av_hwframe_ctx_init(pool_) < 0)
-                return fault("VA-API NV12 surfaces are unavailable");
+            if (pool_) {
+                const auto* frames = reinterpret_cast<const AVHWFramesContext*>(pool_->data);
+                if (frames->width != settings.width || frames->height != settings.height)
+                    api_->av_buffer_unref(&pool_);
+            }
+            if (!pool_) {
+                pool_ = api_->av_hwframe_ctx_alloc(device_);
+                if (!pool_)
+                    return fault("Cannot allocate VA-API frame pool");
+                auto* frames = reinterpret_cast<AVHWFramesContext*>(pool_->data);
+                frames->format = AV_PIX_FMT_VAAPI;
+                frames->sw_format = AV_PIX_FMT_NV12;
+                frames->width = settings.width;
+                frames->height = settings.height;
+                frames->initial_pool_size = 4;
+                if (api_->av_hwframe_ctx_init(pool_) < 0) {
+                    api_->av_buffer_unref(&pool_);
+                    return fault("VA-API NV12 surfaces are unavailable");
+                }
+            }
             context_ = api_->avcodec_alloc_context3(codec);
             if (!context_)
                 return fault("Cannot allocate VA-API encoder");
@@ -170,7 +183,11 @@ namespace driscord::media::detail {
         }
     } // namespace
     std::shared_ptr<EncoderBackend> create_platform_h264_backend(const std::string& id) {
-        return std::make_shared<VaapiBackend>(id);
+        return create_platform_h264_backend(id, nullptr);
+    }
+    std::shared_ptr<EncoderBackend> create_platform_h264_backend(const std::string& id,
+                                                                 std::shared_ptr<const FfmpegApi> api) {
+        return std::make_shared<VaapiBackend>(id, std::move(api));
     }
     std::vector<VideoEncoderInfo> platform_h264_encoders() {
         std::vector<VideoEncoderInfo> result;
@@ -181,7 +198,7 @@ namespace driscord::media::detail {
         for (const auto& entry : std::filesystem::directory_iterator("/dev/dri", error)) {
             if (!entry.path().filename().string().starts_with("renderD"))
                 continue;
-            VaapiBackend backend("vaapi:" + entry.path().string());
+            VaapiBackend backend("vaapi:" + entry.path().string(), api);
             if (backend.open({VideoCodec::H264, false, 128, 128, 1000000, 30, {}, false}))
                 result.push_back({"vaapi:" + entry.path().string(), backend.name()});
         }

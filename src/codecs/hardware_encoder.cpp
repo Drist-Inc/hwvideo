@@ -22,6 +22,8 @@
 #include <vector>
 
 namespace driscord::media::detail {
+    void EncoderBackend::release_resources() { close(); }
+
     namespace {
         using Clock = utils::MetricsClock;
 
@@ -326,7 +328,7 @@ namespace driscord::media::detail {
             int fail(const EncoderFault& fault);
             int timed_out(const char* operation);
             void abandon(const char* operation);
-            void close(const char* reason);
+            void close(const char* reason, bool reuse = false);
             template<class Function>
             auto run(utils::DeadlineWorker::Clock::duration deadline,
                      const char* operation,
@@ -476,18 +478,23 @@ namespace driscord::media::detail {
             return std::move(result->second);
         }
 
-        void HardwareEncoder::close(const char* reason) {
+        void HardwareEncoder::close(const char* reason, bool reuse) {
             controller_.reset();
             if (async_)
                 async_->clear();
-            if (state_ != State::Encoding)
+            if (state_ != State::Encoding && (reuse || !opened_settings_))
                 return;
             state_ = State::Ready;
+            if (!reuse)
+                opened_settings_.reset();
             const auto started = Clock::now();
             LOG_INFO() << "Hardware encoder close started id=" << backend_id_ << " hardware_owner=" << hardware_.get()
                        << " encoder=" << name_ << " reason=" << reason;
-            auto closed = run(kHardwareInitDeadline, "close", [](EncoderBackend& backend) {
-                backend.close();
+            auto closed = run(kHardwareInitDeadline, "close", [reuse](EncoderBackend& backend) {
+                if (reuse)
+                    backend.close();
+                else
+                    backend.release_resources();
                 return true;
             });
             LOG_INFO() << "Hardware encoder close finished id=" << backend_id_ << " hardware_owner=" << hardware_.get()
@@ -554,7 +561,7 @@ namespace driscord::media::detail {
                        << " old_width=" << old.width << " old_height=" << old.height << " old_fps=" << old.fps
                        << " old_bitrate_bps=" << old.bitrate << " width=" << width << " height=" << height
                        << " fps=" << fps_ << " bitrate_bps=" << bitrate_ << " native=" << native_;
-            close(reason);
+            close(reason, true);
             if (hardware_->broken()) {
                 LOG_WARNING() << "Hardware encoder open finished id=" << backend_id_
                               << " hardware_owner=" << hardware_.get() << " reason=" << reason
@@ -691,7 +698,7 @@ namespace driscord::media::detail {
                     }
                     return;
                 case RateChange::NeedsReopen:
-                    close("rate_change");
+                    close("rate_change", true);
                     open_reason_ = "rate_change";
                     state_ = State::Ready;
                     return;

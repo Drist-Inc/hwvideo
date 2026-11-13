@@ -80,6 +80,7 @@ namespace driscord::media::detail {
                 std::optional<webrtc::ColorSpace> colour;
             };
             static AVPixelFormat select_format(AVCodecContext* context, const AVPixelFormat* formats);
+            bool open_codec();
             bool prepare_pool(AVCodecContext& context);
             int32_t output(Clock::time_point started);
             int32_t fail(const char* operation, int status);
@@ -110,12 +111,22 @@ namespace driscord::media::detail {
             Release();
             if (settings.codec_type() != codec_type(codec_) && settings.codec_type() != webrtc::kVideoCodecGeneric)
                 return false;
+            return open_codec();
+        }
+
+        bool FfmpegDecoder::open_codec() {
+            api_->av_frame_free(&frame_);
+            api_->av_packet_free(&packet_);
+            api_->avcodec_free_context(&context_);
+            pending_.clear();
+            state_ = State::Unconfigured;
             const auto* codec = find_hardware_decoder(*api_, codec_, frames_->format());
             if (!codec) {
                 LOG_WARNING() << frames_->name() << " " << decoder_name(codec_) << ": no FFmpeg hardware decoder";
                 return false;
             }
-            device_ = frames_->device(*api_);
+            if (!device_)
+                device_ = frames_->device(*api_);
             context_ = device_ ? api_->avcodec_alloc_context3(codec) : nullptr;
             packet_ = api_->av_packet_alloc();
             frame_ = api_->av_frame_alloc();
@@ -227,9 +238,7 @@ namespace driscord::media::detail {
                 // FFmpeg 7.1 keeps AV1 hardware surfaces at the previous sequence size.
                 LOG_INFO() << frames_->name() << " av1 resolution changed: " << context_->width << "x"
                            << context_->height << " -> " << image._encodedWidth << "x" << image._encodedHeight;
-                Settings settings;
-                settings.set_codec_type(webrtc::kVideoCodecAV1);
-                if (!Configure(settings))
+                if (!open_codec())
                     return fail("resolution change", AVERROR(EIO));
             }
             state_ = State::Decoding;
