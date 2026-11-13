@@ -328,7 +328,10 @@ namespace driscord::media::detail {
             void abandon(const char* operation);
             void close(const char* reason);
             template<class Function>
-            auto run(utils::DeadlineWorker::Clock::duration deadline, const char* operation, Function function)
+            auto run(utils::DeadlineWorker::Clock::duration deadline,
+                     const char* operation,
+                     Function function,
+                     bool destroy_backend = false)
                 -> std::expected<std::invoke_result_t<Function&, EncoderBackend&>, utils::Timeout>;
             std::optional<webrtc::CodecSpecificInfo>
             codec_info(webrtc::EncodedImage& image,
@@ -384,6 +387,8 @@ namespace driscord::media::detail {
             close("destroy");
             if (async_)
                 async_->set_callback(nullptr);
+            if (!run(kHardwareInitDeadline, "destroy", [](EncoderBackend&) { return true; }, true))
+                LOG_WARNING() << "Hardware encoder destruction timed out id=" << backend_id_;
         }
 
         std::shared_ptr<EncoderBackend> HardwareEncoder::make_backend() {
@@ -430,8 +435,10 @@ namespace driscord::media::detail {
         }
 
         template<class Function>
-        auto
-        HardwareEncoder::run(utils::DeadlineWorker::Clock::duration deadline, const char* operation, Function function)
+        auto HardwareEncoder::run(utils::DeadlineWorker::Clock::duration deadline,
+                                  const char* operation,
+                                  Function function,
+                                  bool destroy_backend)
             -> std::expected<std::invoke_result_t<Function&, EncoderBackend&>, utils::Timeout> {
             auto timing = cleanup_timing_;
             auto result = worker_.run(deadline,
@@ -439,8 +446,11 @@ namespace driscord::media::detail {
                                                                                   std::move(backend_),
                                                                                   backend_id_,
                                                                                   timing),
-                                       function = std::move(function)]() mutable {
+                                       function = std::move(function),
+                                       destroy_backend]() mutable {
                                           auto value = function(*owner->backend);
+                                          if (destroy_backend)
+                                              owner.reset();
                                           return std::pair(std::move(owner), std::move(value));
                                       });
             if (!result) {
@@ -461,7 +471,8 @@ namespace driscord::media::detail {
 
             if (!result)
                 return std::unexpected(result.error());
-            backend_ = std::move(result->first->backend);
+            if (result->first)
+                backend_ = std::move(result->first->backend);
             return std::move(result->second);
         }
 

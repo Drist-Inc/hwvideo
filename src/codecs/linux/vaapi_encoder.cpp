@@ -50,7 +50,11 @@ namespace driscord::media::detail {
             , name_(id_.starts_with(kNodePrefix)
                         ? "VA-API H.264 (" + std::filesystem::path(id_.substr(6)).filename().string() + ")"
                         : id_) {}
-        VaapiBackend::~VaapiBackend() { close(); }
+        VaapiBackend::~VaapiBackend() {
+            close();
+            if (api_)
+                api_->av_buffer_unref(&device_);
+        }
         bool VaapiBackend::deliver_later(EncodedOutput) { return false; }
 
         bool VaapiBackend::native_input(const webrtc::VideoFrameBuffer&) const { return false; }
@@ -68,7 +72,6 @@ namespace driscord::media::detail {
             api_->av_frame_free(&hardware_);
             api_->avcodec_free_context(&context_);
             api_->av_buffer_unref(&pool_);
-            api_->av_buffer_unref(&device_);
         }
         std::expected<void, EncoderFault> VaapiBackend::open(const EncoderSettings& settings) {
             close();
@@ -83,7 +86,9 @@ namespace driscord::media::detail {
             const auto* codec = api_->avcodec_find_encoder_by_name("h264_vaapi");
             if (!codec)
                 return fault("FFmpeg has no VA-API H.264 encoder");
-            if (api_->av_hwdevice_ctx_create(&device_, AV_HWDEVICE_TYPE_VAAPI, node.c_str(), nullptr, 0) < 0)
+            // Keep the driver connection across rate changes to avoid repeated iHD initialization.
+            if (!device_ &&
+                api_->av_hwdevice_ctx_create(&device_, AV_HWDEVICE_TYPE_VAAPI, node.c_str(), nullptr, 0) < 0)
                 return fault("Cannot open VA-API render device " + node);
             pool_ = api_->av_hwframe_ctx_alloc(device_);
             if (!pool_)
