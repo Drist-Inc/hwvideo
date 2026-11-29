@@ -1,6 +1,7 @@
 #include "media/video/codecs/ffmpeg_api.hpp"
 #include "media/video/codecs/h264_bitstream.hpp"
 #include "media/video/codecs/platform_h264.hpp"
+#include "media/video/gpu/linux/ffmpeg_frames.hpp"
 
 #include "third_party/libyuv/include/libyuv/convert.h"
 
@@ -91,8 +92,9 @@ namespace driscord::media::detail {
             if (!codec)
                 return fault("FFmpeg has no VA-API H.264 encoder");
             // Keep the driver connection across rate changes to avoid repeated iHD initialization.
-            if (!device_ &&
-                api_->av_hwdevice_ctx_create(&device_, AV_HWDEVICE_TYPE_VAAPI, node.c_str(), nullptr, 0) < 0)
+            if (!device_)
+                device_ = create_vaapi_device(*api_, node);
+            if (!device_)
                 return fault("Cannot open VA-API render device " + node);
             if (pool_) {
                 const auto* frames = reinterpret_cast<const AVHWFramesContext*>(pool_->data);

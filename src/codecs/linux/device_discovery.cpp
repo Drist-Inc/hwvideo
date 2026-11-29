@@ -49,6 +49,6 @@ namespace driscord::media::detail {
                 return probe(load, encoder.id);
         }
 
-        return found;
+        return std::unexpected(found.error() + "; no usable VA-API H.264 encoder");
     }
 } // namespace driscord::media::detail

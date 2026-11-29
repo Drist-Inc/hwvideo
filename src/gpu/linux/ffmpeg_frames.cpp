@@ -170,8 +170,8 @@ namespace driscord::media::detail {
                 LOG_INFO() << "VA-API decoding unavailable: " << (path ? "libva.so.2 is missing" : "no render node");
                 return {};
             }
-            AVBufferRef* device = nullptr;
-            if (api.av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VAAPI, path->c_str(), nullptr, 0) < 0) {
+            auto* device = create_vaapi_device(api, path->string());
+            if (!device) {
                 LOG_INFO() << "VA-API decoding unavailable: cannot open " << path->string();
                 return {};
             }
@@ -244,12 +244,7 @@ namespace driscord::media::detail {
 
         const char* VaapiFrames::name() const { return "VAAPI"; }
 
-        AVBufferRef* VaapiFrames::device(const FfmpegApi& api) {
-            AVBufferRef* reference = nullptr;
-            if (api.av_hwdevice_ctx_create(&reference, AV_HWDEVICE_TYPE_VAAPI, node_.c_str(), nullptr, 0) < 0)
-                return nullptr;
-            return reference;
-        }
+        AVBufferRef* VaapiFrames::device(const FfmpegApi& api) { return create_vaapi_device(api, node_); }
 
         AVPixelFormat VaapiFrames::format() const { return AV_PIX_FMT_VAAPI; }
 
@@ -474,6 +469,25 @@ namespace driscord::media::detail {
         if (stat(node.c_str(), &status) != 0 || !S_ISCHR(status.st_mode))
             return 0;
         return static_cast<int64_t>(status.st_rdev);
+    }
+
+    AVBufferRef* create_vaapi_device(const FfmpegApi& api, const std::string& node, const std::filesystem::path& root) {
+        AVBufferRef* device = nullptr;
+        if (api.av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VAAPI, node.c_str(), nullptr, 0) >= 0)
+            return device;
+
+        // libva versions before Xe support look for xe_drv_video.so instead of iHD on this node.
+        std::error_code error;
+        const auto driver = root / "sys/class/drm" / std::filesystem::path(node).filename() / "device/driver";
+        if (std::getenv("LIBVA_DRIVER_NAME") || std::filesystem::read_symlink(driver, error).filename() != "xe")
+            return nullptr;
+
+        AVDictionary* options = nullptr;
+        const auto result = api.av_dict_set(&options, "driver", "iHD", 0) < 0
+                                ? -1
+                                : api.av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VAAPI, node.c_str(), options, 0);
+        api.av_dict_free(&options);
+        return result >= 0 ? device : nullptr;
     }
 
     std::optional<std::filesystem::path> render_node_path(int64_t node) {

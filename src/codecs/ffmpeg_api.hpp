@@ -2,6 +2,7 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavutil/dict.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
 }
@@ -26,6 +27,8 @@ extern "C" {
     X(av_packet_unref)
 #define DRISCORD_FFMPEG_UTIL_FUNCTIONS(X)                                                                              \
     X(avutil_version)                                                                                                  \
+    X(av_dict_set)                                                                                                     \
+    X(av_dict_free)                                                                                                    \
     X(av_frame_alloc)                                                                                                  \
     X(av_frame_free)                                                                                                   \
     X(av_frame_unref)                                                                                                  \

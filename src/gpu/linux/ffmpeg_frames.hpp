@@ -104,6 +104,8 @@ namespace driscord::media::detail {
 
     [[nodiscard]] std::unique_ptr<FfmpegFrames> create_vaapi_frames(std::shared_ptr<const FfmpegApi> api,
                                                                     std::string node);
+    [[nodiscard]] AVBufferRef*
+    create_vaapi_device(const FfmpegApi& api, const std::string& node, const std::filesystem::path& root = "/");
     [[nodiscard]] std::unique_ptr<FfmpegFrames>
     create_cuda_frames(std::shared_ptr<const FfmpegApi> api, std::shared_ptr<const CudaDriver> driver, int ordinal);
 
