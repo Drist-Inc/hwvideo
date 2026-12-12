@@ -19,6 +19,7 @@
 #include <cstring>
 #include <format>
 #include <map>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -975,9 +976,9 @@ namespace driscord::media::detail {
             const int stride = width * 4;
             if (mapped.RowPitch < static_cast<UINT>(stride))
                 return failed(E_UNEXPECTED);
-            auto pixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(stride) * height);
+            auto pixels = std::make_shared_for_overwrite<uint8_t[]>(static_cast<size_t>(stride) * height);
             for (int row = 0; row < height; ++row)
-                std::memcpy(pixels->data() + static_cast<size_t>(row) * stride,
+                std::memcpy(pixels.get() + static_cast<size_t>(row) * stride,
                             static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(row) * mapped.RowPitch,
                             static_cast<size_t>(stride));
             const uint64_t completed = slot.sequence;
@@ -988,7 +989,7 @@ namespace driscord::media::detail {
                 if (old.sequence <= completed)
                     old.state = SlotState::Free;
             return BgraVideoFrameView{
-                .data = pixels->data(),
+                .data = pixels.get(),
                 .stride = stride,
                 .width = width,
                 .height = height,
