@@ -51,9 +51,13 @@ namespace driscord::media::detail {
             Clock::time_point previous_sample_at{};
         };
 
-        void observe_cleanup(std::weak_ptr<CleanupTiming> weak, uint64_t backend_id) {
+        void schedule_cleanup_sample(std::chrono::seconds delay, std::function<void()> sample) {
             static utils::DelayedWorker observer;
-            observer.schedule_after(std::chrono::seconds(10), [weak, backend_id] {
+            observer.schedule_after(delay, std::move(sample));
+        }
+
+        void observe_cleanup(std::weak_ptr<CleanupTiming> weak, uint64_t backend_id, const CleanupScheduler& schedule) {
+            schedule(std::chrono::seconds(10), [weak, backend_id, schedule] {
                 auto timing = weak.lock();
                 if (!timing)
                     return;
@@ -77,7 +81,7 @@ namespace driscord::media::detail {
                               << " phase=" << (cleaning ? "destruction" : "driver_operation")
                               << " wait_after_timeout_ms=" << age_ms << " sample_interval_ms=" << interval_ms;
                 timing.reset();
-                observe_cleanup(weak, backend_id);
+                observe_cleanup(weak, backend_id, schedule);
             });
         }
 
@@ -301,7 +305,8 @@ namespace driscord::media::detail {
         public:
             HardwareEncoder(const webrtc::SdpVideoFormat& format,
                             std::shared_ptr<HardwareEncoding> hardware,
-                            EncoderBackendFactory make);
+                            EncoderBackendFactory make,
+                            CleanupScheduler schedule_cleanup);
             ~HardwareEncoder() override;
             int InitEncode(const webrtc::VideoCodec* codec, const Settings& settings) override;
             int32_t RegisterEncodeCompleteCallback(webrtc::EncodedImageCallback* callback) override;
@@ -345,6 +350,7 @@ namespace driscord::media::detail {
             const webrtc::H264PacketizationMode h264_mode_;
             const std::shared_ptr<HardwareEncoding> hardware_;
             const EncoderBackendFactory make_;
+            const CleanupScheduler schedule_cleanup_;
             utils::DeadlineWorker worker_;
             uint64_t backend_id_ = ++next_backend_id;
             std::shared_ptr<EncoderBackend> backend_;
@@ -372,12 +378,14 @@ namespace driscord::media::detail {
 
         HardwareEncoder::HardwareEncoder(const webrtc::SdpVideoFormat& format,
                                          std::shared_ptr<HardwareEncoding> hardware,
-                                         EncoderBackendFactory make)
+                                         EncoderBackendFactory make,
+                                         CleanupScheduler schedule_cleanup)
             : codec_type_(codec_of(format))
             , h264_main_(main_profile(format))
             , h264_mode_(h264_packetization_mode(format).value_or(webrtc::H264PacketizationMode::SingleNalUnit))
             , hardware_(std::move(hardware))
             , make_(std::move(make))
+            , schedule_cleanup_(schedule_cleanup ? std::move(schedule_cleanup) : schedule_cleanup_sample)
             , backend_(make_backend())
             , name_(backend_->name())
             , trusted_rate_control_(backend_->trusted_rate_control()) {
@@ -468,7 +476,7 @@ namespace driscord::media::detail {
                     }
                 }
                 if (pending)
-                    observe_cleanup(timing, backend_id_);
+                    observe_cleanup(timing, backend_id_, schedule_cleanup_);
             }
 
             if (!result)
@@ -852,8 +860,12 @@ namespace driscord::media::detail {
 
     std::unique_ptr<webrtc::VideoEncoder> create_hardware_encoder(const webrtc::SdpVideoFormat& format,
                                                                   std::shared_ptr<HardwareEncoding> hardware,
-                                                                  EncoderBackendFactory make) {
-        return std::make_unique<HardwareEncoder>(format, std::move(hardware), std::move(make));
+                                                                  EncoderBackendFactory make,
+                                                                  CleanupScheduler schedule_cleanup) {
+        return std::make_unique<HardwareEncoder>(format,
+                                                 std::move(hardware),
+                                                 std::move(make),
+                                                 std::move(schedule_cleanup));
     }
 
 } // namespace driscord::media::detail
