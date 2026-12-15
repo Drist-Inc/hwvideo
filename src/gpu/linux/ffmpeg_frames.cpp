@@ -279,6 +279,7 @@ namespace driscord::media::detail {
             const std::shared_ptr<const FfmpegApi> api_;
             const std::shared_ptr<const CudaDriver> driver_;
             const int ordinal_;
+            ReadbackBuffers readback_;
         };
 
         CudaFrames::CudaFrames(std::shared_ptr<const FfmpegApi> api,
@@ -307,7 +308,7 @@ namespace driscord::media::detail {
             AVFrame* source = api_->av_frame_clone(&frame);
             if (!source)
                 return nullptr;
-            return nvdec_frame(api_, driver_, source);
+            return nvdec_frame(api_, driver_, source, readback_);
         }
     } // namespace
 
@@ -395,18 +396,20 @@ namespace driscord::media::detail {
     CudaFrame::CudaFrame(std::shared_ptr<const CudaDriver> driver,
                          CUcontext context,
                          std::array<CudaPlane, 2> planes,
-                         std::shared_ptr<const void> owner)
+                         std::shared_ptr<const void> owner,
+                         const ReadbackBuffers& readback)
         : GpuFrame(GpuFrameBackend::Cuda)
         , driver_(std::move(driver))
         , context_(context)
         , planes_(planes)
-        , owner_(std::move(owner)) {}
+        , owner_(std::move(owner))
+        , readback_(readback) {}
 
     std::optional<DecodedVideoFrameView> CudaFrame::read_back(const GpuVideoFrameView& view) const {
         const int width = view.texture_width();
         const int height = view.texture_height();
         const auto luma = static_cast<size_t>(width) * static_cast<size_t>(height);
-        auto pixels = std::make_shared_for_overwrite<uint8_t[]>(luma + luma / 2);
+        auto pixels = readback_.acquire(luma + luma / 2);
         const auto& cu = *driver_->cu;
         {
             CudaContextScope scope(cu, context_);
@@ -439,8 +442,10 @@ namespace driscord::media::detail {
 
     const std::array<CudaPlane, 2>& CudaFrame::planes() const { return planes_; }
 
-    std::shared_ptr<const CudaFrame>
-    nvdec_frame(std::shared_ptr<const FfmpegApi> api, std::shared_ptr<const CudaDriver> driver, AVFrame* source) {
+    std::shared_ptr<const CudaFrame> nvdec_frame(std::shared_ptr<const FfmpegApi> api,
+                                                 std::shared_ptr<const CudaDriver> driver,
+                                                 AVFrame* source,
+                                                 const ReadbackBuffers& readback) {
         CUcontext context = nullptr;
         if (source->hw_frames_ctx) {
             const auto* frames = reinterpret_cast<const AVHWFramesContext*>(source->hw_frames_ctx->data);
@@ -452,7 +457,7 @@ namespace driscord::media::detail {
         }};
         std::shared_ptr<const AVFrame> owner(source,
                                              [api = std::move(api)](AVFrame* frame) { api->av_frame_free(&frame); });
-        return std::make_shared<CudaFrame>(std::move(driver), context, planes, std::move(owner));
+        return std::make_shared<CudaFrame>(std::move(driver), context, planes, std::move(owner), readback);
     }
 
     std::unique_ptr<FfmpegFrames> create_vaapi_frames(std::shared_ptr<const FfmpegApi> api, std::string node) {

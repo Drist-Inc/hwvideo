@@ -2,6 +2,7 @@
 
 #include "media/types.hpp"
 #include "media/video/gpu/frame_geometry.hpp"
+#include "media/video/gpu/readback_buffers.hpp"
 #include "utils/metrics.hpp"
 
 #include "api/scoped_refptr.h"
@@ -85,6 +86,7 @@ namespace driscord::media::detail {
         std::unique_ptr<bool[]> busy_;
         size_t cursor_ = 0;
         std::mutex readback_mutex_;
+        ReadbackBuffers gpu_view_readback_;
         webrtc::VideoFrameBufferPool downloads_;
         webrtc::VideoFrameBufferPool scaled_;
         webrtc::VideoFrameBufferPool i420_;

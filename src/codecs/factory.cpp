@@ -209,7 +209,8 @@ namespace driscord::media::detail {
         }
 
         std::vector<webrtc::SdpVideoFormat> SwitchableFactory::GetSupportedFormats() const {
-            return active().GetSupportedFormats();
+            // Hardware accelerates formats already advertised by the software factory.
+            return software_->GetSupportedFormats();
         }
 
         std::unique_ptr<webrtc::VideoEncoder> SwitchableFactory::Create(const webrtc::Environment& env,

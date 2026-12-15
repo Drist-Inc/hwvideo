@@ -3,6 +3,7 @@
 #include "media/types.hpp"
 #include "media/video/codecs/ffmpeg_api.hpp"
 #include "media/video/codecs/ffmpeg_decoder.hpp"
+#include "media/video/gpu/readback_buffers.hpp"
 
 #define FFNV_LOG_FUNC(logctx, msg, ...) static_cast<void>(logctx)
 #define FFNV_DEBUG_LOG_FUNC(logctx, msg, ...) static_cast<void>(logctx)
@@ -86,7 +87,8 @@ namespace driscord::media::detail {
         CudaFrame(std::shared_ptr<const CudaDriver> driver,
                   CUcontext context,
                   std::array<CudaPlane, 2> planes,
-                  std::shared_ptr<const void> owner);
+                  std::shared_ptr<const void> owner,
+                  const ReadbackBuffers& readback);
 
         [[nodiscard]] std::optional<DecodedVideoFrameView> read_back(const GpuVideoFrameView& view) const override;
         [[nodiscard]] CUcontext context() const;
@@ -97,10 +99,13 @@ namespace driscord::media::detail {
         const CUcontext context_;
         const std::array<CudaPlane, 2> planes_;
         const std::shared_ptr<const void> owner_;
+        const ReadbackBuffers readback_;
     };
 
-    [[nodiscard]] std::shared_ptr<const CudaFrame>
-    nvdec_frame(std::shared_ptr<const FfmpegApi> api, std::shared_ptr<const CudaDriver> driver, AVFrame* source);
+    [[nodiscard]] std::shared_ptr<const CudaFrame> nvdec_frame(std::shared_ptr<const FfmpegApi> api,
+                                                               std::shared_ptr<const CudaDriver> driver,
+                                                               AVFrame* source,
+                                                               const ReadbackBuffers& readback);
 
     [[nodiscard]] std::unique_ptr<FfmpegFrames> create_vaapi_frames(std::shared_ptr<const FfmpegApi> api,
                                                                     std::string node);

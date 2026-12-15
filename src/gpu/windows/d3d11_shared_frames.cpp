@@ -4,6 +4,7 @@
 #include "media/video/codecs/ffmpeg_decoder.hpp"
 #include "media/video/codecs/hardware_encoding.hpp"
 #include "media/video/gpu/frame_reader.hpp"
+#include "media/video/gpu/readback_buffers.hpp"
 #include "media/video/gpu/windows/d3d11_device.hpp"
 #include "media/video/gpu/windows/d3d11_frame_buffer.hpp"
 #include "utils/log.hpp"
@@ -160,7 +161,7 @@ namespace driscord::media::detail {
             std::vector<Opened<ID3D11Texture2D>> opened;
         };
 
-        [[nodiscard]] std::optional<size_t> find_slot(int width, int height);
+        [[nodiscard]] std::optional<size_t> find_slot(int width, int height, std::vector<Slot>& retired);
         [[nodiscard]] bool prepare(Slot& slot, int width, int height);
         [[nodiscard]] bool readers_ready(const std::vector<Mark>& marks);
 
@@ -188,6 +189,9 @@ namespace driscord::media::detail {
         std::recursive_mutex device_lock_;
         uint64_t fence_value_ = 0;
         ComPtr<ID3D11Texture2D> staging_;
+        ReadbackBuffers readback_;
+        int current_width_ = 0;
+        int current_height_ = 0;
         std::mutex slots_mutex_;
         std::vector<Slot> slots_;
         std::vector<Opened<ID3D11Fence>> decoded_fences_;
@@ -355,17 +359,25 @@ namespace driscord::media::detail {
 
     int64_t D3d11SharedFrames::luid() const { return luid_; }
 
-    std::optional<size_t> D3d11SharedFrames::find_slot(int width, int height) {
+    std::optional<size_t> D3d11SharedFrames::find_slot(int width, int height, std::vector<Slot>& retired) {
         std::optional<size_t> same;
         std::optional<size_t> other;
         size_t waiting_readers = 0;
         for (size_t index = 0; index < slots_.size(); ++index) {
-            const auto& slot = slots_[index];
+            auto& slot = slots_[index];
             if (slot.state != SlotState::Free)
                 continue;
             if (!readers_ready(slot.marks)) {
                 ++waiting_readers;
                 continue;
+            }
+            if (bind_ == D3D11_BIND_SHADER_RESOURCE && slot.texture && (slot.width != width || slot.height != height)) {
+                if (retired.empty())
+                    retired.reserve(slots_.size());
+                retired.push_back(std::exchange(slot, {}));
+                const auto& obsolete = retired.back();
+                --metrics_.live_buffers;
+                metrics_.live_bytes_estimate -= static_cast<size_t>(obsolete.width) * obsolete.height * 3 / 2;
             }
             auto& best = slot.texture && slot.width == width && slot.height == height ? same : other;
             if (!best || slot.written < slots_[*best].written)
@@ -441,9 +453,10 @@ namespace driscord::media::detail {
         size_t index = 0;
         std::vector<Mark> marks;
         std::vector<Opened<ID3D11Texture2D>> stale;
+        std::vector<Slot> retired;
         {
             std::scoped_lock lock(slots_mutex_);
-            const auto chosen = find_slot(texture_width, texture_height);
+            const auto chosen = find_slot(texture_width, texture_height, retired);
             if (!chosen) {
                 ++metrics_.no_free_slot;
                 if (trace.enabled)
@@ -459,12 +472,22 @@ namespace driscord::media::detail {
             if (slot.width != texture_width || slot.height != texture_height)
                 stale = std::exchange(slot.opened, {});
         }
+        for (const auto& obsolete : retired) CloseHandle(obsolete.handle);
+        retired.clear();
         marks.clear();
         std::scoped_lock device(device_lock_);
         auto& slot = slots_[index];
+        // The new lease cannot acquire reader marks until publication.
+        slot.marks = std::move(marks);
         if (!prepare(slot, texture_width, texture_height)) {
             release(index);
             return std::nullopt;
+        }
+        if (current_width_ != texture_width || current_height_ != texture_height) {
+            current_width_ = texture_width;
+            current_height_ = texture_height;
+            staging_.Reset();
+            readback_.clear();
         }
         return Target{index, slot.texture.Get()};
     }
@@ -554,35 +577,33 @@ namespace driscord::media::detail {
         std::scoped_lock device(device_lock_);
         D3D11_TEXTURE2D_DESC desc{};
         frame.texture->GetDesc(&desc);
-        D3D11_TEXTURE2D_DESC staging{};
-        if (staging_)
-            staging_->GetDesc(&staging);
-        if (!staging_ || staging.Width != desc.Width || staging.Height != desc.Height) {
-            staging_.Reset();
-            auto created = create_nv12_texture(*device_.Get(),
-                                               static_cast<int>(desc.Width),
-                                               static_cast<int>(desc.Height),
-                                               D3D11_USAGE_STAGING,
-                                               0,
-                                               D3D11_CPU_ACCESS_READ);
+        const int width = static_cast<int>(desc.Width);
+        const int height = static_cast<int>(desc.Height);
+        // A retained frame can still be read after the stream changes size.
+        const bool cacheable = width == current_width_ && height == current_height_;
+        ComPtr<ID3D11Texture2D> staging = cacheable ? staging_ : nullptr;
+        if (!staging) {
+            auto created =
+                create_nv12_texture(*device_.Get(), width, height, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ);
             if (!created)
                 return std::nullopt;
-            staging_ = std::move(*created);
+            staging = std::move(*created);
+            if (cacheable)
+                staging_ = staging;
         }
-        context_->CopyResource(staging_.Get(), frame.texture.Get());
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
-            return std::nullopt;
         const size_t stride = desc.Width;
         const size_t rows = desc.Height + desc.Height / 2;
-        auto pixels = std::make_shared_for_overwrite<uint8_t[]>(stride * rows);
+        auto pixels =
+            cacheable ? readback_.acquire(stride * rows) : std::make_shared_for_overwrite<uint8_t[]>(stride * rows);
+        context_->CopyResource(staging.Get(), frame.texture.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+            return std::nullopt;
         for (size_t row = 0; row < rows; ++row)
             std::memcpy(pixels.get() + row * stride,
                         static_cast<const uint8_t*>(mapped.pData) + row * mapped.RowPitch,
                         stride);
-        context_->Unmap(staging_.Get(), 0);
-        const int width = static_cast<int>(desc.Width);
-        const int height = static_cast<int>(desc.Height);
+        context_->Unmap(staging.Get(), 0);
         return DecodedVideoFrameView{
             .y = pixels.get(),
             .u = pixels.get() + stride * desc.Height,
