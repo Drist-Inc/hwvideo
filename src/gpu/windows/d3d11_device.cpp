@@ -92,7 +92,7 @@ namespace driscord::media::detail {
         std::vector<std::shared_ptr<D3dDevice>> devices;
         std::map<std::string, unsigned> instances;
         ComPtr<IDXGIAdapter1> adapter;
-        for (UINT index = 0; factory->EnumAdapters1(index, &adapter) != DXGI_ERROR_NOT_FOUND; ++index) {
+        for (UINT index = 0; SUCCEEDED(factory->EnumAdapters1(index, &adapter)); ++index) {
             DXGI_ADAPTER_DESC1 desc{};
             if (FAILED(adapter->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
                 desc.VendorId == kMicrosoftVendor)
@@ -120,10 +120,13 @@ namespace driscord::media::detail {
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
             return {};
         ComPtr<IDXGIAdapter1> adapter;
-        for (UINT index = 0; factory->EnumAdapters1(index, &adapter) != DXGI_ERROR_NOT_FOUND; ++index) {
+        for (UINT index = 0; SUCCEEDED(factory->EnumAdapters1(index, &adapter)); ++index) {
             DXGI_ADAPTER_DESC1 desc{};
-            if (luid == 0 || (SUCCEEDED(adapter->GetDesc1(&desc)) && luid_value(desc.AdapterLuid) == luid))
-                return create_device(adapter.Get());
+            if (luid != 0 && (FAILED(adapter->GetDesc1(&desc)) || luid_value(desc.AdapterLuid) != luid))
+                continue;
+            // A virtual display adapter can precede the first video-capable device.
+            if (auto device = create_device(adapter.Get()))
+                return device;
         }
         return {};
     }

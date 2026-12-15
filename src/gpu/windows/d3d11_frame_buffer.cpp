@@ -388,8 +388,19 @@ namespace driscord::media::detail {
     std::expected<void, HRESULT> D3d11TexturePool::create_external_slots(size_t count) {
         if (count > kCaptureTextureSlots - slots_.size())
             return failed(E_INVALIDARG);
+
+        // An encoder can release the last WGC frame after the capture thread has left the MTA.
+        // ExternalLease releases its COM frame before dropping its reference to the slot.
+        struct ExternalSlot final : D3d11Slot {
+            std::shared_ptr<void> mta;
+        };
+        CO_MTA_USAGE_COOKIE cookie{};
+        if (const auto status = CoIncrementMTAUsage(&cookie); FAILED(status))
+            return failed(status);
+        const std::shared_ptr<void> mta(cookie, &CoDecrementMTAUsage);
         for (size_t i = 0; i < count; ++i) {
-            auto slot = std::make_shared<D3d11Slot>();
+            auto slot = std::make_shared<ExternalSlot>();
+            slot->mta = mta;
             slot->index_ = slots_.size();
             slots_.push_back(std::move(slot));
         }
