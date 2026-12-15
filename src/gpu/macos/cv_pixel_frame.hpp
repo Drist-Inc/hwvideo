@@ -7,6 +7,7 @@
 #include "api/video/video_frame_buffer.h"
 
 #include <CoreVideo/CoreVideo.h>
+#include <VideoToolbox/VTPixelTransferSession.h>
 
 #include <cstdint>
 #include <memory>
@@ -48,6 +49,19 @@ namespace driscord::media::detail {
         const TextureView view_;
         std::once_flag nv12_once_;
         webrtc::scoped_refptr<webrtc::NV12BufferInterface> nv12_;
+    };
+
+    class CvPreviewTransfer {
+    public:
+        CvPreviewTransfer() = default;
+        ~CvPreviewTransfer();
+        CvPreviewTransfer(const CvPreviewTransfer&) = delete;
+        CvPreviewTransfer& operator=(const CvPreviewTransfer&) = delete;
+
+        [[nodiscard]] bool read(const CvPixelFrameBuffer& frame, FrameSize size, std::span<uint8_t> bgra);
+
+    private:
+        VTPixelTransferSessionRef session_ = nullptr;
     };
 
     [[nodiscard]] std::shared_ptr<const GpuFrame> pixel_buffer_frame(CVPixelBufferRef buffer);

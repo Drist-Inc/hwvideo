@@ -130,6 +130,37 @@ namespace driscord::media::detail {
         return view_ == TextureView{{0, 0, width, height}, width, height};
     }
 
+    CvPreviewTransfer::~CvPreviewTransfer() {
+        if (session_) {
+            VTPixelTransferSessionInvalidate(session_);
+            CFRelease(session_);
+        }
+    }
+
+    bool CvPreviewTransfer::read(const CvPixelFrameBuffer& frame, FrameSize size, std::span<uint8_t> bgra) {
+        if (!frame.whole() || size.width <= 0 || size.height <= 0 ||
+            bgra.size() < static_cast<size_t>(size.width) * size.height * 4)
+            return false;
+        if (!session_ && VTPixelTransferSessionCreate(kCFAllocatorDefault, &session_) != noErr)
+            return false;
+        // Transfer directly into the preview pool without mapping the source IOSurface.
+        CVPixelBufferRef output = nullptr;
+        if (CVPixelBufferCreateWithBytes(kCFAllocatorDefault,
+                                         size.width,
+                                         size.height,
+                                         kCVPixelFormatType_32BGRA,
+                                         bgra.data(),
+                                         static_cast<size_t>(size.width) * 4,
+                                         nullptr,
+                                         nullptr,
+                                         nullptr,
+                                         &output) != kCVReturnSuccess)
+            return false;
+        const auto status = VTPixelTransferSessionTransferImage(session_, frame.pixel_buffer(), output);
+        CVPixelBufferRelease(output);
+        return status == noErr;
+    }
+
     GpuVideoFrameView CvPixelFrameBuffer::gpu_view(int64_t timestamp_us) const {
         const auto width = static_cast<int>(CVPixelBufferGetWidth(buffer_));
         const auto height = static_cast<int>(CVPixelBufferGetHeight(buffer_));

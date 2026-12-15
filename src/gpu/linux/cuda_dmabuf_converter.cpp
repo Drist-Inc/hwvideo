@@ -71,11 +71,13 @@ void main() {
     vec3 rgb = sum / float(taps.x * taps.y);
     if (plane == 0)
         color = vec4(0.0625 + dot(rgb, vec3(0.1826, 0.6142, 0.0620)), 0.0, 0.0, 1.0);
-    else
+    else if (plane == 1)
         color = vec4(0.5 + dot(rgb, vec3(-0.1006, -0.3386, 0.4392)),
                      0.5 + dot(rgb, vec3(0.4392, -0.3989, -0.0403)),
                      0.0,
                      1.0);
+    else
+        color = vec4(rgb, 1.0);
 }
 )";
 
@@ -102,6 +104,7 @@ void main() {
             decltype(&::glTexParameteri) parameter = nullptr;
             decltype(&::glTexImage2D) image = nullptr;
             decltype(&::glViewport) viewport = nullptr;
+            decltype(&::glReadPixels) read_pixels = nullptr;
             decltype(&::glDrawArrays) draw = nullptr;
             decltype(&::glFinish) finish = nullptr;
             PFNGLGENFRAMEBUFFERSPROC gen_framebuffers = nullptr;
@@ -157,8 +160,9 @@ void main() {
                 load(f.gen_textures, "glGenTextures") && load(f.delete_textures, "glDeleteTextures") &&
                 load(f.bind_texture, "glBindTexture") && load(f.parameter, "glTexParameteri") &&
                 load(f.image, "glTexImage2D") && load(f.viewport, "glViewport") && load(f.draw, "glDrawArrays") &&
-                load(f.finish, "glFinish") && load(f.gen_framebuffers, "glGenFramebuffers") &&
-                load(f.delete_framebuffers, "glDeleteFramebuffers") && load(f.bind_framebuffer, "glBindFramebuffer") &&
+                load(f.read_pixels, "glReadPixels") && load(f.finish, "glFinish") &&
+                load(f.gen_framebuffers, "glGenFramebuffers") && load(f.delete_framebuffers, "glDeleteFramebuffers") &&
+                load(f.bind_framebuffer, "glBindFramebuffer") &&
                 load(f.framebuffer_texture, "glFramebufferTexture2D") &&
                 load(f.framebuffer_status, "glCheckFramebufferStatus") &&
                 load(f.gen_vertex_arrays, "glGenVertexArrays") && load(f.bind_vertex_array, "glBindVertexArray") &&
@@ -299,7 +303,9 @@ void main() {
 
             [[nodiscard]] std::expected<void, std::string> initialize();
             [[nodiscard]] std::expected<webrtc::scoped_refptr<webrtc::VideoFrameBuffer>, std::string>
-            convert(const webrtc::SharedScreenCastStream::DmaBufFrame& frame, FrameSize target) override;
+            convert(const webrtc::SharedScreenCastStream::DmaBufFrame& frame,
+                    FrameSize target,
+                    BgraVideoFrameView* thumbnail) override;
 
         private:
             [[nodiscard]] bool make_current();
@@ -312,7 +318,8 @@ void main() {
             convert_current(const webrtc::SharedScreenCastStream::DmaBufFrame& frame,
                             const webrtc::DesktopRect& content,
                             FrameSize target,
-                            const CudaNv12Slot& slot);
+                            const CudaNv12Slot& slot,
+                            BgraVideoFrameView* thumbnail);
             [[nodiscard]] std::expected<void, std::string> prepare(FrameSize target);
             void release_scratch();
             [[nodiscard]] std::expected<const Import*, std::string>
@@ -321,10 +328,11 @@ void main() {
             void release_idle_imports();
             void release_imports();
             [[nodiscard]] GLenum source_target(uint32_t format, uint64_t modifier);
-            [[nodiscard]] std::expected<void, std::string> render(GLenum target_kind,
+            [[nodiscard]] std::expected<void, std::string> render(const Import& source,
                                                                   const webrtc::DesktopSize& buffer,
                                                                   const webrtc::DesktopRect& content,
-                                                                  FrameSize target);
+                                                                  FrameSize target,
+                                                                  BgraVideoFrameView* thumbnail);
             [[nodiscard]] std::expected<void, std::string> copy(const CudaNv12Slot& slot, FrameSize target);
 
             const Functions& f_;
@@ -337,6 +345,9 @@ void main() {
             CUstream stream_ = nullptr;
             Program program_;
             Program external_program_;
+            GLuint thumbnail_texture_ = 0;
+            GLuint thumbnail_fbo_ = 0;
+            std::array<std::shared_ptr<uint8_t[]>, 2> thumbnail_pixels_;
             std::array<GLuint, 2> planes_{};
             std::array<GLuint, 2> framebuffers_{};
             std::array<CUgraphicsResource, 2> resources_{};
@@ -519,7 +530,9 @@ void main() {
         }
 
         std::expected<webrtc::scoped_refptr<webrtc::VideoFrameBuffer>, std::string>
-        CudaDmaBufConverter::convert(const webrtc::SharedScreenCastStream::DmaBufFrame& frame, FrameSize target) {
+        CudaDmaBufConverter::convert(const webrtc::SharedScreenCastStream::DmaBufFrame& frame,
+                                     FrameSize target,
+                                     BgraVideoFrameView* thumbnail) {
             auto content = frame.content;
             content.IntersectWith(webrtc::DesktopRect::MakeSize(frame.buffer_size));
             if (content.is_empty() || frame.planes.empty() || frame.planes.size() > 4 || target.width < 2 ||
@@ -537,7 +550,7 @@ void main() {
                 return webrtc::scoped_refptr<webrtc::VideoFrameBuffer>();
             if (!make_current())
                 return std::unexpected(hex("cannot make the EGL context current", f_.egl_error()));
-            auto converted = convert_current(frame, content, target, *slot);
+            auto converted = convert_current(frame, content, target, *slot, thumbnail);
             release_current();
             if (!converted)
                 return std::unexpected(converted.error());
@@ -551,7 +564,8 @@ void main() {
         CudaDmaBufConverter::convert_current(const webrtc::SharedScreenCastStream::DmaBufFrame& frame,
                                              const webrtc::DesktopRect& content,
                                              FrameSize target,
-                                             const CudaNv12Slot& slot) {
+                                             const CudaNv12Slot& slot,
+                                             BgraVideoFrameView* thumbnail) {
             CudaContextScope scope(*driver_->cu, cuda_context_);
             if (!scope.pushed())
                 return std::unexpected("CUDA primary context cannot be made current");
@@ -560,14 +574,12 @@ void main() {
             const auto source = acquire_import(frame);
             if (!source)
                 return std::unexpected(source.error());
-            const GLenum kind = (*source)->kind;
-            f_.bind_texture(kind, (*source)->texture);
-            auto converted = render(kind, frame.buffer_size, content, target);
+            auto converted = render(**source, frame.buffer_size, content, target, thumbnail);
             if (converted)
                 converted = copy(slot, target);
             if (!converted)
                 f_.finish();
-            f_.bind_texture(kind, 0);
+            f_.bind_texture((*source)->kind, 0);
             release_idle_imports();
             return converted;
         }
@@ -697,6 +709,11 @@ void main() {
                 f_.delete_framebuffers(static_cast<GLsizei>(framebuffers_.size()), framebuffers_.data());
             if (planes_[0])
                 f_.delete_textures(static_cast<GLsizei>(planes_.size()), planes_.data());
+            if (thumbnail_fbo_)
+                f_.delete_framebuffers(1, &thumbnail_fbo_);
+            if (thumbnail_texture_)
+                f_.delete_textures(1, &thumbnail_texture_);
+            thumbnail_texture_ = thumbnail_fbo_ = 0;
             framebuffers_ = {};
             planes_ = {};
             scratch_size_ = {};
@@ -729,11 +746,13 @@ void main() {
             return sampled_target_;
         }
 
-        std::expected<void, std::string> CudaDmaBufConverter::render(GLenum target_kind,
+        std::expected<void, std::string> CudaDmaBufConverter::render(const Import& source,
                                                                      const webrtc::DesktopSize& buffer,
                                                                      const webrtc::DesktopRect& content,
-                                                                     FrameSize target) {
-            const auto& program = target_kind == GL_TEXTURE_2D ? program_ : external_program_;
+                                                                     FrameSize target,
+                                                                     BgraVideoFrameView* thumbnail) {
+            f_.bind_texture(source.kind, source.texture);
+            const auto& program = source.kind == GL_TEXTURE_2D ? program_ : external_program_;
             if (!program.id)
                 return std::unexpected("external-only DMA-BUF modifiers are unsupported");
             f_.use_program(program.id);
@@ -741,21 +760,61 @@ void main() {
             f_.uniform_floats(program.inverse_size,
                               1.0f / static_cast<float>(buffer.width()),
                               1.0f / static_cast<float>(buffer.height()));
-            for (size_t plane = 0; plane < framebuffers_.size(); ++plane) {
-                const int width = target.width >> plane;
-                const int height = target.height >> plane;
+            const auto draw = [&](GLuint framebuffer, GLint plane, int width, int height) {
                 const float extent_x = static_cast<float>(content.width()) / static_cast<float>(width);
                 const float extent_y = static_cast<float>(content.height()) / static_cast<float>(height);
                 f_.uniform_floats(program.extent, extent_x, extent_y);
                 f_.uniform_ints(program.taps, taps(extent_x), taps(extent_y));
-                f_.uniform_int(program.plane, static_cast<GLint>(plane));
-                f_.bind_framebuffer(GL_FRAMEBUFFER, framebuffers_[plane]);
+                f_.uniform_int(program.plane, plane);
+                f_.bind_framebuffer(GL_FRAMEBUFFER, framebuffer);
                 f_.viewport(0, 0, width, height);
                 f_.draw(GL_TRIANGLES, 0, 3);
-            }
+            };
+            draw(framebuffers_[0], 0, target.width, target.height);
+            draw(framebuffers_[1], 1, target.width / 2, target.height / 2);
             f_.bind_framebuffer(GL_FRAMEBUFFER, 0);
             if (const GLenum error = f_.error(); error != GL_NO_ERROR)
                 return std::unexpected(hex("GL conversion failed", static_cast<int>(error)));
+            if (!thumbnail)
+                return {};
+
+            // Read only the scaled RGB image while the original DMA-BUF is still imported.
+            if (!thumbnail_texture_) {
+                f_.gen_textures(1, &thumbnail_texture_);
+                f_.bind_texture(GL_TEXTURE_2D, thumbnail_texture_);
+                f_.parameter(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                f_.image(GL_TEXTURE_2D,
+                         0,
+                         GL_RGBA8,
+                         kRemotePreviewMaxWidth,
+                         kRemotePreviewMaxHeight,
+                         0,
+                         GL_RGBA,
+                         GL_UNSIGNED_BYTE,
+                         nullptr);
+                f_.gen_framebuffers(1, &thumbnail_fbo_);
+                f_.bind_framebuffer(GL_FRAMEBUFFER, thumbnail_fbo_);
+                f_.framebuffer_texture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, thumbnail_texture_, 0);
+                f_.bind_texture(GL_TEXTURE_2D, 0);
+                f_.bind_texture(source.kind, source.texture);
+            }
+            f_.bind_framebuffer(GL_FRAMEBUFFER, thumbnail_fbo_);
+            if (thumbnail_fbo_ && f_.framebuffer_status(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+                const auto size =
+                    fit_within(content.width(), content.height(), kRemotePreviewMaxWidth, kRemotePreviewMaxHeight);
+                draw(thumbnail_fbo_, 2, size.width, size.height);
+                auto& pixels = thumbnail_pixels_[thumbnail_pixels_[0].use_count() > 1 ? 1 : 0];
+                if (pixels.use_count() != 1)
+                    pixels =
+                        std::make_shared_for_overwrite<uint8_t[]>(kRemotePreviewMaxWidth * kRemotePreviewMaxHeight * 4);
+                f_.read_pixels(0, 0, size.width, size.height, GL_BGRA, GL_UNSIGNED_BYTE, pixels.get());
+                if (f_.error() == GL_NO_ERROR)
+                    *thumbnail = BgraVideoFrameView{pixels.get(), size.width * 4, size.width, size.height, 0, pixels};
+            }
+            f_.bind_framebuffer(GL_FRAMEBUFFER, 0);
+            // Thumbnail errors must not poison NV12 conversion on the next frame.
+            while (f_.error() != GL_NO_ERROR) {
+            }
             return {};
         }
 
