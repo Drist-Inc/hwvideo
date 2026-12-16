@@ -13,12 +13,14 @@
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <utility>
 
 namespace driscord::media::detail {
     namespace {
         using Clock = utils::MetricsClock;
+        constexpr size_t kMaxPendingMetadata = 64;
 
         const char* decoder_name(VideoCodec codec) {
             switch (codec) {
@@ -80,7 +82,7 @@ namespace driscord::media::detail {
             static AVPixelFormat select_format(AVCodecContext* context, const AVPixelFormat* formats);
             bool open_codec();
             bool prepare_pool(AVCodecContext& context);
-            int32_t output(Clock::time_point started, int64_t pts, std::optional<Metadata>& metadata);
+            int32_t output(Clock::time_point started);
             int32_t fail(const char* operation, int status);
 
             const std::shared_ptr<const FfmpegApi> api_;
@@ -93,6 +95,7 @@ namespace driscord::media::detail {
             webrtc::DecodedImageCallback* callback_ = nullptr;
             State state_ = State::Unconfigured;
             int64_t next_pts_ = 0;
+            std::map<int64_t, Metadata> pending_;
         };
 
         FfmpegDecoder::FfmpegDecoder(std::shared_ptr<const FfmpegApi> api,
@@ -115,6 +118,7 @@ namespace driscord::media::detail {
             api_->av_frame_free(&frame_);
             api_->av_packet_free(&packet_);
             api_->avcodec_free_context(&context_);
+            pending_.clear();
             state_ = State::Unconfigured;
             const auto* codec = find_hardware_decoder(*api_, codec_, frames_->format());
             if (!codec) {
@@ -160,6 +164,7 @@ namespace driscord::media::detail {
             api_->av_packet_free(&packet_);
             api_->avcodec_free_context(&context_);
             api_->av_buffer_unref(&device_);
+            pending_.clear();
             state_ = State::Unconfigured;
             return WEBRTC_VIDEO_CODEC_OK;
         }
@@ -211,6 +216,7 @@ namespace driscord::media::detail {
                 LOG_WARNING() << frames_->name() << " " << decoder_name(codec_) << " " << operation
                               << " failed: " << status << "; using software decoding";
             state_ = State::Failed;
+            pending_.clear();
             if (frame_)
                 api_->av_frame_unref(frame_);
             return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
@@ -238,12 +244,13 @@ namespace driscord::media::detail {
             state_ = State::Decoding;
             const auto started = Clock::now();
             const auto pts = ++next_pts_;
-            // Metadata is valid only while draining frames from this packet.
-            std::optional metadata = Metadata{
-                .rtp_timestamp = image.RtpTimestamp(),
-                .ntp_time_ms = image.NtpTimeMs(),
-                .colour = image.ColorSpace() ? std::optional(*image.ColorSpace()) : std::nullopt,
-            };
+            while (pending_.size() >= kMaxPendingMetadata) pending_.erase(pending_.begin());
+            pending_.emplace(pts,
+                             Metadata{
+                                 .rtp_timestamp = image.RtpTimestamp(),
+                                 .ntp_time_ms = image.NtpTimeMs(),
+                                 .colour = image.ColorSpace() ? std::optional(*image.ColorSpace()) : std::nullopt,
+                             });
             packet_->data = const_cast<uint8_t*>(image.data());
             packet_->size = static_cast<int>(image.size());
             packet_->pts = pts;
@@ -254,21 +261,25 @@ namespace driscord::media::detail {
             if (sent < 0)
                 return fail("packet decoding", sent);
             bool delivered = false;
+            bool dropped = false;
             while (true) {
                 const int received = api_->avcodec_receive_frame(context_, frame_);
                 if (received == AVERROR(EAGAIN))
                     break;
                 if (received < 0)
                     return fail("frame decoding", received);
-                const auto status = output(started, pts, metadata);
+                const auto status = output(started);
                 if (status != WEBRTC_VIDEO_CODEC_OK && status != WEBRTC_VIDEO_CODEC_NO_OUTPUT)
                     return status;
                 delivered = delivered || status == WEBRTC_VIDEO_CODEC_OK;
+                dropped = dropped || status == WEBRTC_VIDEO_CODEC_NO_OUTPUT;
             }
-            return delivered ? WEBRTC_VIDEO_CODEC_OK : WEBRTC_VIDEO_CODEC_NO_OUTPUT;
+            if (delivered)
+                return WEBRTC_VIDEO_CODEC_OK;
+            return (dropped && !pending_.contains(pts)) ? WEBRTC_VIDEO_CODEC_NO_OUTPUT : WEBRTC_VIDEO_CODEC_OK;
         }
 
-        int32_t FfmpegDecoder::output(Clock::time_point started, int64_t pts, std::optional<Metadata>& metadata) {
+        int32_t FfmpegDecoder::output(Clock::time_point started) {
             const auto* pool = frame_->hw_frames_ctx
                                    ? reinterpret_cast<const AVHWFramesContext*>(frame_->hw_frames_ctx->data)
                                    : nullptr;
@@ -281,13 +292,15 @@ namespace driscord::media::detail {
                               << " corrupt frame flags=" << frame_->flags << " errors=" << frame_->decode_error_flags
                               << "; waiting for a keyframe";
                 api_->av_frame_unref(frame_);
+                pending_.clear();
                 state_ = State::AwaitingKeyframe;
                 return WEBRTC_VIDEO_CODEC_ERROR;
             }
-            if (!metadata || frame_->pts != pts)
+            const auto metadata = pending_.find(frame_->pts);
+            if (metadata == pending_.end())
                 return fail("frame timestamp", static_cast<int>(frame_->pts));
-            const auto stamp = *metadata;
-            metadata.reset();
+            const auto stamp = metadata->second;
+            pending_.erase(metadata);
             const int width = frame_->width;
             const int height = frame_->height;
             const auto colour = stamp.colour.value_or(frame_colour(*frame_));
