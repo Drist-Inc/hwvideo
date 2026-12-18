@@ -154,7 +154,7 @@ namespace driscord::media::detail {
             return NV_ENC_CODEC_AV1_GUID;
         }
 
-        void configure_av1(NV_ENC_CONFIG& config, const EncoderSettings& params) {
+        void configure_av1(NV_ENC_CONFIG& config, const EncoderSettings& params, bool multiple_refs) {
             config.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
             auto& av1 = config.encodeCodecConfig.av1Config;
             av1 = {};
@@ -168,12 +168,12 @@ namespace driscord::media::detail {
             av1.colorRange = params.colour.full_range ? 1 : 0;
             av1.idrPeriod = NVENC_INFINITE_GOPLENGTH;
             av1.repeatSeqHdr = 1;
-            av1.maxNumRefFramesInDPB = 1;
-            av1.numFwdRefs = NV_ENC_NUM_REF_FRAMES_1;
+            av1.maxNumRefFramesInDPB = multiple_refs ? 2 : 1;
+            av1.numFwdRefs = multiple_refs ? NV_ENC_NUM_REF_FRAMES_2 : NV_ENC_NUM_REF_FRAMES_1;
             av1.numBwdRefs = NV_ENC_NUM_REF_FRAMES_1;
         }
 
-        void configure_h264(NV_ENC_CONFIG& config, const EncoderSettings& params) {
+        void configure_h264(NV_ENC_CONFIG& config, const EncoderSettings& params, bool multiple_refs) {
             config.profileGUID = params.h264_main ? NV_ENC_H264_PROFILE_MAIN_GUID : NV_ENC_H264_PROFILE_BASELINE_GUID;
             auto& h264 = config.encodeCodecConfig.h264Config;
             h264 = {};
@@ -185,8 +185,8 @@ namespace driscord::media::detail {
                 params.h264_main ? NV_ENC_H264_ENTROPY_CODING_MODE_CABAC : NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC;
             h264.idrPeriod = NVENC_INFINITE_GOPLENGTH;
             h264.repeatSPSPPS = 1;
-            h264.maxNumRefFrames = 1;
-            h264.numRefL0 = NV_ENC_NUM_REF_FRAMES_1;
+            h264.maxNumRefFrames = multiple_refs ? 2 : 1;
+            h264.numRefL0 = multiple_refs ? NV_ENC_NUM_REF_FRAMES_2 : NV_ENC_NUM_REF_FRAMES_1;
             auto& vui = h264.h264VUIParameters;
             vui.videoSignalTypePresentFlag = 1;
             vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
@@ -197,13 +197,13 @@ namespace driscord::media::detail {
             vui.colourMatrix = static_cast<NV_ENC_VUI_MATRIX_COEFFS>(params.colour.matrix);
         }
 
-        void configure_codec(NV_ENC_CONFIG& config, const EncoderSettings& params) {
+        void configure_codec(NV_ENC_CONFIG& config, const EncoderSettings& params, bool multiple_refs) {
             switch (params.codec) {
                 case VideoCodec::Av1:
-                    configure_av1(config, params);
+                    configure_av1(config, params, multiple_refs);
                     return;
                 case VideoCodec::H264:
-                    configure_h264(config, params);
+                    configure_h264(config, params, multiple_refs);
                     return;
             }
             LOG_ERROR() << "configure_codec: no codec " << static_cast<int>(params.codec);
@@ -343,13 +343,15 @@ namespace driscord::media::detail {
 #endif
 
         void NvencBackend::set_rate_config(uint32_t bitrate, double fps) {
-            params_.frameRateNum = static_cast<uint32_t>(std::llround(fps * 1000));
+            const double safe_fps = std::max(1.0, fps);
+            params_.frameRateNum = static_cast<uint32_t>(std::llround(safe_fps * 1000));
             params_.frameRateDen = 1000;
             auto& rc = config_.rcParams;
             rc.averageBitRate = bitrate;
             rc.maxBitRate = bitrate;
-            rc.vbvBufferSize = std::max(1U, static_cast<uint32_t>(bitrate / fps));
-            rc.vbvInitialDelay = rc.vbvBufferSize;
+            const uint32_t frame_bits = static_cast<uint32_t>(bitrate / safe_fps);
+            rc.vbvBufferSize = std::max({1U, bitrate / 10, frame_bits});
+            rc.vbvInitialDelay = std::max(1U, rc.vbvBufferSize / 2);
         }
 
         std::expected<void, EncoderFault> NvencBackend::open(const EncoderSettings& open_params) {
@@ -372,14 +374,20 @@ namespace driscord::media::detail {
             }
             const auto& f = session_.functions();
             const GUID& guid = codec_guid(codec_);
+            GUID preset_guid = NV_ENC_PRESET_P3_GUID;
+            NV_ENC_TUNING_INFO tuning_info = NV_ENC_TUNING_INFO_LOW_LATENCY;
             NV_ENC_PRESET_CONFIG preset{};
             preset.version = NV_ENC_PRESET_CONFIG_VER;
             preset.presetCfg.version = NV_ENC_CONFIG_VER;
-            auto status = f.nvEncGetEncodePresetConfigEx(session_.handle(),
-                                                         guid,
-                                                         NV_ENC_PRESET_P4_GUID,
-                                                         NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
-                                                         &preset);
+            auto status = f.nvEncGetEncodePresetConfigEx(session_.handle(), guid, preset_guid, tuning_info, &preset);
+            if (status == NV_ENC_ERR_UNSUPPORTED_PARAM || status == NV_ENC_ERR_INVALID_PARAM) {
+                preset_guid = NV_ENC_PRESET_P4_GUID;
+                tuning_info = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+                preset = {};
+                preset.version = NV_ENC_PRESET_CONFIG_VER;
+                preset.presetCfg.version = NV_ENC_CONFIG_VER;
+                status = f.nvEncGetEncodePresetConfigEx(session_.handle(), guid, preset_guid, tuning_info, &preset);
+            }
             if (status != NV_ENC_SUCCESS)
                 return std::unexpected(driver_error("nvEncGetEncodePresetConfigEx", status));
             config_ = preset.presetCfg;
@@ -394,12 +402,21 @@ namespace driscord::media::detail {
             rc.zeroReorderDelay = 1;
             rc.disableIadapt = 1;
             rc.disableBadapt = 1;
-            configure_codec(config_, open_params);
+            bool multiple_refs = false;
+            if (f.nvEncGetEncodeCaps) {
+                NV_ENC_CAPS_PARAM caps{};
+                caps.version = NV_ENC_CAPS_PARAM_VER;
+                caps.capsToQuery = NV_ENC_CAPS_SUPPORT_MULTIPLE_REF_FRAMES;
+                int supported = 0;
+                multiple_refs =
+                    f.nvEncGetEncodeCaps(session_.handle(), guid, &caps, &supported) == NV_ENC_SUCCESS && supported > 0;
+            }
+            configure_codec(config_, open_params, multiple_refs);
             params_ = {};
             params_.version = NV_ENC_INITIALIZE_PARAMS_VER;
             params_.encodeGUID = guid;
-            params_.presetGUID = NV_ENC_PRESET_P4_GUID;
-            params_.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+            params_.presetGUID = preset_guid;
+            params_.tuningInfo = tuning_info;
             params_.encodeWidth = params_.darWidth = params_.maxEncodeWidth = open_params.width;
             params_.encodeHeight = params_.darHeight = params_.maxEncodeHeight = open_params.height;
             params_.enablePTD = 1;

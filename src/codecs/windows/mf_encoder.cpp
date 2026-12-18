@@ -42,6 +42,20 @@ namespace driscord::media::detail {
         constexpr UINT32 kUnboundedGop = 0x7FFFFFFF;
         constexpr DWORD kMinimumOutputBuffer = 1 << 20;
 
+        UINT32 mf_max_bitrate(uint32_t bitrate) {
+            return static_cast<UINT32>(
+                std::min<uint64_t>(static_cast<uint64_t>(bitrate) * 5 / 4, std::numeric_limits<UINT32>::max()));
+        }
+
+        UINT32 mf_buffer_size(uint32_t bitrate) {
+            // CODECAPI_AVEncCommonBufferSize is in bytes; bitrate / 16 is ~500 ms.
+            return std::max<UINT32>(1U, bitrate / 16);
+        }
+
+        int64_t mf_frame_duration(double fps) {
+            return static_cast<int64_t>(std::llround(kHundredNanosecondsPerSecond / std::max(1.0, fps)));
+        }
+
         bool device_fault(HRESULT status) {
             return status != E_OUTOFMEMORY && status != E_INVALIDARG && status != MF_E_INVALIDMEDIATYPE &&
                    status != MF_E_UNSUPPORTED_FORMAT && status != MF_E_UNSUPPORTED_RATE &&
@@ -147,6 +161,7 @@ namespace driscord::media::detail {
             int height_{};
             int credits_{};
             int64_t frame_duration_{};
+            int64_t next_sample_time_{};
             int64_t frame_index_{};
         };
 
@@ -253,7 +268,8 @@ namespace driscord::media::detail {
             bitrate_ = params.bitrate;
             width_ = params.width;
             height_ = params.height;
-            frame_duration_ = static_cast<int64_t>(std::llround(kHundredNanosecondsPerSecond / params.fps));
+            frame_duration_ = mf_frame_duration(params.fps);
+            next_sample_time_ = 0;
             frame_index_ = 0;
             auto candidates = hardware_h264_activates(d3d_->luid);
             if (candidates.empty())
@@ -296,6 +312,12 @@ namespace driscord::media::detail {
                                         CODECAPI_AVEncCommonRateControlMode,
                                         eAVEncCommonRateControlMode_CBR));
                 set_optional("bitrate", set_uint32(*codec_api_.Get(), CODECAPI_AVEncCommonMeanBitRate, params.bitrate));
+                set_optional(
+                    "max bitrate",
+                    set_uint32(*codec_api_.Get(), CODECAPI_AVEncCommonMaxBitRate, mf_max_bitrate(params.bitrate)));
+                set_optional(
+                    "buffer size",
+                    set_uint32(*codec_api_.Get(), CODECAPI_AVEncCommonBufferSize, mf_buffer_size(params.bitrate)));
                 set_optional("B pictures", set_uint32(*codec_api_.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0));
                 set_optional("GOP size", set_uint32(*codec_api_.Get(), CODECAPI_AVEncMPVGOPSize, kUnboundedGop));
                 set_optional("CABAC", set_boolean(*codec_api_.Get(), CODECAPI_AVEncH264CABACEnable, params.h264_main));
@@ -342,14 +364,18 @@ namespace driscord::media::detail {
             return {};
         }
 
-        std::expected<RateChange, EncoderFault> MfBackend::set_rates(uint32_t bitrate, double) {
+        std::expected<RateChange, EncoderFault> MfBackend::set_rates(uint32_t bitrate, double fps) {
             ensure_com_mta();
-            // The negotiated media type fixes the frame rate; only the bitrate follows.
+            frame_duration_ = mf_frame_duration(fps);
             if (!codec_api_ || bitrate == bitrate_)
                 return RateChange::Applied;
             const HRESULT status = set_uint32(*codec_api_.Get(), CODECAPI_AVEncCommonMeanBitRate, bitrate);
             if (FAILED(status))
                 return failure("SetValue(MeanBitRate)", status);
+            set_optional("max bitrate",
+                         set_uint32(*codec_api_.Get(), CODECAPI_AVEncCommonMaxBitRate, mf_max_bitrate(bitrate)));
+            set_optional("buffer size",
+                         set_uint32(*codec_api_.Get(), CODECAPI_AVEncCommonBufferSize, mf_buffer_size(bitrate)));
             bitrate_ = bitrate;
             return RateChange::Applied;
         }
@@ -394,7 +420,7 @@ namespace driscord::media::detail {
             if (SUCCEEDED(status))
                 status = sample->AddBuffer(buffer.Get());
             if (SUCCEEDED(status))
-                status = sample->SetSampleTime(frame_index_ * frame_duration_);
+                status = sample->SetSampleTime(next_sample_time_);
             if (SUCCEEDED(status))
                 status = sample->SetSampleDuration(frame_duration_);
             if (FAILED(status))
@@ -506,7 +532,7 @@ namespace driscord::media::detail {
         }
 
         std::expected<EncodedFrame, EncoderFault> MfBackend::encode_sample(IMFSample& sample, bool force_key) {
-            if (force_key)
+            if (force_key && codec_api_)
                 set_optional("key frame", set_uint32(*codec_api_.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1));
             bool fed = false;
             for (;;) {
@@ -517,6 +543,7 @@ namespace driscord::media::detail {
                     fed = true;
                     --credits_;
                     ++frame_index_;
+                    next_sample_time_ += frame_duration_;
                 }
                 ComPtr<IMFMediaEvent> event;
                 HRESULT status = events_->GetEvent(0, &event);

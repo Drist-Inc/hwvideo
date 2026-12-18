@@ -173,7 +173,8 @@ namespace driscord::media::detail {
             [[nodiscard]] size_t pending();
 
             void set_callback(webrtc::EncodedImageCallback* callback);
-            void expect(const webrtc::VideoFrame& frame, bool key, webrtc::VideoContentType content);
+            void
+            expect(const webrtc::VideoFrame& frame, int width, int height, bool key, webrtc::VideoContentType content);
             void forget(uint32_t rtp_timestamp);
             void clear();
             [[nodiscard]] std::optional<EncoderFault> take_fault();
@@ -218,17 +219,23 @@ namespace driscord::media::detail {
             callback_ = callback;
         }
 
-        void AsyncFrames::expect(const webrtc::VideoFrame& frame, bool key, webrtc::VideoContentType content) {
+        void AsyncFrames::expect(const webrtc::VideoFrame& frame,
+                                 int width,
+                                 int height,
+                                 bool key,
+                                 webrtc::VideoContentType content) {
             std::scoped_lock lock(mutex_);
-            pending_.push_back({.rtp_timestamp = frame.rtp_timestamp(),
-                                .ntp_time_ms = frame.ntp_time_ms(),
-                                .capture_time_ms = frame.render_time_ms(),
-                                .rotation = frame.rotation(),
-                                .color_space = frame.color_space(),
-                                .width = frame.width(),
-                                .height = frame.height(),
-                                .key = key,
-                                .content = content});
+            pending_.push_back({
+                .rtp_timestamp = frame.rtp_timestamp(),
+                .ntp_time_ms = frame.ntp_time_ms(),
+                .capture_time_ms = frame.render_time_ms(),
+                .rotation = frame.rotation(),
+                .color_space = frame.color_space(),
+                .width = width,
+                .height = height,
+                .key = key,
+                .content = content,
+            });
         }
 
         void AsyncFrames::forget(uint32_t rtp_timestamp) {
@@ -673,7 +680,12 @@ namespace driscord::media::detail {
                 state_ = State::Ready;
                 return;
             }
-            if (bitrate_ == bitrate && fps_ == fps)
+            const uint64_t bitrate_diff = bitrate > bitrate_ ? bitrate - bitrate_ : bitrate_ - bitrate;
+            const bool bitrate_within_hysteresis =
+                bitrate_ > 0 &&
+                bitrate_diff * 100 < static_cast<uint64_t>(bitrate_) * kEncoderRateBitrateHysteresisPercent;
+            const bool fps_within_hysteresis = std::abs(fps - fps_) <= kEncoderRateFpsHysteresis;
+            if (bitrate_within_hysteresis && fps_within_hysteresis)
                 return;
             const auto started = Clock::now();
             LOG_INFO() << "Hardware encoder rates started id=" << backend_id_ << " hardware_owner=" << hardware_.get()
@@ -750,22 +762,28 @@ namespace driscord::media::detail {
             if (state_ == State::Paused ||
                 (frame_types && !frame_types->empty() && frame_types->front() == webrtc::VideoFrameType::kEmptyFrame))
                 return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
-            if (!frame.video_frame_buffer() || frame.width() < 2 || frame.height() < 2 || frame.width() % 2 ||
-                frame.height() % 2)
+            if (!frame.video_frame_buffer() || frame.width() < 2 || frame.height() < 2)
                 return fail({"Invalid input dimensions", false});
+            const int encode_width = frame.width() & ~1;
+            const int encode_height = frame.height() & ~1;
             const EncoderColour colour = colour_of(frame.color_space());
             webrtc::scoped_refptr<webrtc::VideoFrameBuffer> buffer = frame.video_frame_buffer();
+            if (encode_width != buffer->width() || encode_height != buffer->height()) {
+                buffer = buffer->CropAndScale(0, 0, encode_width, encode_height, encode_width, encode_height);
+                if (!buffer || buffer->width() != encode_width || buffer->height() != encode_height)
+                    return fail({"Even dimension crop failed", false});
+            }
             const bool native = backend_->native_input(*buffer);
-            if (state_ == State::Ready || frame.width() != width_ || frame.height() != height_ || colour != colour_ ||
+            if (state_ == State::Ready || encode_width != width_ || encode_height != height_ || colour != colour_ ||
                 native != native_) {
                 const char* reason = state_ == State::Ready
                                          ? open_reason_
-                                         : (frame.width() != width_ || frame.height() != height_
+                                         : (encode_width != width_ || encode_height != height_
                                                 ? "resize"
                                                 : (native != native_ ? "input_path_change" : "colour_change"));
                 colour_ = colour;
                 native_ = native;
-                const int result = open(frame.width(), frame.height(), reason);
+                const int result = open(encode_width, encode_height, reason);
                 if (result != WEBRTC_VIDEO_CODEC_OK)
                     return result;
             }
@@ -785,6 +803,8 @@ namespace driscord::media::detail {
                 if (auto fault = async_->take_fault())
                     return fail(*fault);
                 async_->expect(frame,
+                               encode_width,
+                               encode_height,
                                force_key,
                                codec_.mode == webrtc::VideoCodecMode::kScreensharing
                                    ? webrtc::VideoContentType::SCREENSHARE
@@ -819,8 +839,8 @@ namespace driscord::media::detail {
             hardware_active();
             webrtc::EncodedImage encoded;
             encoded.SetEncodedData(std::move((*result)->data));
-            encoded._encodedWidth = frame.width();
-            encoded._encodedHeight = frame.height();
+            encoded._encodedWidth = encode_width;
+            encoded._encodedHeight = encode_height;
             encoded.SetRtpTimestamp(frame.rtp_timestamp());
             encoded.SetSimulcastIndex(0);
             encoded.ntp_time_ms_ = frame.ntp_time_ms();
