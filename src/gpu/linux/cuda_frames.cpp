@@ -192,6 +192,12 @@ namespace driscord::media::detail {
             const CUdeviceptr luma = slot.nv12 + static_cast<size_t>(y) * slot.pitch + static_cast<size_t>(x);
             const CUdeviceptr chroma = slot.nv12 + slot.pitch * static_cast<size_t>(height_) +
                                        static_cast<size_t>(y / 2) * slot.pitch + static_cast<size_t>(x);
+            // Full-height even crops keep Y and UV consecutive in both pitched buffers.
+            const bool joined = height == height_ && width % 2 == 0 &&
+                                downloaded->StrideY() == downloaded->StrideUV() &&
+                                downloaded->MutableDataUV() ==
+                                    downloaded->MutableDataY() + static_cast<size_t>(height) * downloaded->StrideY();
+            const auto uv_rows = static_cast<size_t>((height + 1) / 2);
             if (!scope.pushed() ||
                 !download(cu,
                           luma,
@@ -199,14 +205,14 @@ namespace driscord::media::detail {
                           downloaded->MutableDataY(),
                           downloaded->StrideY(),
                           static_cast<size_t>(width),
-                          static_cast<size_t>(height)) ||
-                !download(cu,
-                          chroma,
-                          slot.pitch,
-                          downloaded->MutableDataUV(),
-                          downloaded->StrideUV(),
-                          chroma_bytes,
-                          static_cast<size_t>((height + 1) / 2))) {
+                          static_cast<size_t>(height) + (joined ? uv_rows : 0)) ||
+                (!joined && !download(cu,
+                                      chroma,
+                                      slot.pitch,
+                                      downloaded->MutableDataUV(),
+                                      downloaded->StrideUV(),
+                                      chroma_bytes,
+                                      uv_rows))) {
                 LOG_WARNING() << "CUDA readback: NV12 download failed";
                 return nullptr;
             }
