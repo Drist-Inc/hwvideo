@@ -26,18 +26,14 @@
 #include <vector>
 
 namespace driscord::media::detail {
-    namespace {
-        bool h264_hardware_format(const webrtc::SdpVideoFormat& format) {
-            const auto id = webrtc::ParseSdpForH264ProfileLevelId(format.parameters);
-            return webrtc::PayloadStringToCodecType(format.name) == webrtc::kVideoCodecH264 &&
-                   h264_packetization_mode(format) == webrtc::H264PacketizationMode::NonInterleaved && id &&
-                   (id->profile == webrtc::H264Profile::kProfileConstrainedBaseline ||
-                    id->profile == webrtc::H264Profile::kProfileBaseline ||
-                    id->profile == webrtc::H264Profile::kProfileMain);
-        }
-    } // namespace
-
-    bool mf_encodes(const webrtc::SdpVideoFormat& format) { return h264_hardware_format(format); }
+    bool h264_hardware_format(const webrtc::SdpVideoFormat& format) {
+        const auto id = webrtc::ParseSdpForH264ProfileLevelId(format.parameters);
+        return webrtc::PayloadStringToCodecType(format.name) == webrtc::kVideoCodecH264 &&
+               h264_packetization_mode(format) == webrtc::H264PacketizationMode::NonInterleaved && id &&
+               (id->profile == webrtc::H264Profile::kProfileConstrainedBaseline ||
+                id->profile == webrtc::H264Profile::kProfileBaseline ||
+                id->profile == webrtc::H264Profile::kProfileMain);
+    }
 
     bool nvenc_encodes(const NvencDevice& device, const webrtc::SdpVideoFormat& format) {
         const auto type = webrtc::PayloadStringToCodecType(format.name);
@@ -65,7 +61,7 @@ namespace driscord::media::detail {
                 case HardwareBackend::MediaFoundation:
                 case HardwareBackend::Vaapi:
                 case HardwareBackend::VideoToolbox:
-                    return mf_encodes(format);
+                    return h264_hardware_format(format);
             }
             LOG_ERROR() << "hardware_encodes: no backend " << static_cast<int>(found.backend);
             return false;

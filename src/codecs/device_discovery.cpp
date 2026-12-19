@@ -1,5 +1,9 @@
 #include "media/video/codecs/device_discovery.hpp"
+#if !defined(_WIN32) && !defined(__ANDROID__)
+#include "media/video/codecs/platform_h264.hpp"
+#endif
 
+#include <algorithm>
 #include <charconv>
 
 namespace driscord::media::detail {
@@ -73,6 +77,26 @@ namespace driscord::media::detail {
                               {},
                               id,
                               nvenc_device_name(*api, device->ordinal)};
+    }
+#endif
+#if !defined(_WIN32) && !defined(__ANDROID__)
+    std::expected<HardwareDevice, std::string>
+    probe_platform_device(const NvencLoader& load, const std::string& id, VideoEncodingMode mode) {
+        if (mode == VideoEncodingMode::Nvenc)
+            return probe_nvenc_device(load, id);
+
+        const auto encoders = platform_h264_encoders();
+        const auto found = std::ranges::find(encoders, id, &VideoEncoderInfo::id);
+        if (found == encoders.end())
+            return std::unexpected("Selected hardware H.264 encoder is unavailable");
+
+        return HardwareDevice{nullptr,
+                              {},
+                              nullptr,
+                              mode == VideoEncodingMode::Vaapi ? HardwareBackend::Vaapi : HardwareBackend::VideoToolbox,
+                              {},
+                              id,
+                              found->name};
     }
 #endif
 } // namespace driscord::media::detail
