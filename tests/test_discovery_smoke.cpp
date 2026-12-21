@@ -2,10 +2,95 @@
 #include "test_check.hpp"
 
 #include <atomic>
+#include <cstring>
 #include <iostream>
+#include <memory>
 #include <string>
 
 using namespace hwvideo;
+
+namespace {
+    class SpoofedGpuFrame final : public GpuFrame {
+    public:
+        explicit SpoofedGpuFrame(GpuFrameBackend backend)
+            : GpuFrame(backend) {}
+        std::optional<DecodedVideoFrameView> read_back(const GpuVideoFrameView&) const override {
+            return std::nullopt;
+        }
+    };
+
+#if defined(__linux__) && !defined(__ANDROID__)
+    // Minimal mock GL/EGL dispatch table to verify GpuFrameReader::read() safely rejects
+    // spoofed GpuFrame subclasses via dynamic_cast (zero type confusion).
+    void mock_gl_gen_textures(int n, unsigned int* ids) {
+        for (int i = 0; i < n; ++i) ids[i] = static_cast<unsigned int>(i + 1);
+    }
+    void mock_gl_delete_textures(int, const unsigned int*) {}
+    void mock_gl_bind_texture(unsigned int, unsigned int) {}
+    void mock_gl_tex_parameteri(unsigned int, unsigned int, int) {}
+    void mock_gl_tex_image_2d(unsigned int, int, int, int, int, int, unsigned int, unsigned int, const void*) {}
+    void* mock_gl_fence_sync(unsigned int, unsigned int) { return nullptr; }
+    unsigned int mock_gl_client_wait_sync(void*, unsigned int, uint64_t) { return 0x911C; }
+    void mock_gl_delete_sync(void*) {}
+    void mock_gl_flush() {}
+    void mock_gl_finish() {}
+    unsigned int mock_gl_get_error() { return 0; }
+    const unsigned char* mock_gl_get_string(unsigned int name) {
+        if (name == 0x1F02) // GL_VERSION
+            return reinterpret_cast<const unsigned char*>("3.3 Mock");
+        if (name == 0x1F03) // GL_EXTENSIONS
+            return reinterpret_cast<const unsigned char*>("GL_ARB_sync GL_OES_EGL_image");
+        return reinterpret_cast<const unsigned char*>("");
+    }
+    const char* mock_egl_query_string(void*, int) {
+        return "EGL_EXT_image_dma_buf_import EGL_EXT_image_dma_buf_import_modifiers";
+    }
+    int mock_egl_get_error() { return 0x3000; }
+    void* mock_egl_create_image(void*, void*, unsigned int, void*, const int*) { return nullptr; }
+    unsigned int mock_egl_destroy_image(void*, void*) { return 1; }
+    void mock_egl_target_texture(unsigned int, void*) {}
+
+    void (*mock_gl_proc(const char* name))() {
+        if (!name)
+            return nullptr;
+        if (std::strcmp(name, "glGenTextures") == 0)
+            return reinterpret_cast<void (*)()>(mock_gl_gen_textures);
+        if (std::strcmp(name, "glDeleteTextures") == 0)
+            return reinterpret_cast<void (*)()>(mock_gl_delete_textures);
+        if (std::strcmp(name, "glBindTexture") == 0)
+            return reinterpret_cast<void (*)()>(mock_gl_bind_texture);
+        if (std::strcmp(name, "glTexParameteri") == 0)
+            return reinterpret_cast<void (*)()>(mock_gl_tex_parameteri);
+        if (std::strcmp(name, "glTexImage2D") == 0)
+            return reinterpret_cast<void (*)()>(mock_gl_tex_image_2d);
+        if (std::strcmp(name, "glFenceSync") == 0)
+            return reinterpret_cast<void (*)()>(mock_gl_fence_sync);
+        if (std::strcmp(name, "glClientWaitSync") == 0)
+            return reinterpret_cast<void (*)()>(mock_gl_client_wait_sync);
+        if (std::strcmp(name, "glDeleteSync") == 0)
+            return reinterpret_cast<void (*)()>(mock_gl_delete_sync);
+        if (std::strcmp(name, "glFlush") == 0)
+            return reinterpret_cast<void (*)()>(mock_gl_flush);
+        if (std::strcmp(name, "glFinish") == 0)
+            return reinterpret_cast<void (*)()>(mock_gl_finish);
+        if (std::strcmp(name, "glGetError") == 0)
+            return reinterpret_cast<void (*)()>(mock_gl_get_error);
+        if (std::strcmp(name, "glGetString") == 0)
+            return reinterpret_cast<void (*)()>(mock_gl_get_string);
+        if (std::strcmp(name, "eglQueryString") == 0)
+            return reinterpret_cast<void (*)()>(mock_egl_query_string);
+        if (std::strcmp(name, "eglGetError") == 0)
+            return reinterpret_cast<void (*)()>(mock_egl_get_error);
+        if (std::strcmp(name, "eglCreateImageKHR") == 0)
+            return reinterpret_cast<void (*)()>(mock_egl_create_image);
+        if (std::strcmp(name, "eglDestroyImageKHR") == 0)
+            return reinterpret_cast<void (*)()>(mock_egl_destroy_image);
+        if (std::strcmp(name, "glEGLImageTargetTexture2DOES") == 0)
+            return reinterpret_cast<void (*)()>(mock_egl_target_texture);
+        return nullptr;
+    }
+#endif
+} // namespace
 
 int main() {
     // 1. Pluggable log sink
@@ -28,7 +113,7 @@ int main() {
     HWVIDEO_CHECK(!encoding_mode("unknown:123").has_value());
     HWVIDEO_CHECK(!encoding_mode("").has_value());
 
-    // 3. default_encoders & nvenc_label
+    // 3. default_encoders, nvenc_label, HardwareDevice::supports
     const auto defaults = default_encoders();
     HWVIDEO_CHECK(defaults.size() == 2);
     HWVIDEO_CHECK(defaults[0].id == "auto");
@@ -38,7 +123,25 @@ int main() {
     HWVIDEO_CHECK(nvenc_label({0, {true, 4096, 4096}, {false, 0, 0}}) == " / NVENC (AV1)");
     HWVIDEO_CHECK(nvenc_label({0, {false, 0, 0}, {true, 4096, 4096}}) == " / NVENC (H.264)");
 
-    // 4. discover_encoders & probe_device with unavailable loader (safe on headless hosts)
+    HardwareDevice nvenc_h264_only{};
+    nvenc_h264_only.backend = HardwareBackend::Nvenc;
+    nvenc_h264_only.device.h264.supported = true;
+    HWVIDEO_CHECK(!nvenc_h264_only.supports(VideoCodec::Av1));
+    HWVIDEO_CHECK(nvenc_h264_only.supports(VideoCodec::H264));
+
+    HardwareDevice vaapi_dev{};
+    vaapi_dev.backend = HardwareBackend::Vaapi;
+    vaapi_dev.selection_id = "vaapi:/dev/dri/renderD128";
+    HWVIDEO_CHECK(!vaapi_dev.supports(VideoCodec::Av1));
+    HWVIDEO_CHECK(vaapi_dev.supports(VideoCodec::H264));
+
+    // 4. Unified create_encoder_backend() error paths
+    HWVIDEO_CHECK(!create_encoder_backend(nvenc_h264_only).has_value()); // null nvenc api
+    HardwareDevice mf_missing_d3d{};
+    mf_missing_d3d.backend = HardwareBackend::MediaFoundation;
+    HWVIDEO_CHECK(!create_encoder_backend(mf_missing_d3d).has_value());
+
+    // 5. discover_encoders, probe_device, probe_auto_for with unavailable loader
     const NvencLoader no_nvenc = []() -> std::expected<std::shared_ptr<NvencApi>, std::string> {
         return std::unexpected("no GPU in test");
     };
@@ -47,16 +150,46 @@ int main() {
     HWVIDEO_CHECK(!probe_device(no_nvenc, "software").has_value());
     HWVIDEO_CHECK(!probe_device(no_nvenc, "auto").has_value());
     HWVIDEO_CHECK(!probe_device(no_nvenc, "nvenc:notanumber").has_value());
+    HWVIDEO_CHECK(!probe_device(no_nvenc, "nvenc:-1").has_value());
     HWVIDEO_CHECK(!probe_device(no_nvenc, "nvenc:0").has_value());
+    HWVIDEO_CHECK(!probe_auto_for(no_nvenc, VideoCodec::Av1).has_value());
 
-    // 5. Runtime probing APIs must never crash even without hardware drivers
+    // 6. Runtime probing APIs must never crash even without hardware drivers
     (void) load_nvenc_api();
-    (void) load_ffmpeg_api();
-    const auto decode = hardware_decode_support(0);
-    HWVIDEO_CHECK(!decode.av1 && !decode.h264);
+    const auto ffmpeg = load_ffmpeg_api();
+#if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
+    if (ffmpeg) {
+        HWVIDEO_CHECK(ffmpeg->av_hwdevice_ctx_alloc != nullptr);
+        HWVIDEO_CHECK(ffmpeg->av_hwdevice_ctx_init != nullptr);
+    }
+#endif
 
-    // 6. Null GpuFrameReader creation fails safely
-#if !defined(_WIN32) && !defined(__APPLE__)
+    const auto decode = hardware_decode_support(0);
+#if defined(__linux__) || defined(__ANDROID__)
+    // On Linux render_adapter==0 means no DRM render node; on Android hardware decode is unsupported.
+    HWVIDEO_CHECK(!decode.av1 && !decode.h264);
+#else
+    (void) decode;
+#endif
+
+    // 7. Spoofed GpuFrame type-safety exercised through GpuFrameReader::read()
+    const auto spoofed_vaapi = std::make_shared<SpoofedGpuFrame>(GpuFrameBackend::Vaapi);
+    const auto spoofed_cuda = std::make_shared<SpoofedGpuFrame>(GpuFrameBackend::Cuda);
+    HWVIDEO_CHECK(spoofed_vaapi->backend() == GpuFrameBackend::Vaapi);
+#if defined(__linux__) && !defined(__ANDROID__)
+    HWVIDEO_CHECK(GpuFrameReader::create(nullptr, nullptr) == nullptr);
+    HWVIDEO_CHECK(gl_render_adapter(nullptr, nullptr) == 0);
+    int fake_display = 1;
+    if (auto reader = GpuFrameReader::create(&fake_display, mock_gl_proc)) {
+        GpuVideoFrameView view{};
+        view.width = 64;
+        view.height = 64;
+        view.frame = spoofed_vaapi;
+        HWVIDEO_CHECK(reader->read(view) == nullptr);
+        view.frame = spoofed_cuda;
+        HWVIDEO_CHECK(reader->read(view) == nullptr);
+    }
+#elif !defined(_WIN32) && !defined(__APPLE__)
     HWVIDEO_CHECK(GpuFrameReader::create(nullptr, nullptr) == nullptr);
     HWVIDEO_CHECK(gl_render_adapter(nullptr, nullptr) == 0);
 #endif

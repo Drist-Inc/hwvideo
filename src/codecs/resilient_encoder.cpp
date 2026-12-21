@@ -13,8 +13,6 @@
 
 namespace hwvideo {
     namespace {
-        using Clock = std::chrono::steady_clock;
-
         struct Timeout {};
 
         class DeadlineWorker final {
@@ -41,7 +39,7 @@ namespace hwvideo {
                 }
                 state->cv.notify_one();
                 if (future.wait_for(deadline) != std::future_status::ready) {
-                    // Detach the hung worker so caller never blocks on a wedged GPU driver.
+                    // Detach the hung worker so the caller never blocks on a wedged GPU driver.
                     {
                         std::scoped_lock lock(state->mutex);
                         state->stop = true;
@@ -293,23 +291,31 @@ namespace hwvideo {
         Impl(EncoderBackendFactory factory, std::shared_ptr<HardwareHealth> health)
             : factory_(std::move(factory))
             , health_(health ? std::move(health) : std::make_shared<HardwareHealth>())
-            , backend_(make_backend())
-            , name_(backend_->name())
-            , trusted_rc_(backend_->trusted_rate_control()) {
-            attach_async();
+            , backend_(make_backend()) {
+            if (backend_) {
+                name_ = backend_->name();
+                trusted_rc_ = backend_->trusted_rate_control();
+                attach_async();
+            } else {
+                name_ = "Unavailable";
+                state_ = State::Failed;
+            }
         }
 
         ~Impl() {
             close_backend(false);
             if (async_)
                 async_->set_callbacks({}, {});
-            if (backend_) {
+            if (backend_)
                 (void) run(init_deadline_, [](EncoderBackend&) { return true; }, true);
-            }
         }
 
         std::shared_ptr<EncoderBackend> make_backend() {
+            if (!factory_)
+                return nullptr;
             auto backend = factory_();
+            if (!backend)
+                return nullptr;
             auto* ptr = backend.get();
             auto lifetime = health_->track_backend();
             return std::shared_ptr<EncoderBackend>(
@@ -321,6 +327,10 @@ namespace hwvideo {
         }
 
         void attach_async() {
+            if (!backend_) {
+                async_.reset();
+                return;
+            }
             auto candidate = std::make_shared<AsyncQueue>();
             if (backend_->deliver_later(
                     [q = candidate](uint32_t ts, std::expected<EncodedPacket, EncoderFault> pkt) {
@@ -384,7 +394,7 @@ namespace hwvideo {
         void close_backend(bool reuse) {
             if (async_)
                 async_->clear();
-            if (state_ != State::Encoding && (reuse || !opened_settings_))
+            if (!backend_ || (state_ != State::Encoding && (reuse || !opened_settings_)))
                 return;
             state_ = State::Ready;
             if (!reuse)
@@ -402,7 +412,10 @@ namespace hwvideo {
 
         EncodeStatus fail(const EncoderFault& fault) {
             HWVIDEO_LOG_WARNING() << name_ << ": " << fault.message << " (device_lost=" << fault.device_lost << ")";
-            health_->mark_broken(fault.message, fault.device_lost);
+            // Only device-level faults invalidate shared hardware health across sessions;
+            // ordinary configuration/input errors fail only this encoder instance.
+            if (fault.device_lost)
+                health_->mark_broken(fault.message, true);
             close_backend(false);
             state_ = State::Failed;
             return EncodeStatus::FallbackSoftware;
@@ -416,8 +429,12 @@ namespace hwvideo {
         }
 
         EncodeStatus open_backend(int width, int height) {
+            if (!backend_) {
+                state_ = State::Failed;
+                return EncodeStatus::FallbackSoftware;
+            }
             close_backend(true);
-            if (health_->broken())
+            if (!backend_ || health_->broken())
                 return fail({"hardware device unavailable", true});
             const EncoderSettings settings{
                 .codec = config_.codec,
@@ -446,9 +463,15 @@ namespace hwvideo {
         std::expected<void, EncoderFault> configure(const ResilientEncoderConfig& config) {
             std::scoped_lock lock(api_mutex_);
             release_locked();
-            if (config.width < 2 || config.height < 2 || config.width % 2 != 0 || config.height % 2 != 0 ||
-                !std::isfinite(config.max_fps) || config.max_fps < 1.0 ||
-                config.max_fps > static_cast<double>(std::numeric_limits<uint32_t>::max() / 1000)) {
+            if (!backend_) {
+                state_ = State::Failed;
+                return std::unexpected(EncoderFault{"Encoder backend factory returned null", false});
+            }
+            if (config.width < 2 || config.height < 2 || config.width > kMaxFrameDimension ||
+                config.height > kMaxFrameDimension || config.width % 2 != 0 || config.height % 2 != 0 ||
+                !std::isfinite(config.max_fps) || config.max_fps < kMinEncoderFps || config.max_fps > kMaxEncoderFps ||
+                config.init_deadline <= std::chrono::milliseconds::zero() ||
+                config.frame_deadline <= std::chrono::milliseconds::zero()) {
                 return std::unexpected(EncoderFault{"Invalid encoder configuration", false});
             }
             if (health_->broken()) {
@@ -472,16 +495,20 @@ namespace hwvideo {
         }
 
         void set_callbacks(PacketCallback on_packet, DropCallback on_drop) {
-            std::scoped_lock lock(api_mutex_);
-            on_packet_ = std::move(on_packet);
-            on_drop_ = std::move(on_drop);
-            if (async_)
-                async_->set_callbacks(on_packet_, on_drop_);
+            std::shared_ptr<AsyncQueue> async;
+            {
+                std::scoped_lock lock(api_mutex_);
+                on_packet_ = on_packet;
+                on_drop_ = on_drop;
+                async = async_;
+            }
+            if (async)
+                async->set_callbacks(std::move(on_packet), std::move(on_drop));
         }
 
         void set_rates(uint32_t bitrate_bps, double fps) {
             std::scoped_lock lock(api_mutex_);
-            if (state_ == State::Closed || state_ == State::Failed)
+            if (state_ == State::Closed || state_ == State::Failed || !backend_)
                 return;
             if (bitrate_bps == 0) {
                 bitrate_ = 0;
@@ -490,8 +517,7 @@ namespace hwvideo {
                 state_ = State::Paused;
                 return;
             }
-            if (!std::isfinite(fps) || fps < 1.0 ||
-                fps > static_cast<double>(std::numeric_limits<uint32_t>::max() / 1000))
+            if (!std::isfinite(fps) || fps < kMinEncoderFps || fps > kMaxEncoderFps)
                 return;
             if (config_.max_bitrate_bps > 0)
                 bitrate_bps = std::min(bitrate_bps, config_.max_bitrate_bps);
@@ -533,81 +559,95 @@ namespace hwvideo {
         }
 
         EncodeStatus encode(const FrameInput& frame, uint32_t timestamp, bool force_key) {
-            std::scoped_lock lock(api_mutex_);
-            if (state_ == State::Closed)
-                return EncodeStatus::InvalidInput;
-            if (state_ == State::Paused)
-                return EncodeStatus::Paused;
-            if (state_ == State::Failed || health_->broken()) {
-                state_ = State::Failed;
-                return EncodeStatus::FallbackSoftware;
-            }
-            if (async_) {
-                if (auto fault = async_->take_fault())
-                    return fail(*fault);
-            }
-            if (frame.width < 2 || frame.height < 2 || frame.width % 2 != 0 || frame.height % 2 != 0)
-                return EncodeStatus::InvalidInput;
+            PacketCallback packet_cb;
+            std::optional<EncodedResult> sync_result;
+            {
+                std::scoped_lock lock(api_mutex_);
+                if (state_ == State::Closed)
+                    return EncodeStatus::InvalidInput;
+                if (state_ == State::Paused)
+                    return EncodeStatus::Paused;
+                if (state_ == State::Failed || !backend_ || health_->broken()) {
+                    state_ = State::Failed;
+                    return EncodeStatus::FallbackSoftware;
+                }
+                if (async_) {
+                    if (auto fault = async_->take_fault())
+                        return fail(*fault);
+                }
+                if (frame.width < 2 || frame.height < 2 || frame.width > kMaxFrameDimension ||
+                    frame.height > kMaxFrameDimension || frame.width % 2 != 0 || frame.height % 2 != 0)
+                    return EncodeStatus::InvalidInput;
 
-            const bool native = backend_->native_input(frame);
-            if (!native && !frame.i420)
-                return EncodeStatus::InvalidInput;
+                const bool native = backend_->native_input(frame);
+                if (!native) {
+                    if (!frame.i420 || frame.i420->width != frame.width || frame.i420->height != frame.height)
+                        return EncodeStatus::InvalidInput;
+                }
 
-            if (state_ != State::Encoding || frame.width != width_ || frame.height != height_ ||
-                frame.colour != colour_ || native != native_) {
-                colour_ = frame.colour;
-                native_ = native;
-                if (const auto status = open_backend(frame.width, frame.height); status != EncodeStatus::Ok)
-                    return status;
-            }
+                if (state_ != State::Encoding || frame.width != width_ || frame.height != height_ ||
+                    frame.colour != colour_ || native != native_) {
+                    colour_ = frame.colour;
+                    native_ = native;
+                    if (const auto status = open_backend(frame.width, frame.height); status != EncodeStatus::Ok)
+                        return status;
+                }
 
-            const bool key = force_key || sent_ == 0;
-            if (async_) {
-                async_->expect(FrameMeta{
-                    .timestamp = timestamp,
-                    .width = frame.width,
-                    .height = frame.height,
-                    .key_requested = key,
+                const bool key = force_key || sent_ == 0;
+                if (async_) {
+                    async_->expect(FrameMeta{
+                        .timestamp = timestamp,
+                        .width = frame.width,
+                        .height = frame.height,
+                        .key_requested = key,
+                    });
+                }
+
+                // Capture `frame` by value (including any keep_alive/owner shared_ptrs) so a detached
+                // worker thread after a timeout never dereferences caller stack storage.
+                auto encoded = run(frame_deadline_, [frame_copy = frame, timestamp, key](EncoderBackend& backend) {
+                    return backend.encode(frame_copy, timestamp, key);
                 });
+                if (!encoded) {
+                    if (async_)
+                        async_->forget(timestamp);
+                    return timed_out("encode");
+                }
+                if (!*encoded) {
+                    if (async_)
+                        async_->forget(timestamp);
+                    return fail(encoded->error());
+                }
+
+                ++sent_;
+                if (async_ && (*encoded)->data.empty())
+                    return EncodeStatus::QueuedAsync;
+
+                if ((*encoded)->data.empty())
+                    return fail({"Encoder returned empty output", false});
+                if (key && !(*encoded)->key)
+                    return fail({"Encoder did not produce the requested keyframe", false});
+
+                packet_cb = on_packet_;
+                if (packet_cb) {
+                    sync_result = EncodedResult{
+                        .packet = std::move(**encoded),
+                        .timestamp = timestamp,
+                        .width = frame.width,
+                        .height = frame.height,
+                    };
+                }
             }
 
-            auto encoded = run(frame_deadline_, [&frame, timestamp, key](EncoderBackend& backend) {
-                return backend.encode(frame, timestamp, key);
-            });
-            if (!encoded) {
-                if (async_)
-                    async_->forget(timestamp);
-                return timed_out("encode");
-            }
-            if (!*encoded) {
-                if (async_)
-                    async_->forget(timestamp);
-                return fail(encoded->error());
-            }
-
-            ++sent_;
-            if (async_ && (*encoded)->data.empty())
-                return EncodeStatus::QueuedAsync;
-
-            if ((*encoded)->data.empty())
-                return fail({"Encoder returned empty output", false});
-            if (key && !(*encoded)->key)
-                return fail({"Encoder did not produce the requested keyframe", false});
-
-            if (on_packet_) {
-                on_packet_(EncodedResult{
-                    .packet = std::move(**encoded),
-                    .timestamp = timestamp,
-                    .width = frame.width,
-                    .height = frame.height,
-                });
-            }
+            // Deliver outside api_mutex_ so re-entrant callbacks (e.g. set_rates / release) never deadlock.
+            if (packet_cb && sync_result)
+                packet_cb(std::move(*sync_result));
             return EncodeStatus::Ok;
         }
 
         void release_locked() {
             close_backend(false);
-            state_ = State::Closed;
+            state_ = backend_ ? State::Closed : State::Failed;
         }
 
         void release() {

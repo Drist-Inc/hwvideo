@@ -90,7 +90,8 @@ namespace hwvideo {
         if (status != NV_ENC_SUCCESS)
             return std::unexpected("NvEncodeAPIGetMaxSupportedVersion failed: " + std::to_string(status));
         if (supported < ((NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION))
-            return std::unexpected("NVENC API 12.2 requires a newer NVIDIA driver");
+            return std::unexpected("NVENC API " + std::to_string(NVENCAPI_MAJOR_VERSION) + "." +
+                                   std::to_string(NVENCAPI_MINOR_VERSION) + " requires a newer NVIDIA driver");
         api->functions.version = NV_ENCODE_API_FUNCTION_LIST_VER;
         if (api->create_instance(&api->functions) != NV_ENC_SUCCESS)
             return std::unexpected("NvEncodeAPICreateInstance failed");

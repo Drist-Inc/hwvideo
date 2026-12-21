@@ -63,7 +63,7 @@ int main() {
     HWVIDEO_CHECK(empty_nalu[0].payload_size == 0);
     HWVIDEO_CHECK(!h264_has_idr(trailing_sc));
 
-    // Leading garbage before first start code + trailing zeros before 3-byte start code
+    // Leading garbage before first start code + trailing zeros before 4-byte/3-byte start codes
     const std::vector<uint8_t> padded{
         0xFF, 0xEE,
         0x00, 0x00, 0x01, 0x41, 0x11, 0x00, 0x00,
@@ -74,6 +74,49 @@ int main() {
     HWVIDEO_CHECK(padded_nalus[0].payload_offset == 5);
     HWVIDEO_CHECK(padded_nalus[0].payload_size == 2);
     HWVIDEO_CHECK(h264_has_idr(padded));
+
+    // Deterministic fuzz corpus over malformed/adversarial byte streams (0..128 bytes)
+    uint32_t rng = 0xC0FFEE42u;
+    const auto next_byte = [&rng]() -> uint8_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        // Bias toward 0x00, 0x01, 0x65, 0x67, 0x68 to stress start-code boundaries heavily.
+        const uint8_t v = static_cast<uint8_t>(rng & 0xFFu);
+        if (v < 96)
+            return 0x00;
+        if (v < 144)
+            return 0x01;
+        if (v < 160)
+            return 0x65;
+        if (v < 176)
+            return 0x67;
+        if (v < 192)
+            return 0x68;
+        return v;
+    };
+
+    for (size_t trial = 0; trial < 2000; ++trial) {
+        const size_t len = trial % 129;
+        std::vector<uint8_t> buf(len);
+        for (auto& b : buf) b = next_byte();
+
+        const auto found = find_annex_b_nalus(buf);
+        size_t prev_end = 0;
+        for (size_t i = 0; i < found.size(); ++i) {
+            const auto& n = found[i];
+            HWVIDEO_CHECK(n.start_code_offset >= prev_end);
+            HWVIDEO_CHECK(n.payload_offset == n.start_code_offset + 3 || n.payload_offset == n.start_code_offset + 4);
+            HWVIDEO_CHECK(n.payload_offset <= buf.size());
+            HWVIDEO_CHECK(n.payload_size <= buf.size() - n.payload_offset);
+            if (i + 1 < found.size() && n.payload_size > 0)
+                HWVIDEO_CHECK(buf[n.payload_offset + n.payload_size - 1] != 0x00);
+            prev_end = n.payload_offset + n.payload_size;
+        }
+        (void) h264_has_idr(buf);
+        (void) h264_has_sps(buf);
+        (void) h264_has_sps_pps(buf);
+    }
 
     std::cout << "test_bitstream: PASS\n";
     return 0;

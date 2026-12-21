@@ -1,0 +1,29 @@
+@PACKAGE_INIT@
+
+include("${CMAKE_CURRENT_LIST_DIR}/hwvideoTargets.cmake")
+
+if(@HWVIDEO_HAVE_FFMPEG_VALUE@)
+    find_path(_hwvideo_ffmpeg_inc NAMES libavcodec/avcodec.h HINTS "${HWVIDEO_FFMPEG_HEADERS_DIR}")
+    if(_hwvideo_ffmpeg_inc)
+        set_property(TARGET hwvideo::hwvideo APPEND PROPERTY INTERFACE_INCLUDE_DIRECTORIES "${_hwvideo_ffmpeg_inc}")
+    else()
+        set(hwvideo_FOUND FALSE)
+        set(hwvideo_NOT_FOUND_MESSAGE
+            "hwvideo was built with HWVIDEO_HAVE_FFMPEG=1, but libavcodec/avcodec.h was not found. Set HWVIDEO_FFMPEG_HEADERS_DIR.")
+        return()
+    endif()
+endif()
+
+if(@HWVIDEO_HAVE_NVENC_VALUE@)
+    find_path(_hwvideo_nvenc_inc NAMES ffnvcodec/nvEncodeAPI.h HINTS "${HWVIDEO_NV_CODEC_HEADERS_DIR}")
+    if(_hwvideo_nvenc_inc)
+        set_property(TARGET hwvideo::hwvideo APPEND PROPERTY INTERFACE_INCLUDE_DIRECTORIES "${_hwvideo_nvenc_inc}")
+    else()
+        set(hwvideo_FOUND FALSE)
+        set(hwvideo_NOT_FOUND_MESSAGE
+            "hwvideo was built with HWVIDEO_HAVE_NVENC=1, but ffnvcodec/nvEncodeAPI.h was not found. Set HWVIDEO_NV_CODEC_HEADERS_DIR.")
+        return()
+    endif()
+endif()
+
+check_required_components(hwvideo)

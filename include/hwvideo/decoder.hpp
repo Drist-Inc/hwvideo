@@ -13,9 +13,12 @@ namespace hwvideo {
 
     struct EncodedInput {
         std::span<const uint8_t> data;
+        // Caller-defined presentation/RTP timestamp preserved verbatim in DecodedCallback.
         uint32_t timestamp = 0;
+        // Optional wall-clock timestamp in milliseconds (converted to microseconds when non-zero).
         int64_t ntp_time_ms = 0;
         bool keyframe = false;
+        // Optional encoded picture dimensions (falls back to decoded AVFrame dimensions if 0).
         uint32_t encoded_width = 0;
         uint32_t encoded_height = 0;
         std::optional<VideoColor> color;
@@ -61,6 +64,11 @@ namespace hwvideo {
                                                                       std::unique_ptr<FfmpegFrames> frames);
 #endif
 
+    // Probes hardware decoding capabilities for `render_adapter`:
+    // - Linux: DRM render node dev_t (0 = none -> returns {false, false}).
+    // - Windows: DXGI adapter LUID (0 = first video-capable adapter).
+    // - macOS: ignored (queries VideoToolbox system support).
+    // - Android: always returns {false, false}.
     [[nodiscard]] DecodeSupport hardware_decode_support(int64_t render_adapter);
 
 } // namespace hwvideo

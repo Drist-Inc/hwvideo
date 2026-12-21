@@ -2,12 +2,14 @@
 
 #include "hwvideo/types.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <expected>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace hwvideo {
@@ -31,6 +33,13 @@ namespace hwvideo {
         EncoderColour colour{};
         bool native = false;
     };
+
+    [[nodiscard]] inline bool valid_encoder_settings(const EncoderSettings& settings) noexcept {
+        return settings.width >= 2 && settings.height >= 2 && settings.width <= kMaxFrameDimension &&
+               settings.height <= kMaxFrameDimension && (settings.width % 2) == 0 && (settings.height % 2) == 0 &&
+               settings.bitrate > 0 && std::isfinite(settings.fps) && settings.fps >= kMinEncoderFps &&
+               settings.fps <= kMaxEncoderFps;
+    }
 
     struct EncodedPacket {
         std::vector<uint8_t> data;
@@ -56,12 +65,13 @@ namespace hwvideo {
         CvPixelBuffer,
     };
 
+    // Tagged handle for zero-copy GPU encoder input.
+    // Construct via the named factory methods below to guarantee a valid backend contract:
+    // - D3d11Texture:  NV12 ID3D11Texture2D* belonging to the encoder's D3D11 device.
+    // - CudaNv12:      2D-pitched NV12 CUdeviceptr on `device_ordinal` with 4-byte aligned `pitch`.
+    // - CvPixelBuffer: retained or owner-guarded NV12 CVPixelBufferRef.
     struct NativeFrameHandle {
         NativeFrameKind kind = NativeFrameKind::None;
-        // Opaque platform payload:
-        // - D3d11Texture: ID3D11Texture2D* (NV12) or platform-specific descriptor
-        // - CudaNv12: pointer to CudaNv12Frame
-        // - CvPixelBuffer: CVPixelBufferRef
         const void* handle = nullptr;
         uint32_t pitch = 0;
         int device_ordinal = -1;
@@ -70,6 +80,52 @@ namespace hwvideo {
         std::shared_ptr<const void> owner;
 
         [[nodiscard]] bool valid() const noexcept { return kind != NativeFrameKind::None && handle != nullptr; }
+
+        [[nodiscard]] static NativeFrameHandle from_d3d11_texture(void* id3d11_texture2d,
+                                                                  uint64_t pool_revision = 0,
+                                                                  size_t slot_index = 0,
+                                                                  std::shared_ptr<const void> owner = {}) {
+            return NativeFrameHandle{
+                .kind = id3d11_texture2d ? NativeFrameKind::D3d11Texture : NativeFrameKind::None,
+                .handle = id3d11_texture2d,
+                .pitch = 0,
+                .device_ordinal = -1,
+                .pool_revision = pool_revision,
+                .slot_index = slot_index,
+                .owner = std::move(owner),
+            };
+        }
+
+        [[nodiscard]] static NativeFrameHandle from_cuda_nv12(uintptr_t cu_device_ptr,
+                                                              uint32_t pitch,
+                                                              int device_ordinal,
+                                                              uint64_t pool_revision = 0,
+                                                              size_t slot_index = 0,
+                                                              std::shared_ptr<const void> owner = {}) {
+            const bool ok = cu_device_ptr != 0 && pitch > 0 && (pitch % 4) == 0 && device_ordinal >= 0;
+            return NativeFrameHandle{
+                .kind = ok ? NativeFrameKind::CudaNv12 : NativeFrameKind::None,
+                .handle = ok ? reinterpret_cast<const void*>(cu_device_ptr) : nullptr,
+                .pitch = ok ? pitch : 0,
+                .device_ordinal = ok ? device_ordinal : -1,
+                .pool_revision = pool_revision,
+                .slot_index = slot_index,
+                .owner = std::move(owner),
+            };
+        }
+
+        [[nodiscard]] static NativeFrameHandle from_cv_pixel_buffer(const void* cv_pixel_buffer,
+                                                                    std::shared_ptr<const void> owner = {}) {
+            return NativeFrameHandle{
+                .kind = cv_pixel_buffer ? NativeFrameKind::CvPixelBuffer : NativeFrameKind::None,
+                .handle = cv_pixel_buffer,
+                .pitch = 0,
+                .device_ordinal = -1,
+                .pool_revision = 0,
+                .slot_index = 0,
+                .owner = std::move(owner),
+            };
+        }
     };
 
     struct FrameInput {
@@ -82,6 +138,11 @@ namespace hwvideo {
 
     using EncodedOutput = std::function<void(uint32_t timestamp, std::expected<EncodedPacket, EncoderFault>)>;
 
+    // Hardware encoder backend contract.
+    // Asynchronous backends (where `deliver_later()` returns true) must deliver outputs in
+    // submission order (zero B-frame reordering) using the submission timestamp provided to
+    // `encode()`. Callers using `ResilientEncoder` must supply distinct timestamps for
+    // concurrently in-flight frames.
     class EncoderBackend {
     public:
         virtual ~EncoderBackend() = default;

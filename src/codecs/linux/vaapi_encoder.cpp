@@ -6,6 +6,8 @@
 
 #if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
 
+#include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <filesystem>
 #include <span>
@@ -14,8 +16,17 @@
 
 namespace hwvideo {
     namespace {
-        std::unexpected<EncoderFault> fault(std::string message) {
+        std::unexpected<EncoderFault> config_fault(std::string message) {
+            return std::unexpected(EncoderFault{std::move(message), false});
+        }
+
+        std::unexpected<EncoderFault> device_fault(std::string message) {
             return std::unexpected(EncoderFault{std::move(message), true});
+        }
+
+        std::unexpected<EncoderFault> ffmpeg_fault(const char* operation, int status) {
+            const bool lost = status == AVERROR(EIO) || status == AVERROR(ENODEV) || status == AVERROR(ENXIO);
+            return std::unexpected(EncoderFault{std::string(operation) + " (" + std::to_string(status) + ")", lost});
         }
 
         class VaapiBackend final : public EncoderBackend {
@@ -38,7 +49,7 @@ namespace hwvideo {
             const std::string name_;
             std::shared_ptr<const FfmpegApi> api_;
             uint32_t bitrate_ = 0;
-            long fps_ = 0;
+            int fps_ = 0;
             AVBufferRef* device_ = nullptr;
             AVBufferRef* pool_ = nullptr;
             AVCodecContext* context_ = nullptr;
@@ -76,8 +87,10 @@ namespace hwvideo {
         bool VaapiBackend::trusted_rate_control() const { return true; }
 
         std::expected<RateChange, EncoderFault> VaapiBackend::set_rates(uint32_t bitrate, double fps) {
-            // libavcodec fixes the VA-API rate control when the encoder opens.
-            return bitrate == bitrate_ && std::lround(fps) == fps_ ? RateChange::Applied : RateChange::NeedsReopen;
+            const double safe_fps = std::clamp(std::isfinite(fps) ? fps : kMinEncoderFps, kMinEncoderFps, kMaxEncoderFps);
+            // libavcodec fixes VA-API rate control when the encoder opens.
+            return bitrate == bitrate_ && static_cast<int>(std::lround(safe_fps)) == fps_ ? RateChange::Applied
+                                                                                          : RateChange::NeedsReopen;
         }
 
         void VaapiBackend::close() {
@@ -91,22 +104,24 @@ namespace hwvideo {
 
         std::expected<void, EncoderFault> VaapiBackend::open(const EncoderSettings& settings) {
             close();
+            if (!valid_encoder_settings(settings))
+                return config_fault("Invalid VA-API encoder settings");
             if (settings.codec != VideoCodec::H264 || !id_.starts_with(kNodePrefix))
-                return fault("Selected encoder is unavailable");
+                return config_fault("Selected VA-API encoder is unavailable");
             if (!api_)
                 api_ = load_ffmpeg_api();
             if (!api_)
-                return fault("Selected encoder is unavailable");
+                return config_fault("FFmpeg runtime libraries unavailable");
             const auto node = id_.substr(6);
-            const auto fps = static_cast<int>(std::lround(settings.fps));
+            const int fps = static_cast<int>(std::lround(std::clamp(settings.fps, kMinEncoderFps, kMaxEncoderFps)));
             const auto* codec = api_->avcodec_find_encoder_by_name("h264_vaapi");
             if (!codec)
-                return fault("FFmpeg has no VA-API H.264 encoder");
+                return config_fault("FFmpeg has no VA-API H.264 encoder");
             // Keep the driver connection across rate changes to avoid repeated iHD initialization.
             if (!device_)
                 device_ = detail::create_vaapi_device(*api_, node);
             if (!device_)
-                return fault("Cannot open VA-API render device " + node);
+                return device_fault("Cannot open VA-API render device " + node);
             if (pool_) {
                 const auto* frames = reinterpret_cast<const AVHWFramesContext*>(pool_->data);
                 if (frames->width != settings.width || frames->height != settings.height)
@@ -115,7 +130,7 @@ namespace hwvideo {
             if (!pool_) {
                 pool_ = api_->av_hwframe_ctx_alloc(device_);
                 if (!pool_)
-                    return fault("Cannot allocate VA-API frame pool");
+                    return config_fault("Cannot allocate VA-API frame pool");
                 auto* frames = reinterpret_cast<AVHWFramesContext*>(pool_->data);
                 frames->format = AV_PIX_FMT_VAAPI;
                 frames->sw_format = AV_PIX_FMT_NV12;
@@ -124,12 +139,12 @@ namespace hwvideo {
                 frames->initial_pool_size = 4;
                 if (api_->av_hwframe_ctx_init(pool_) < 0) {
                     api_->av_buffer_unref(&pool_);
-                    return fault("VA-API NV12 surfaces are unavailable");
+                    return config_fault("VA-API NV12 surfaces are unavailable");
                 }
             }
             context_ = api_->avcodec_alloc_context3(codec);
             if (!context_)
-                return fault("Cannot allocate VA-API encoder");
+                return config_fault("Cannot allocate VA-API encoder");
             context_->width = settings.width;
             context_->height = settings.height;
             context_->time_base = {1, fps};
@@ -143,16 +158,20 @@ namespace hwvideo {
 #else
             context_->profile = settings.h264_main ? FF_PROFILE_H264_MAIN : FF_PROFILE_H264_CONSTRAINED_BASELINE;
 #endif
+            context_->color_primaries = static_cast<AVColorPrimaries>(settings.colour.primaries);
+            context_->color_trc = static_cast<AVColorTransferCharacteristic>(settings.colour.transfer);
+            context_->colorspace = static_cast<AVColorSpace>(settings.colour.matrix);
+            context_->color_range = settings.colour.full_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
             context_->flags |= AV_CODEC_FLAG_LOW_DELAY;
             context_->hw_frames_ctx = api_->av_buffer_ref(pool_);
             api_->av_opt_set_int(context_->priv_data, "async_depth", 1, 0);
             if (api_->avcodec_open2(context_, codec, nullptr) < 0)
-                return fault("VA-API does not support this H.264 configuration");
+                return config_fault("VA-API does not support this H.264 configuration");
             mapped_ = api_->av_frame_alloc();
             hardware_ = api_->av_frame_alloc();
             packet_ = api_->av_packet_alloc();
             if (!mapped_ || !hardware_ || !packet_)
-                return fault("Cannot allocate VA-API input/output");
+                return config_fault("Cannot allocate VA-API input/output");
             pts_ = 0;
             bitrate_ = settings.bitrate;
             fps_ = fps;
@@ -163,15 +182,20 @@ namespace hwvideo {
         VaapiBackend::encode(const FrameInput& input, uint32_t, bool key) {
             if (!input.i420 || !context_ || input.i420->width != context_->width ||
                 input.i420->height != context_->height)
-                return fault("VA-API input does not match the session");
+                return config_fault("VA-API input does not match the session");
             const auto& frame = *input.i420;
             api_->av_frame_unref(hardware_);
             api_->av_frame_unref(mapped_);
-            if (api_->av_hwframe_get_buffer(pool_, hardware_, 0) < 0)
-                return fault("VA-API frame upload failed");
+            if (const int status = api_->av_hwframe_get_buffer(pool_, hardware_, 0); status < 0)
+                return ffmpeg_fault("VA-API frame upload failed", status);
             mapped_->format = AV_PIX_FMT_NV12;
-            if (api_->av_hwframe_map(mapped_, hardware_, AV_HWFRAME_MAP_WRITE | AV_HWFRAME_MAP_OVERWRITE) < 0)
-                return fault("VA-API frame mapping failed");
+            if (const int status = api_->av_hwframe_map(mapped_, hardware_, AV_HWFRAME_MAP_WRITE | AV_HWFRAME_MAP_OVERWRITE);
+                status < 0)
+                return ffmpeg_fault("VA-API frame mapping failed", status);
+            if (!mapped_->data[0] || !mapped_->data[1]) {
+                api_->av_frame_unref(mapped_);
+                return config_fault("VA-API mapped surface has null planes");
+            }
             const bool converted = i420_to_nv12(frame.y,
                                                 frame.y_stride,
                                                 frame.u,
@@ -186,18 +210,20 @@ namespace hwvideo {
                                                 frame.height);
             api_->av_frame_unref(mapped_);
             if (!converted)
-                return fault("NV12 conversion failed");
+                return config_fault("NV12 conversion failed");
             hardware_->pts = pts_++;
             hardware_->pict_type = key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
-            if (api_->avcodec_send_frame(context_, hardware_) < 0)
-                return fault("VA-API encoding failed");
+            if (const int status = api_->avcodec_send_frame(context_, hardware_); status < 0)
+                return ffmpeg_fault("VA-API encoding failed", status);
             api_->av_packet_unref(packet_);
-            if (api_->avcodec_receive_packet(context_, packet_) < 0 || !packet_->size)
-                return fault("VA-API did not produce a low-latency frame");
+            if (const int status = api_->avcodec_receive_packet(context_, packet_); status < 0)
+                return ffmpeg_fault("VA-API receive packet failed", status);
+            if (packet_->size <= 0 || static_cast<size_t>(packet_->size) > kMaxBitstreamBytes || !packet_->data)
+                return config_fault("VA-API did not produce a low-latency frame");
             const auto bytes = std::span(packet_->data, static_cast<size_t>(packet_->size));
             const bool idr = h264_has_idr(bytes);
             if (key && !idr)
-                return fault("VA-API did not produce the requested IDR frame");
+                return config_fault("VA-API did not produce the requested IDR frame");
             return EncodedPacket{std::vector<uint8_t>(bytes.begin(), bytes.end()), idr};
         }
     } // namespace

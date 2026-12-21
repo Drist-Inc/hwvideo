@@ -1,4 +1,5 @@
 #include "hwvideo/frame_geometry.hpp"
+#include "hwvideo/types.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -9,9 +10,8 @@
 namespace hwvideo {
     namespace {
         int scaled_edge(int source, int64_t numerator, int denominator) {
-            return static_cast<int>(std::clamp<int64_t>((static_cast<int64_t>(source) * numerator) / denominator,
-                                                        1,
-                                                        source));
+            return static_cast<int>(
+                std::clamp<int64_t>((static_cast<int64_t>(source) * numerator) / denominator, 1, source));
         }
 
         int round_even_down(int value, int minimum) { return std::max(minimum, value & ~1); }
@@ -48,8 +48,8 @@ namespace hwvideo {
             return std::nullopt;
         const int x = current.source.x + static_cast<int>(x_offset);
         const int y = current.source.y + static_cast<int>(y_offset);
-        const int width =
-            std::min(scaled_edge(current.source.width, crop.width, current.width), current.source.width - static_cast<int>(x_offset));
+        const int width = std::min(scaled_edge(current.source.width, crop.width, current.width),
+                                   current.source.width - static_cast<int>(x_offset));
         const int height = std::min(scaled_edge(current.source.height, crop.height, current.height),
                                     current.source.height - static_cast<int>(y_offset));
         if (width <= 0 || height <= 0)
@@ -81,7 +81,8 @@ namespace hwvideo {
                       int dst_stride_uv,
                       int width,
                       int height) {
-        if (!src_y || !src_u || !src_v || !dst_y || !dst_uv || width <= 0 || height <= 0)
+        if (!src_y || !src_u || !src_v || !dst_y || !dst_uv || width <= 0 || height <= 0 ||
+            width > kMaxFrameDimension || height > kMaxFrameDimension)
             return false;
         const int uv_width = (width + 1) / 2;
         const int uv_height = (height + 1) / 2;
@@ -119,7 +120,8 @@ namespace hwvideo {
                       int dst_stride_v,
                       int width,
                       int height) {
-        if (!src_y || !src_uv || !dst_y || !dst_u || !dst_v || width <= 0 || height <= 0)
+        if (!src_y || !src_uv || !dst_y || !dst_u || !dst_v || width <= 0 || height <= 0 ||
+            width > kMaxFrameDimension || height > kMaxFrameDimension)
             return false;
         const int uv_width = (width + 1) / 2;
         const int uv_height = (height + 1) / 2;

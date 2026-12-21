@@ -15,6 +15,7 @@ namespace hwvideo {
     namespace {
         using Clock = std::chrono::steady_clock;
         constexpr size_t kMaxPendingMetadata = 64;
+        constexpr int kMaxH264Refs = 16;
 
         const char* decoder_name(VideoCodec codec) {
             switch (codec) {
@@ -33,6 +34,16 @@ namespace hwvideo {
             if (bt601)
                 return full ? VideoColor::Bt601Full : VideoColor::Bt601Limited;
             return full ? VideoColor::Bt709Full : VideoColor::Bt709Limited;
+        }
+
+        int64_t safe_ms_to_us(int64_t ms) noexcept {
+            constexpr int64_t kMaxMs = std::numeric_limits<int64_t>::max() / 1000;
+            constexpr int64_t kMinMs = std::numeric_limits<int64_t>::min() / 1000;
+            if (ms > kMaxMs)
+                return std::numeric_limits<int64_t>::max();
+            if (ms < kMinMs)
+                return std::numeric_limits<int64_t>::min();
+            return ms * 1000;
         }
 
         class FfmpegDecoder final : public VideoDecoder {
@@ -57,6 +68,8 @@ namespace hwvideo {
             struct Metadata {
                 uint32_t timestamp = 0;
                 int64_t ntp_time_ms = 0;
+                uint32_t encoded_width = 0;
+                uint32_t encoded_height = 0;
                 std::optional<VideoColor> color;
             };
 
@@ -75,6 +88,7 @@ namespace hwvideo {
             AVFrame* frame_ = nullptr;
             DecodedCallback callback_;
             State state_ = State::Unconfigured;
+            uint64_t generation_ = 0;
             int64_t next_pts_ = 0;
             std::map<int64_t, Metadata> pending_;
         };
@@ -99,6 +113,7 @@ namespace hwvideo {
             api_->avcodec_free_context(&context_);
             pending_.clear();
             state_ = State::Unconfigured;
+            ++generation_;
             const auto* codec = find_hardware_decoder(*api_, codec_, frames_->format());
             if (!codec) {
                 HWVIDEO_LOG_WARNING() << frames_->name() << " " << decoder_name(codec_)
@@ -143,6 +158,7 @@ namespace hwvideo {
             api_->av_buffer_unref(&device_);
             pending_.clear();
             state_ = State::Unconfigured;
+            ++generation_;
         }
 
         const char* FfmpegDecoder::name() const { return frames_->name(); }
@@ -171,7 +187,7 @@ namespace hwvideo {
                                                                &pool) < 0)
                         return false;
                     reinterpret_cast<AVHWFramesContext*>(pool->data)->initial_pool_size =
-                        std::max(context.refs, 1) + kH264DecodeSurfaceMargin;
+                        std::clamp(context.refs, 1, kMaxH264Refs) + kH264DecodeSurfaceMargin;
                     if (api_->av_hwframe_ctx_init(pool) < 0) {
                         api_->av_buffer_unref(&pool);
                         return false;
@@ -201,7 +217,8 @@ namespace hwvideo {
                 return DecodeStatus::Uninitialized;
             if (state_ == State::Failed)
                 return DecodeStatus::FallbackSoftware;
-            if (input.data.empty() || input.data.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
+            if (input.data.empty() || input.data.size() > kMaxBitstreamBytes ||
+                input.data.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
                 return DecodeStatus::InvalidInput;
             if (state_ == State::AwaitingKeyframe && !input.keyframe)
                 return DecodeStatus::NeedKeyframe;
@@ -216,6 +233,7 @@ namespace hwvideo {
                     return fail("resolution change", AVERROR(EIO));
             }
             state_ = State::Decoding;
+            const auto decode_generation = generation_;
             const auto started = Clock::now();
             const auto pts = ++next_pts_;
             while (pending_.size() >= kMaxPendingMetadata) pending_.erase(pending_.begin());
@@ -223,6 +241,8 @@ namespace hwvideo {
                              Metadata{
                                  .timestamp = input.timestamp,
                                  .ntp_time_ms = input.ntp_time_ms,
+                                 .encoded_width = input.encoded_width,
+                                 .encoded_height = input.encoded_height,
                                  .color = input.color,
                              });
             packet_->data = const_cast<uint8_t*>(input.data.data());
@@ -236,7 +256,7 @@ namespace hwvideo {
                 return fail("packet decoding", sent);
             bool delivered = false;
             bool dropped = false;
-            while (true) {
+            while (generation_ == decode_generation && context_ && frame_) {
                 const int received = api_->avcodec_receive_frame(context_, frame_);
                 if (received == AVERROR(EAGAIN))
                     break;
@@ -270,6 +290,9 @@ namespace hwvideo {
                 state_ = State::AwaitingKeyframe;
                 return DecodeStatus::NeedKeyframe;
             }
+            if (frame_->width <= 0 || frame_->height <= 0 || frame_->width > kMaxFrameDimension ||
+                frame_->height > kMaxFrameDimension)
+                return fail("invalid frame dimensions", AVERROR_INVALIDDATA);
             const auto metadata = pending_.find(frame_->pts);
             if (metadata == pending_.end())
                 return fail("frame timestamp", static_cast<int>(frame_->pts));
@@ -277,6 +300,14 @@ namespace hwvideo {
             pending_.erase(metadata);
             const int width = frame_->width;
             const int height = frame_->height;
+            const int encoded_width =
+                stamp.encoded_width > 0 && stamp.encoded_width <= static_cast<uint32_t>(kMaxFrameDimension)
+                    ? static_cast<int>(stamp.encoded_width)
+                    : width;
+            const int encoded_height =
+                stamp.encoded_height > 0 && stamp.encoded_height <= static_cast<uint32_t>(kMaxFrameDimension)
+                    ? static_cast<int>(stamp.encoded_height)
+                    : height;
             const auto colour = stamp.color.value_or(frame_colour(*frame_));
             auto gpu = frames_->take(*frame_);
             api_->av_frame_unref(frame_);
@@ -286,13 +317,16 @@ namespace hwvideo {
                 .frame = std::move(gpu),
                 .width = width,
                 .height = height,
-                .encoded_width = width,
-                .encoded_height = height,
-                .timestamp_us = stamp.ntp_time_ms * 1000,
+                .encoded_width = encoded_width,
+                .encoded_height = encoded_height,
+                .timestamp = stamp.timestamp,
+                .timestamp_us = safe_ms_to_us(stamp.ntp_time_ms),
                 .color = colour,
             };
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
-            callback_(view, static_cast<int32_t>(std::min<int64_t>(elapsed, std::numeric_limits<int32_t>::max())));
+            auto cb = callback_;
+            if (cb)
+                cb(view, static_cast<int32_t>(std::min<int64_t>(elapsed, std::numeric_limits<int32_t>::max())));
             return DecodeStatus::Ok;
         }
 

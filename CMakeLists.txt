@@ -1,16 +1,34 @@
 cmake_minimum_required(VERSION 3.24)
-project(hwvideo VERSION 0.1.0 LANGUAGES CXX)
+project(hwvideo VERSION 0.2.0 LANGUAGES CXX)
+
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
 
 if(APPLE)
     enable_language(OBJCXX)
 endif()
 
 option(HWVIDEO_BUILD_TESTS "Build hwvideo unit tests and Z3 verification" ON)
+option(HWVIDEO_INSTALL "Generate CMake install and package config rules" ON)
+option(HWVIDEO_ENABLE_FFMPEG "Enable runtime-loaded FFmpeg backends when headers are found" ON)
+option(HWVIDEO_ENABLE_NVENC "Enable runtime-loaded NVENC/CUDA backends when headers are found" ON)
 option(HWVIDEO_ENABLE_SANITIZERS "Enable ASan + UBSan" OFF)
 option(HWVIDEO_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 option(HWVIDEO_REQUIRE_Z3 "Fail configure if python3+z3 are unavailable for formal checks" OFF)
 set(HWVIDEO_NV_CODEC_HEADERS_DIR "" CACHE PATH "Optional path to nv-codec-headers include directory (containing ffnvcodec/)")
 set(HWVIDEO_FFMPEG_HEADERS_DIR "" CACHE PATH "Optional path to FFmpeg headers directory (containing libavcodec/ and libavutil/)")
+
+if(HWVIDEO_ENABLE_SANITIZERS AND HWVIDEO_ENABLE_TSAN)
+    message(FATAL_ERROR "HWVIDEO_ENABLE_SANITIZERS and HWVIDEO_ENABLE_TSAN are mutually exclusive")
+endif()
+
+if(MSVC AND (HWVIDEO_ENABLE_SANITIZERS OR HWVIDEO_ENABLE_TSAN))
+    message(FATAL_ERROR "HWVIDEO_ENABLE_SANITIZERS / HWVIDEO_ENABLE_TSAN are not supported on MSVC")
+endif()
+
+if(HWVIDEO_REQUIRE_Z3 AND NOT HWVIDEO_BUILD_TESTS)
+    message(FATAL_ERROR "HWVIDEO_REQUIRE_Z3=ON requires HWVIDEO_BUILD_TESTS=ON")
+endif()
 
 set(HWVIDEO_SOURCES
     src/log.cpp
@@ -44,13 +62,15 @@ elseif(APPLE)
         src/codecs/macos/videotoolbox_encoder.cpp
         src/gpu/macos/videotoolbox_frames.mm
     )
-elseif(UNIX)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     list(APPEND HWVIDEO_SOURCES
         src/codecs/linux/device_discovery.cpp
         src/codecs/linux/vaapi_encoder.cpp
         src/gpu/linux/ffmpeg_frames.cpp
         src/gpu/linux/gl_frame_reader.cpp
     )
+else()
+    message(FATAL_ERROR "hwvideo: unsupported target platform '${CMAKE_SYSTEM_NAME}' (supported: Linux, Windows, macOS, Android)")
 endif()
 
 add_library(hwvideo STATIC ${HWVIDEO_SOURCES})
@@ -62,40 +82,64 @@ set_target_properties(hwvideo PROPERTIES CXX_EXTENSIONS OFF)
 target_include_directories(hwvideo
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-# Optional header-only detection for runtime-loaded FFmpeg (dlopen / LoadLibrary, zero link dependency)
-find_path(HWVIDEO_DETECTED_FFMPEG_INC
-    NAMES libavcodec/avcodec.h
-    HINTS "${HWVIDEO_FFMPEG_HEADERS_DIR}"
-)
-if(HWVIDEO_DETECTED_FFMPEG_INC)
-    target_include_directories(hwvideo SYSTEM PUBLIC "${HWVIDEO_DETECTED_FFMPEG_INC}")
-    target_compile_definitions(hwvideo PUBLIC HWVIDEO_HAVE_FFMPEG=1)
-    message(STATUS "hwvideo: FFmpeg headers found at ${HWVIDEO_DETECTED_FFMPEG_INC} (runtime dlopen only)")
-else()
-    target_compile_definitions(hwvideo PUBLIC HWVIDEO_HAVE_FFMPEG=0)
-    message(STATUS "hwvideo: FFmpeg headers not found; VA-API / FFmpeg hardware decode backends disabled")
+# Optional header-only detection for runtime-loaded FFmpeg (dlopen / LoadLibrary, zero link dependency).
+# Disabled on Android where desktop FFmpeg hardware decode is unsupported.
+set(HWVIDEO_HAVE_FFMPEG_VALUE 0)
+if(HWVIDEO_ENABLE_FFMPEG AND NOT ANDROID)
+    find_path(HWVIDEO_DETECTED_FFMPEG_INC
+        NAMES libavcodec/avcodec.h
+        HINTS "${HWVIDEO_FFMPEG_HEADERS_DIR}"
+    )
+    if(HWVIDEO_DETECTED_FFMPEG_INC)
+        target_include_directories(hwvideo SYSTEM PUBLIC $<BUILD_INTERFACE:${HWVIDEO_DETECTED_FFMPEG_INC}>)
+        set(HWVIDEO_HAVE_FFMPEG_VALUE 1)
+        message(STATUS "hwvideo: FFmpeg headers found at ${HWVIDEO_DETECTED_FFMPEG_INC} (runtime dlopen only)")
+    else()
+        message(STATUS "hwvideo: FFmpeg headers not found; VA-API / FFmpeg hardware decode backends disabled")
+    endif()
 endif()
+target_compile_definitions(hwvideo PUBLIC HWVIDEO_HAVE_FFMPEG=${HWVIDEO_HAVE_FFMPEG_VALUE})
 
-# Optional header-only detection for runtime-loaded NVENC / CUDA (dlopen / LoadLibrary, zero link dependency)
-find_path(HWVIDEO_DETECTED_NVENC_INC
-    NAMES ffnvcodec/nvEncodeAPI.h
-    HINTS "${HWVIDEO_NV_CODEC_HEADERS_DIR}"
-)
-if(HWVIDEO_DETECTED_NVENC_INC)
-    target_include_directories(hwvideo SYSTEM PUBLIC "${HWVIDEO_DETECTED_NVENC_INC}")
-    target_compile_definitions(hwvideo PUBLIC HWVIDEO_HAVE_NVENC=1)
-    message(STATUS "hwvideo: nv-codec-headers found at ${HWVIDEO_DETECTED_NVENC_INC} (runtime dlopen only)")
-else()
-    target_compile_definitions(hwvideo PUBLIC HWVIDEO_HAVE_NVENC=0)
-    message(STATUS "hwvideo: nv-codec-headers not found; NVENC / CUDA backends disabled")
+# Optional header-only detection for runtime-loaded NVENC / CUDA (dlopen / LoadLibrary, zero link dependency).
+set(HWVIDEO_HAVE_NVENC_VALUE 0)
+if(HWVIDEO_ENABLE_NVENC AND NOT ANDROID AND NOT APPLE)
+    find_path(HWVIDEO_DETECTED_NVENC_INC
+        NAMES ffnvcodec/nvEncodeAPI.h
+        HINTS "${HWVIDEO_NV_CODEC_HEADERS_DIR}"
+    )
+    if(HWVIDEO_DETECTED_NVENC_INC)
+        target_include_directories(hwvideo SYSTEM PUBLIC $<BUILD_INTERFACE:${HWVIDEO_DETECTED_NVENC_INC}>)
+        set(HWVIDEO_HAVE_NVENC_VALUE 1)
+        message(STATUS "hwvideo: nv-codec-headers found at ${HWVIDEO_DETECTED_NVENC_INC} (runtime dlopen only)")
+    else()
+        message(STATUS "hwvideo: nv-codec-headers not found; NVENC / CUDA backends disabled")
+    endif()
 endif()
+target_compile_definitions(hwvideo PUBLIC HWVIDEO_HAVE_NVENC=${HWVIDEO_HAVE_NVENC_VALUE})
 
-if(UNIX AND NOT APPLE AND NOT ANDROID)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
+    find_path(HWVIDEO_EGL_INCLUDE_DIR NAMES EGL/egl.h)
+    find_path(HWVIDEO_EGLEXT_INCLUDE_DIR NAMES EGL/eglext.h)
+    find_path(HWVIDEO_GL_INCLUDE_DIR NAMES GL/gl.h)
+    find_path(HWVIDEO_GLEXT_INCLUDE_DIR NAMES GL/glext.h)
+    if(HWVIDEO_EGL_INCLUDE_DIR AND HWVIDEO_EGLEXT_INCLUDE_DIR AND HWVIDEO_GL_INCLUDE_DIR AND HWVIDEO_GLEXT_INCLUDE_DIR)
+        target_include_directories(hwvideo SYSTEM PRIVATE
+            "${HWVIDEO_EGL_INCLUDE_DIR}"
+            "${HWVIDEO_EGLEXT_INCLUDE_DIR}"
+            "${HWVIDEO_GL_INCLUDE_DIR}"
+            "${HWVIDEO_GLEXT_INCLUDE_DIR}"
+        )
+        target_compile_definitions(hwvideo PRIVATE HWVIDEO_HAVE_GL_READER=1)
+        message(STATUS "hwvideo: EGL/OpenGL headers found; zero-copy GL frame reader enabled")
+    else()
+        target_compile_definitions(hwvideo PRIVATE HWVIDEO_HAVE_GL_READER=0)
+        message(STATUS "hwvideo: EGL/OpenGL headers incomplete or missing; building headless stub GpuFrameReader")
+    endif()
     target_link_libraries(hwvideo PRIVATE dl pthread)
 elseif(WIN32)
     target_link_libraries(hwvideo PRIVATE d3d11 dxgi mf mfplat mfuuid ole32)
@@ -126,6 +170,36 @@ function(hwvideo_apply_flags target)
 endfunction()
 
 hwvideo_apply_flags(hwvideo)
+
+if(HWVIDEO_INSTALL)
+    install(TARGETS hwvideo
+        EXPORT hwvideoTargets
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    )
+    install(DIRECTORY include/hwvideo DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+    install(EXPORT hwvideoTargets
+        FILE hwvideoTargets.cmake
+        NAMESPACE hwvideo::
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/hwvideo"
+    )
+    configure_package_config_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/hwvideoConfig.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/hwvideoConfig.cmake"
+        INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/hwvideo"
+    )
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/hwvideoConfigVersion.cmake"
+        VERSION "${PROJECT_VERSION}"
+        COMPATIBILITY SameMajorVersion
+    )
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/hwvideoConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/hwvideoConfigVersion.cmake"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/hwvideo"
+    )
+endif()
 
 if(HWVIDEO_BUILD_TESTS)
     enable_testing()

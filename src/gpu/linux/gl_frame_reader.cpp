@@ -2,6 +2,11 @@
 #include "hwvideo/frame_reader.hpp"
 #include "hwvideo/log.hpp"
 
+#if !defined(HWVIDEO_HAVE_GL_READER)
+#define HWVIDEO_HAVE_GL_READER 1
+#endif
+
+#if HWVIDEO_HAVE_GL_READER
 #define EGL_NO_X11
 #define MESA_EGL_NO_X11_HEADERS
 #include <EGL/egl.h>
@@ -12,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <limits>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -70,6 +76,8 @@ namespace hwvideo::detail {
     }
 
     std::vector<int32_t> dma_buf_image_attributes(const AVDRMFrameDescriptor& frame, int layer, int width, int height) {
+        if (width < 2 || height < 2 || width > kMaxFrameDimension || height > kMaxFrameDimension)
+            return {};
         if (frame.nb_layers != 2 || layer < 0 || layer > 1 || frame.nb_objects < 1 ||
             frame.nb_objects > AV_DRM_MAX_PLANES)
             return {};
@@ -89,6 +97,10 @@ namespace hwvideo::detail {
             if (plane.object_index < 0 || plane.object_index >= frame.nb_objects)
                 return {};
             const auto& object = frame.objects[plane.object_index];
+            if (object.fd < 0 || plane.offset < 0 || plane.pitch <= 0 ||
+                static_cast<uint64_t>(plane.offset) > std::numeric_limits<uint32_t>::max() ||
+                static_cast<uint64_t>(plane.pitch) > std::numeric_limits<uint32_t>::max())
+                return {};
             append_dma_buf_plane(attributes,
                                  static_cast<size_t>(index),
                                  object.fd,
@@ -341,7 +353,7 @@ namespace hwvideo {
         size_t begin(size_t index, std::shared_ptr<const GpuFrame> lease);
         [[nodiscard]] std::optional<size_t> share(const GpuFrame* frame);
         [[nodiscard]] std::optional<size_t> spare();
-        void generate(Pair& pair, PairKind kind, int width, int height);
+        [[maybe_unused]] void generate(Pair& pair, PairKind kind, int width, int height);
         [[nodiscard]] std::optional<size_t> read_dma_buf(const GpuVideoFrameView& view);
         [[nodiscard]] bool import_image(GLuint texture, const std::vector<int32_t>& attributes);
         [[nodiscard]] std::optional<size_t> read_cuda(const GpuVideoFrameView& view);
@@ -521,13 +533,17 @@ namespace hwvideo {
 #if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
         if (import != DmaBufImport::Available)
             return std::nullopt;
-        const auto& frame = static_cast<const detail::VaapiFrame&>(*view.frame);
-        const auto* descriptor = frame.descriptor();
+        const auto* frame = dynamic_cast<const detail::VaapiFrame*>(view.frame.get());
+        if (!frame)
+            return std::nullopt;
+        const auto* descriptor = frame->descriptor();
         if (!descriptor)
             return std::nullopt;
         const int width = view.texture_width();
         const int height = view.texture_height();
-        const auto& identity = frame.identity();
+        if (width < 2 || height < 2)
+            return std::nullopt;
+        const auto& identity = frame->identity();
         for (size_t index = 0; identity[0] && index < pairs.size(); ++index) {
             const auto& pair = pairs[index];
             if (pair.kind == PairKind::DmaBuf && pair.state == PairState::Free && pair.identity == identity &&
@@ -586,10 +602,13 @@ namespace hwvideo {
 #if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
         if (!cuda_ready())
             return std::nullopt;
-        const auto& frame = static_cast<const detail::CudaFrame&>(*view.frame);
-        if (!frame.context() || cuda->cu->cuCtxPushCurrent(frame.context()) != CUDA_SUCCESS)
+        const auto* frame = dynamic_cast<const detail::CudaFrame*>(view.frame.get());
+        const int width = view.texture_width();
+        const int height = view.texture_height();
+        if (!frame || width < 2 || height < 2 || !frame->context() ||
+            cuda->cu->cuCtxPushCurrent(frame->context()) != CUDA_SUCCESS)
             return std::nullopt;
-        const auto index = cuda_pair(frame, view.texture_width(), view.texture_height());
+        const auto index = cuda_pair(*frame, width, height);
         CUcontext popped = nullptr;
         cuda->cu->cuCtxPopCurrent(&popped);
         if (!index)
@@ -773,3 +792,17 @@ namespace hwvideo {
     }
 
 } // namespace hwvideo
+
+#else
+
+namespace hwvideo {
+    struct GpuFrameReader::Impl {};
+    GpuFrameReader::GpuFrameReader(std::shared_ptr<Impl> impl)
+        : impl_(std::move(impl)) {}
+    GpuFrameReader::~GpuFrameReader() = default;
+    std::unique_ptr<GpuFrameReader> GpuFrameReader::create(void*, GlProc) { return nullptr; }
+    std::unique_ptr<GpuFrameRead> GpuFrameReader::read(const GpuVideoFrameView&) { return nullptr; }
+    int64_t gl_render_adapter(void*, GpuFrameReader::GlProc) { return 0; }
+} // namespace hwvideo
+
+#endif

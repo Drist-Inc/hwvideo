@@ -49,6 +49,42 @@ namespace hwvideo {
         return detail::probe_platform_device(load, id, *mode);
     }
 
+    std::expected<HardwareDevice, std::string> probe_auto(const NvencLoader& load, bool allow_h264) {
+        auto av1 = probe_auto_for(load, VideoCodec::Av1);
+        if (av1 || !allow_h264)
+            return av1;
+        return probe_auto_for(load, VideoCodec::H264);
+    }
+
+    std::expected<std::shared_ptr<EncoderBackend>, std::string> create_encoder_backend(const HardwareDevice& device) {
+        switch (device.backend) {
+            case HardwareBackend::Nvenc: {
+                auto backend = create_nvenc_backend(device.nvenc, device.device.ordinal, device.d3d);
+                if (!backend)
+                    return std::unexpected("NVENC backend unavailable");
+                return backend;
+            }
+            case HardwareBackend::MediaFoundation: {
+#if defined(_WIN32)
+                auto backend = create_mf_backend(device.d3d, device.mft_name);
+                if (!backend)
+                    return std::unexpected("Media Foundation backend unavailable");
+                return backend;
+#else
+                return std::unexpected("Media Foundation is only available on Windows");
+#endif
+            }
+            case HardwareBackend::Vaapi:
+            case HardwareBackend::VideoToolbox: {
+                auto backend = create_platform_h264_backend(device.selection_id);
+                if (!backend)
+                    return std::unexpected("Platform H.264 backend unavailable");
+                return backend;
+            }
+        }
+        return std::unexpected("Unsupported hardware encoder backend");
+    }
+
     namespace detail {
 #if !defined(__ANDROID__)
         std::expected<HardwareDevice, std::string> probe_nvenc_device(const NvencLoader& load, const std::string& id) {
@@ -57,7 +93,7 @@ namespace hwvideo {
                 int value{};
                 const auto end = id.data() + id.size();
                 const auto result = std::from_chars(id.data() + separator + 1, end, value);
-                if (result.ec != std::errc{} || result.ptr != end)
+                if (result.ec != std::errc{} || result.ptr != end || value < 0)
                     return std::unexpected("Invalid NVIDIA GPU identifier");
                 ordinal = value;
             }

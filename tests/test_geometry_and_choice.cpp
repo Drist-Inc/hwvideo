@@ -1,10 +1,13 @@
 #include "hwvideo/adapter_choice.hpp"
+#include "hwvideo/encoder.hpp"
 #include "hwvideo/frame_geometry.hpp"
 #include "hwvideo/readback_buffers.hpp"
+#include "hwvideo/types.hpp"
 #include "test_check.hpp"
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -28,29 +31,55 @@ int main() {
     const auto nv12_small = fit_nv12_within(3, 3, 2, 2);
     HWVIDEO_CHECK((nv12_small == FrameSize{2, 2}));
 
-    // 2. crop_and_scale
+    // 2. GpuVideoFrameView::texture_width/height overflow & edge safety
+    GpuVideoFrameView edge_view{};
+    edge_view.width = 0;
+    edge_view.height = -5;
+    HWVIDEO_CHECK(edge_view.texture_width() == 0 && edge_view.texture_height() == 0);
+    edge_view.width = 1921;
+    edge_view.height = 1081;
+    HWVIDEO_CHECK(edge_view.texture_width() == 1922 && edge_view.texture_height() == 1082);
+    edge_view.width = std::numeric_limits<int>::max();
+    edge_view.height = std::numeric_limits<int>::max();
+    HWVIDEO_CHECK(edge_view.texture_width() == kMaxFrameDimension && edge_view.texture_height() == kMaxFrameDimension);
+
+    // 3. valid_encoder_settings & NativeFrameHandle named constructors
+    HWVIDEO_CHECK(valid_encoder_settings({VideoCodec::H264, false, 1920, 1080, 4'000'000, 60.0, {}, false}));
+    HWVIDEO_CHECK(!valid_encoder_settings({VideoCodec::H264, false, 1921, 1080, 4'000'000, 60.0, {}, false}));
+    HWVIDEO_CHECK(!valid_encoder_settings({VideoCodec::H264, false, kMaxFrameDimension + 2, 1080, 4'000'000, 60.0, {}, false}));
+    HWVIDEO_CHECK(!valid_encoder_settings({VideoCodec::H264, false, 1920, 1080, 0, 60.0, {}, false}));
+    HWVIDEO_CHECK(!valid_encoder_settings({VideoCodec::H264, false, 1920, 1080, 4'000'000, std::nan(""), {}, false}));
+    HWVIDEO_CHECK(!valid_encoder_settings({VideoCodec::H264, false, 1920, 1080, 4'000'000, 1e9, {}, false}));
+
+    int dummy_tex = 0;
+    HWVIDEO_CHECK(NativeFrameHandle::from_d3d11_texture(&dummy_tex, 1, 2).valid());
+    HWVIDEO_CHECK(!NativeFrameHandle::from_d3d11_texture(nullptr).valid());
+    HWVIDEO_CHECK(NativeFrameHandle::from_cuda_nv12(0x1000, 1920, 0, 1, 0).valid());
+    HWVIDEO_CHECK(!NativeFrameHandle::from_cuda_nv12(0x1000, 1922, 0).valid()); // pitch not 4-byte aligned
+    HWVIDEO_CHECK(!NativeFrameHandle::from_cuda_nv12(0x1000, 1920, -1).valid());
+    HWVIDEO_CHECK(NativeFrameHandle::from_cv_pixel_buffer(&dummy_tex).valid());
+    HWVIDEO_CHECK(!NativeFrameHandle::from_cv_pixel_buffer(nullptr).valid());
+
+    // 4. crop_and_scale
     const TextureView full{{0, 0, 1920, 1080}, 1920, 1080};
     const auto half = crop_and_scale(full, {480, 270, 960, 540}, 640, 360);
     HWVIDEO_CHECK(half.has_value());
     HWVIDEO_CHECK((half->source == PixelRect{480, 270, 960, 540}));
     HWVIDEO_CHECK(half->width == 640 && half->height == 360);
 
-    // Chained crop_and_scale
     const auto quarter = crop_and_scale(*half, {160, 90, 320, 180}, 320, 180);
     HWVIDEO_CHECK(quarter.has_value());
     HWVIDEO_CHECK((quarter->source == PixelRect{720, 405, 480, 270}));
 
-    // Reject out-of-bounds and invalid dimensions
     HWVIDEO_CHECK(!crop_and_scale(full, {-1, 0, 100, 100}, 100, 100));
     HWVIDEO_CHECK(!crop_and_scale(full, {1900, 0, 100, 100}, 100, 100));
     HWVIDEO_CHECK(!crop_and_scale(full, {0, 0, 0, 100}, 100, 100));
     HWVIDEO_CHECK(!crop_and_scale(full, {0, 0, 100, 100}, 0, 100));
 
-    // Overflow guard on large source.x
     const TextureView near_max{{std::numeric_limits<int>::max() - 10, 0, 100, 100}, 100, 100};
     HWVIDEO_CHECK(!crop_and_scale(near_max, {50, 0, 50, 100}, 50, 100));
 
-    // 3. next_free_slot
+    // 5. next_free_slot
     const std::array<bool, 4> busy1{true, true, false, true};
     HWVIDEO_CHECK(next_free_slot(busy1, 0) == 2);
     HWVIDEO_CHECK(next_free_slot(busy1, 3) == 2);
@@ -60,7 +89,7 @@ int main() {
     HWVIDEO_CHECK(!next_free_slot(all_busy, 0).has_value());
     HWVIDEO_CHECK(!next_free_slot({}, 0).has_value());
 
-    // 4. choose_adapter
+    // 6. choose_adapter
     const std::vector<AdapterCandidate> adapters{
         {0x8086, 1, false, true},
         {kNvidiaVendor, 2, true, true},
@@ -78,7 +107,7 @@ int main() {
     HWVIDEO_CHECK(nvidia_mf.has_value() && nvidia_mf->index == 0 &&
                   nvidia_mf->backend == HardwareBackend::MediaFoundation);
 
-    // 5. i420_to_nv12 <-> nv12_to_i420 exact round-trip (with padded strides & odd size)
+    // 7. i420_to_nv12 <-> nv12_to_i420 exact round-trip (with padded strides & odd size)
     for (const auto [w, h] : std::array<std::pair<int, int>, 2>{{{16, 12}, {15, 9}}}) {
         const int uv_w = (w + 1) / 2;
         const int uv_h = (h + 1) / 2;
@@ -146,12 +175,36 @@ int main() {
         }
     }
 
-    // Reject bad strides / null pointers
+    // Reject bad strides, null pointers, and oversized dimensions (overflow defense)
     std::array<uint8_t, 64> dummy{};
     HWVIDEO_CHECK(!i420_to_nv12(nullptr, 8, dummy.data(), 4, dummy.data(), 4, dummy.data(), 8, dummy.data(), 8, 8, 8));
     HWVIDEO_CHECK(!i420_to_nv12(dummy.data(), 4, dummy.data(), 4, dummy.data(), 4, dummy.data(), 8, dummy.data(), 8, 8, 8));
+    HWVIDEO_CHECK(!i420_to_nv12(dummy.data(),
+                                std::numeric_limits<int>::max(),
+                                dummy.data(),
+                                std::numeric_limits<int>::max(),
+                                dummy.data(),
+                                std::numeric_limits<int>::max(),
+                                dummy.data(),
+                                std::numeric_limits<int>::max(),
+                                dummy.data(),
+                                std::numeric_limits<int>::max(),
+                                std::numeric_limits<int>::max(),
+                                2));
+    HWVIDEO_CHECK(!nv12_to_i420(dummy.data(),
+                                kMaxFrameDimension + 2,
+                                dummy.data(),
+                                kMaxFrameDimension + 2,
+                                dummy.data(),
+                                kMaxFrameDimension + 2,
+                                dummy.data(),
+                                kMaxFrameDimension + 2,
+                                dummy.data(),
+                                kMaxFrameDimension + 2,
+                                kMaxFrameDimension + 2,
+                                2));
 
-    // 6. ReadbackBuffers reuse, generation change, and multi-thread safety
+    // 8. ReadbackBuffers reuse, generation change, and multi-thread safety
     ReadbackBuffers pool;
     const uint8_t* first_ptr = nullptr;
     {

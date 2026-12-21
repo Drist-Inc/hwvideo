@@ -23,6 +23,8 @@ namespace hwvideo {
             for (const auto& adapter : enumerate_hardware_adapters(api ? *api : nullptr)) {
                 const auto& id = adapter.d3d->id;
                 if (adapter.backend == HardwareBackend::Nvenc) {
+                    if (!h264 && !adapter.nvenc.av1.supported)
+                        continue;
                     result.push_back({"nvenc:" + id, adapter.d3d->name + nvenc_label(adapter.nvenc), true, {}});
                 } else if (h264) {
                     const auto usable = probe_hardware_h264(adapter.d3d->luid);
@@ -80,11 +82,52 @@ namespace hwvideo {
         }
     } // namespace detail
 
-    std::expected<HardwareDevice, std::string> probe_auto(const NvencLoader& load, bool h264) {
-        auto found = probe_device(load, "nvenc");
-        if (found || !h264)
-            return found;
-        return probe_device(load, "mf");
+    std::expected<HardwareDevice, std::string> probe_auto_for(const NvencLoader& load, VideoCodec codec) {
+        auto api_res = load ? load() : std::unexpected(std::string("NVENC loader unavailable"));
+        const auto api = api_res ? *api_res : nullptr;
+        auto adapters = detail::enumerate_hardware_adapters(api);
+
+        for (const auto& adapter : adapters) {
+            if (adapter.backend != HardwareBackend::Nvenc)
+                continue;
+            const bool ok = codec == VideoCodec::Av1 ? adapter.nvenc.av1.supported : adapter.nvenc.h264.supported;
+            if (ok) {
+                return HardwareDevice{api,
+                                      adapter.nvenc,
+                                      adapter.d3d,
+                                      HardwareBackend::Nvenc,
+                                      {},
+                                      "nvenc:" + adapter.d3d->id,
+                                      adapter.d3d->name};
+            }
+        }
+
+        if (codec != VideoCodec::H264)
+            return std::unexpected(api_res ? "No AV1-capable NVENC adapter found" : api_res.error());
+
+        // Try all Media Foundation H.264 adapters (non-NVIDIA first, then any remaining) until one activates.
+        std::string last_error = "No usable hardware H.264 Media Foundation adapter";
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const auto& adapter : adapters) {
+                if (adapter.backend != HardwareBackend::MediaFoundation)
+                    continue;
+                const bool is_nvidia = adapter.d3d->vendor == kNvidiaVendor;
+                if ((pass == 0 && is_nvidia) || (pass == 1 && !is_nvidia))
+                    continue;
+                if (auto usable = detail::probe_hardware_h264(adapter.d3d->luid)) {
+                    return HardwareDevice{nullptr,
+                                          {},
+                                          adapter.d3d,
+                                          HardwareBackend::MediaFoundation,
+                                          adapter.mft_name,
+                                          "mf:" + adapter.d3d->id,
+                                          adapter.d3d->name};
+                } else {
+                    last_error = usable.error();
+                }
+            }
+        }
+        return std::unexpected(last_error);
     }
 
     std::vector<VideoEncoderInfo> platform_h264_encoders() { return {}; }

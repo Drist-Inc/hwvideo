@@ -5,6 +5,7 @@
 #include <mftransform.h>
 #include <objbase.h>
 
+#include <bit>
 #include <sstream>
 #include <utility>
 #include <vector>
@@ -13,6 +14,24 @@ namespace hwvideo::detail {
     using Microsoft::WRL::ComPtr;
 
     namespace {
+        // Explicit GUID and dynamic lookup for MFT_ENUM_ADAPTER_LUID / MFTEnum2 so builds
+        // remain portable across both MSVC Windows SDK and MinGW-w64 headers.
+        constexpr GUID kMftEnumAdapterLuid{
+            0x1d39518c, 0xe220, 0x4da8, {0xa0, 0x7f, 0xba, 0x17, 0x25, 0x52, 0xd6, 0xb1}};
+
+        using MftEnum2Fn = HRESULT(STDAPICALLTYPE*)(GUID,
+                                                    UINT32,
+                                                    const MFT_REGISTER_TYPE_INFO*,
+                                                    const MFT_REGISTER_TYPE_INFO*,
+                                                    IMFAttributes*,
+                                                    IMFActivate***,
+                                                    UINT32*);
+
+        MftEnum2Fn resolve_mft_enum2() {
+            const HMODULE mfplat = GetModuleHandleW(L"mfplat.dll");
+            return mfplat ? std::bit_cast<MftEnum2Fn>(GetProcAddress(mfplat, "MFTEnum2")) : nullptr;
+        }
+
         struct MediaFoundationGuard {
             ~MediaFoundationGuard() {
                 if (started)
@@ -33,26 +52,29 @@ namespace hwvideo::detail {
     } // namespace
 
     std::vector<ComPtr<IMFActivate>> hardware_h264_activates(const LUID& luid) {
+        const auto mft_enum2 = resolve_mft_enum2();
+        if (!mft_enum2)
+            return {};
         MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_NV12};
         MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, MFVideoFormat_H264};
         ComPtr<IMFAttributes> attributes;
         if (FAILED(MFCreateAttributes(&attributes, 1)) ||
-            FAILED(attributes->SetBlob(MFT_ENUM_ADAPTER_LUID, reinterpret_cast<const UINT8*>(&luid), sizeof(luid))))
+            FAILED(attributes->SetBlob(kMftEnumAdapterLuid, reinterpret_cast<const UINT8*>(&luid), sizeof(luid))))
             return {};
         IMFActivate** activates = nullptr;
         UINT32 count = 0;
-        const HRESULT enumerated = MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER,
-                                            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-                                            &input,
-                                            &output,
-                                            attributes.Get(),
-                                            &activates,
-                                            &count);
+        const HRESULT enumerated = mft_enum2(MFT_CATEGORY_VIDEO_ENCODER,
+                                             MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                                             &input,
+                                             &output,
+                                             attributes.Get(),
+                                             &activates,
+                                             &count);
         if (FAILED(enumerated) || !activates)
             return {};
         std::vector<ComPtr<IMFActivate>> result;
         for (UINT32 i = 0; i < count; ++i) {
-            activates[i]->SetBlob(MFT_ENUM_ADAPTER_LUID, reinterpret_cast<const UINT8*>(&luid), sizeof(luid));
+            activates[i]->SetBlob(kMftEnumAdapterLuid, reinterpret_cast<const UINT8*>(&luid), sizeof(luid));
             result.emplace_back(activates[i]);
             activates[i]->Release();
         }

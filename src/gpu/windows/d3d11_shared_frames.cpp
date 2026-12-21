@@ -453,6 +453,9 @@ namespace hwvideo {
             std::scoped_lock device(device_lock_);
             D3D11_TEXTURE2D_DESC desc{};
             frame.texture->GetDesc(&desc);
+            if (desc.Width < 2 || desc.Height < 2 || desc.Width > static_cast<UINT>(kMaxFrameDimension) ||
+                desc.Height > static_cast<UINT>(kMaxFrameDimension))
+                return std::nullopt;
             const int width = static_cast<int>(desc.Width);
             const int height = static_cast<int>(desc.Height);
             const bool cacheable = width == current_width_ && height == current_height_;
@@ -474,6 +477,10 @@ namespace hwvideo {
             D3D11_MAPPED_SUBRESOURCE mapped{};
             if (FAILED(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
                 return std::nullopt;
+            if (!mapped.pData || mapped.RowPitch < stride) {
+                context_->Unmap(staging.Get(), 0);
+                return std::nullopt;
+            }
             for (size_t row = 0; row < rows; ++row)
                 std::memcpy(pixels.get() + row * stride,
                             static_cast<const uint8_t*>(mapped.pData) + row * mapped.RowPitch,
@@ -488,6 +495,7 @@ namespace hwvideo {
                 .height = height,
                 .encoded_width = view.encoded_width,
                 .encoded_height = view.encoded_height,
+                .timestamp = view.timestamp,
                 .timestamp_us = view.timestamp_us,
                 .color = view.color,
                 .format = DecodedVideoFormat::Nv12,
@@ -654,8 +662,8 @@ namespace hwvideo {
     std::unique_ptr<GpuFrameRead> GpuFrameReader::read(const GpuVideoFrameView& frame) {
         if (!frame.frame || frame.frame->backend() != GpuFrameBackend::D3d11)
             return nullptr;
-        auto decoded = std::static_pointer_cast<const detail::D3d11Frame>(frame.frame);
-        if (decoded->frames->luid() != impl_->luid)
+        auto decoded = std::dynamic_pointer_cast<const detail::D3d11Frame>(frame.frame);
+        if (!decoded || decoded->frames->luid() != impl_->luid)
             return nullptr;
         const auto opened = decoded->frames->open(*decoded, *impl_->device.Get(), *impl_->device5.Get(), impl_->shared);
         if (!opened)

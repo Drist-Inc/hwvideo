@@ -233,8 +233,8 @@ namespace hwvideo {
         }
 
         void NvencBackend::set_rate_config(uint32_t bitrate, double fps) {
-            const double safe_fps = std::max(1.0, fps);
-            params_.frameRateNum = static_cast<uint32_t>(std::llround(safe_fps * 1000));
+            const double safe_fps = std::clamp(std::isfinite(fps) ? fps : kMinEncoderFps, kMinEncoderFps, kMaxEncoderFps);
+            params_.frameRateNum = static_cast<uint32_t>(std::llround(safe_fps * 1000.0));
             params_.frameRateDen = 1000;
             auto& rc = config_.rcParams;
             rc.averageBitRate = bitrate;
@@ -246,6 +246,8 @@ namespace hwvideo {
 
         std::expected<void, EncoderFault> NvencBackend::open(const EncoderSettings& open_params) {
             close();
+            if (!valid_encoder_settings(open_params))
+                return std::unexpected(EncoderFault{"Invalid NVENC encoder settings", false});
             codec_ = open_params.codec;
             native_ = open_params.native;
             if (auto opened = session_.open(ordinal_, native_device(d3d_)); !opened) {
@@ -364,6 +366,9 @@ namespace hwvideo {
 
         std::expected<EncodedPacket, EncoderFault>
         NvencBackend::encode_i420(const I420FrameView& i420, uint32_t rtp_timestamp, bool force_key) {
+            if (i420.width != static_cast<int>(params_.encodeWidth) ||
+                i420.height != static_cast<int>(params_.encodeHeight))
+                return std::unexpected(driver_error("I420 dimensions do not match NVENC session", NV_ENC_ERR_INVALID_PARAM));
             const auto& f = session_.functions();
             const auto& buffer = buffers_[frame_index_ % buffers_.size()];
             NV_ENC_LOCK_INPUT_BUFFER input{};
@@ -420,6 +425,14 @@ namespace hwvideo {
                 NV_ENC_REGISTER_RESOURCE resource{};
                 resource.version = NV_ENC_REGISTER_RESOURCE_VER;
 #if defined(_WIN32)
+                if (!d3d_ || !d3d_->device)
+                    return std::unexpected(driver_error("Missing Direct3D 11 device", NV_ENC_ERR_INVALID_PTR));
+                auto* texture = static_cast<ID3D11Texture2D*>(const_cast<void*>(native.handle));
+                Microsoft::WRL::ComPtr<ID3D11Device> texture_device;
+                texture->GetDevice(&texture_device);
+                if (texture_device.Get() != d3d_->device.Get())
+                    return std::unexpected(driver_error("Direct3D 11 texture belongs to another device",
+                                                        NV_ENC_ERR_INVALID_PARAM));
                 resource.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
 #elif defined(__linux__)
                 if (native.pitch == 0 || native.pitch % 4 != 0)
@@ -497,8 +510,8 @@ namespace hwvideo {
             if (bytes && output.bitstreamSizeInBytes && codec_ == VideoCodec::H264)
                 key = h264_has_idr({bytes, output.bitstreamSizeInBytes});
             // hwEncodeStatus is a completion state, not an NVENCSTATUS error code.
-            if (!bytes || !output.bitstreamSizeInBytes || output.outputTimeStamp != picture.inputTimeStamp ||
-                output.temporalId != 0 || (force_key && !key)) {
+            if (!bytes || !output.bitstreamSizeInBytes || output.bitstreamSizeInBytes > kMaxBitstreamBytes ||
+                output.outputTimeStamp != picture.inputTimeStamp || output.temporalId != 0 || (force_key && !key)) {
                 f.nvEncUnlockBitstream(session_.handle(), buffer.output);
                 return std::unexpected(driver_error("Unexpected encoder output", NV_ENC_ERR_GENERIC));
             }

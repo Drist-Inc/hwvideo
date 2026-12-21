@@ -76,8 +76,20 @@ namespace hwvideo {
             return result;
         }
 
-        std::unexpected<EncoderFault> fault(std::string message) {
+        std::unexpected<EncoderFault> config_fault(std::string message) {
+            return std::unexpected(EncoderFault{std::move(message), false});
+        }
+
+        std::unexpected<EncoderFault> device_fault(std::string message) {
             return std::unexpected(EncoderFault{std::move(message), true});
+        }
+
+        bool checked_add_nalu(size_t& total, size_t payload_size) noexcept {
+            if (payload_size > kMaxBitstreamBytes || total > kMaxBitstreamBytes - 4 ||
+                payload_size > kMaxBitstreamBytes - 4 - total)
+                return false;
+            total += 4 + payload_size;
+            return true;
         }
 
         std::expected<std::vector<uint8_t>, std::string> annex_b(CMSampleBufferRef sample) {
@@ -92,9 +104,10 @@ namespace hwvideo {
                                                                    &parameter_size,
                                                                    &count,
                                                                    &length_size) != noErr ||
-                length_size < 1 || length_size > 4)
+                length_size < 1 || length_size > 4 || count > 64)
                 return std::unexpected("Invalid VideoToolbox H.264 description");
             std::vector<std::pair<const uint8_t*, size_t>> sets;
+            sets.reserve(count);
             size_t total = 0;
             for (size_t i = 0; i < count; ++i) {
                 if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(description,
@@ -102,15 +115,17 @@ namespace hwvideo {
                                                                        &parameter,
                                                                        &parameter_size,
                                                                        nullptr,
-                                                                       nullptr) != noErr)
-                    return std::unexpected("Missing H.264 parameter set");
+                                                                       nullptr) != noErr ||
+                    !parameter || !checked_add_nalu(total, parameter_size))
+                    return std::unexpected("Invalid H.264 parameter set");
                 sets.emplace_back(parameter, parameter_size);
-                total += 4 + parameter_size;
             }
             const auto block = CMSampleBufferGetDataBuffer(sample);
             if (!block)
                 return std::unexpected("Missing VideoToolbox bitstream");
             const size_t length = CMBlockBufferGetDataLength(block);
+            if (length > kMaxBitstreamBytes)
+                return std::unexpected("VideoToolbox bitstream exceeds size limit");
             char* pointer = nullptr;
             size_t contiguous = 0;
             std::vector<uint8_t> copy;
@@ -128,9 +143,8 @@ namespace hwvideo {
             while (offset + static_cast<size_t>(length_size) <= length) {
                 uint32_t size = 0;
                 for (int i = 0; i < length_size; ++i) size = (size << 8) | data[offset++];
-                if (!size || size > length - offset)
+                if (!size || size > length - offset || !checked_add_nalu(total, size))
                     return std::unexpected("Invalid H.264 NAL length");
-                total += 4 + size;
                 offset += size;
             }
             if (offset != length)
@@ -187,7 +201,7 @@ namespace hwvideo {
             int height_ = 0;
             uint32_t bitrate_ = 0;
             unsigned fps_ = 30;
-            std::mutex mutex_;
+            mutable std::mutex mutex_;
             std::condition_variable capacity_;
             EncodedOutput output_;
             int in_flight_ = 0;
@@ -211,7 +225,10 @@ namespace hwvideo {
             return true;
         }
 
-        std::string VideoToolboxBackend::name() const { return name_; }
+        std::string VideoToolboxBackend::name() const {
+            std::scoped_lock lock(mutex_);
+            return name_;
+        }
 
         bool VideoToolboxBackend::trusted_rate_control() const { return true; }
 
@@ -227,7 +244,8 @@ namespace hwvideo {
                 return status;
             if (const auto status = set_number(kVTCompressionPropertyKey_AverageBitRate, bitrate); status != noErr)
                 return status;
-            int64_t bytes = static_cast<int64_t>(bitrate * kVideoToolboxDataRateLimitFactor / 8);
+            const int64_t bytes = std::max<int64_t>(
+                1, static_cast<int64_t>(static_cast<double>(bitrate) * kVideoToolboxDataRateLimitFactor / 8.0));
             int64_t seconds = 1;
             auto limit = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &bytes);
             auto window = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &seconds);
@@ -241,7 +259,8 @@ namespace hwvideo {
         }
 
         std::expected<RateChange, EncoderFault> VideoToolboxBackend::set_rates(uint32_t bitrate, double fps) {
-            const auto rounded = static_cast<unsigned>(std::max(1L, std::lround(fps)));
+            const double clamped = std::clamp(std::isfinite(fps) ? fps : kMinEncoderFps, kMinEncoderFps, kMaxEncoderFps);
+            const auto rounded = static_cast<unsigned>(std::lround(clamped));
             if (!session_ || apply_rates(bitrate, rounded) != noErr)
                 return RateChange::NeedsReopen;
             bitrate_ = bitrate;
@@ -285,7 +304,8 @@ namespace hwvideo {
                                                         0,
                                                         &kCFTypeDictionaryKeyCallBacks,
                                                         &kCFTypeDictionaryValueCallBacks);
-            const int32_t pixel_format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+            const int32_t pixel_format = settings.colour.full_range ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                                                                    : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
             auto format = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pixel_format);
             CFDictionarySetValue(attributes, kCVPixelBufferPixelFormatTypeKey, format);
             CFRelease(format);
@@ -310,7 +330,7 @@ namespace hwvideo {
             CFRelease(specification);
             CFRelease(attributes);
             if (created != noErr || !session_)
-                return fault("Cannot create hardware VideoToolbox session: " + std::to_string(created));
+                return device_fault("Cannot create hardware VideoToolbox session: " + std::to_string(created));
             if (VTSessionSetProperty(session_, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue) != noErr ||
                 VTSessionSetProperty(session_, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse) !=
                     noErr ||
@@ -318,17 +338,18 @@ namespace hwvideo {
                                      kVTCompressionPropertyKey_ProfileLevel,
                                      settings.h264_main ? kVTProfileLevel_H264_Main_AutoLevel
                                                         : kVTProfileLevel_H264_Baseline_AutoLevel) != noErr)
-                return fault("VideoToolbox rejected the low-latency H.264 configuration");
+                return config_fault("VideoToolbox rejected the low-latency H.264 configuration");
             set_number(kVTCompressionPropertyKey_MaxFrameDelayCount, 0);
             VTSessionSetProperty(session_,
                                  kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
                                  kCFBooleanTrue);
             set_colour(settings.colour);
-            const auto fps = static_cast<unsigned>(std::max(1L, std::lround(settings.fps)));
+            const auto fps = static_cast<unsigned>(
+                std::lround(std::clamp(settings.fps, kMinEncoderFps, kMaxEncoderFps)));
             if (apply_rates(settings.bitrate, fps) != noErr ||
-                set_number(kVTCompressionPropertyKey_MaxKeyFrameInterval, fps * 10) != noErr ||
+                set_number(kVTCompressionPropertyKey_MaxKeyFrameInterval, static_cast<int64_t>(fps) * 10) != noErr ||
                 VTCompressionSessionPrepareToEncodeFrames(session_) != noErr)
-                return fault("VideoToolbox rejected the encoding rates");
+                return config_fault("VideoToolbox rejected the encoding rates");
             CFTypeRef accelerated = nullptr;
             const auto checked = VTSessionCopyProperty(session_,
                                                        kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
@@ -339,8 +360,11 @@ namespace hwvideo {
             if (accelerated)
                 CFRelease(accelerated);
             if (!hardware)
-                return fault("VideoToolbox selected a software encoder");
-            name_ = encoder.name + " / VideoToolbox H.264" + (low_latency ? ", low latency" : "");
+                return config_fault("VideoToolbox selected a software encoder");
+            {
+                std::scoped_lock lock(mutex_);
+                name_ = encoder.name + " / VideoToolbox H.264" + (low_latency ? ", low latency" : "");
+            }
             width_ = settings.width;
             height_ = settings.height;
             bitrate_ = settings.bitrate;
@@ -350,12 +374,14 @@ namespace hwvideo {
 
         std::expected<void, EncoderFault> VideoToolboxBackend::open(const EncoderSettings& settings) {
             close();
+            if (!valid_encoder_settings(settings))
+                return config_fault("Invalid VideoToolbox encoder settings");
             if (settings.codec != VideoCodec::H264)
-                return fault("Selected encoder is unavailable");
+                return config_fault("Selected encoder is unavailable");
             auto listed = encoders();
             const auto found = std::ranges::find(listed, id_, selection_id);
             if (found == listed.end())
-                return fault("Selected encoder is unavailable");
+                return config_fault("Selected encoder is unavailable");
             auto started = start(*found, settings, true);
             if (!started) {
                 close();
@@ -389,11 +415,11 @@ namespace hwvideo {
             const auto rtp_timestamp = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(frame));
             std::expected<EncodedPacket, EncoderFault> result = EncodedPacket{{}, false};
             if (status != noErr) {
-                result = fault("VideoToolbox failed a frame: " + std::to_string(status));
+                result = device_fault("VideoToolbox failed a frame: " + std::to_string(status));
             } else if (!(flags & kVTEncodeInfo_FrameDropped) && sample && CMSampleBufferDataIsReady(sample)) {
                 auto encoded = annex_b(sample);
                 if (!encoded) {
-                    result = fault(encoded.error());
+                    result = config_fault(encoded.error());
                 } else {
                     const bool idr = h264_has_idr(*encoded);
                     result = EncodedPacket{std::move(*encoded), idr};
@@ -423,16 +449,16 @@ namespace hwvideo {
                 return CVPixelBufferRetain(
                     static_cast<CVPixelBufferRef>(const_cast<void*>(frame.native.handle)));
             }
-            if (!frame.i420)
-                return fault("VideoToolbox input does not match the session");
+            if (!frame.i420 || frame.i420->width != width_ || frame.i420->height != height_)
+                return config_fault("VideoToolbox input does not match the session");
             const auto& i420 = *frame.i420;
             CVPixelBufferRef input = nullptr;
             const auto pool = VTCompressionSessionGetPixelBufferPool(session_);
             if (!pool || CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &input) != kCVReturnSuccess)
-                return fault("Cannot allocate VideoToolbox input");
+                return device_fault("Cannot allocate VideoToolbox input");
             if (CVPixelBufferLockBaseAddress(input, 0) != kCVReturnSuccess) {
                 CVPixelBufferRelease(input);
-                return fault("Cannot lock VideoToolbox input");
+                return device_fault("Cannot lock VideoToolbox input");
             }
             const bool converted =
                 i420_to_nv12(i420.y,
@@ -450,7 +476,7 @@ namespace hwvideo {
             CVPixelBufferUnlockBaseAddress(input, 0);
             if (!converted) {
                 CVPixelBufferRelease(input);
-                return fault("NV12 conversion failed");
+                return config_fault("NV12 conversion failed");
             }
             return input;
         }
@@ -458,7 +484,7 @@ namespace hwvideo {
         std::expected<EncodedPacket, EncoderFault>
         VideoToolboxBackend::encode(const FrameInput& frame, uint32_t rtp_timestamp, bool key) {
             if (!session_ || frame.width != width_ || frame.height != height_)
-                return fault("VideoToolbox input does not match the session");
+                return config_fault("VideoToolbox input does not match the session");
             const auto input = input_buffer(frame);
             if (!input)
                 return std::unexpected(input.error());
@@ -470,7 +496,7 @@ namespace hwvideo {
                         return in_flight_ < kVideoToolboxFramesInFlight;
                     })) {
                     CVPixelBufferRelease(*input);
-                    return fault("VideoToolbox stopped returning frames");
+                    return device_fault("VideoToolbox stopped returning frames");
                 }
                 ++in_flight_;
                 encoded_.clear();
@@ -494,7 +520,7 @@ namespace hwvideo {
                 VTCompressionSessionEncodeFrame(session_,
                                                 *input,
                                                 CMTimeMake(now, 1'000'000),
-                                                CMTimeMake(1'000'000 / fps_, 1'000'000),
+                                                CMTimeMake(1'000'000 / std::max(1U, fps_), 1'000'000),
                                                 properties,
                                                 reinterpret_cast<void*>(static_cast<uintptr_t>(rtp_timestamp)),
                                                 nullptr);
@@ -505,20 +531,20 @@ namespace hwvideo {
                 std::scoped_lock lock(mutex_);
                 in_flight_ = std::max(0, in_flight_ - 1);
                 capacity_.notify_all();
-                return fault("VideoToolbox encoding failed: " + std::to_string(encoded));
+                return device_fault("VideoToolbox encoding failed: " + std::to_string(encoded));
             }
             if (asynchronous)
                 return EncodedPacket{{}, false};
             if (VTCompressionSessionCompleteFrames(session_, kCMTimeInvalid) != noErr)
-                return fault("VideoToolbox encoding failed");
+                return device_fault("VideoToolbox encoding failed");
             std::scoped_lock lock(mutex_);
             if (!error_.empty())
-                return fault(error_);
+                return device_fault(error_);
             if (encoded_.empty())
-                return fault("VideoToolbox returned an empty frame");
+                return config_fault("VideoToolbox returned an empty frame");
             const bool idr = h264_has_idr(encoded_);
             if (key && !idr)
-                return fault("VideoToolbox did not produce the requested IDR frame");
+                return config_fault("VideoToolbox did not produce the requested IDR frame");
             return EncodedPacket{std::move(encoded_), idr};
         }
     } // namespace

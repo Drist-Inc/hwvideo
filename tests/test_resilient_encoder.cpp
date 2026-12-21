@@ -5,7 +5,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -14,28 +16,32 @@ using namespace hwvideo;
 
 namespace {
 
-    struct FakeI420 {
+    struct FakeI420Storage {
         std::vector<uint8_t> y, u, v;
-        FrameInput input{};
-
-        FakeI420(int w, int h)
+        FakeI420Storage(int w, int h)
             : y(static_cast<size_t>(w * h), 0x10)
             , u(static_cast<size_t>((w / 2) * (h / 2)), 0x80)
-            , v(static_cast<size_t>((w / 2) * (h / 2)), 0x80) {
-            input.width = w;
-            input.height = h;
-            input.i420 = I420FrameView{
-                .y = y.data(),
-                .u = u.data(),
-                .v = v.data(),
-                .y_stride = w,
-                .u_stride = w / 2,
-                .v_stride = w / 2,
-                .width = w,
-                .height = h,
-            };
-        }
+            , v(static_cast<size_t>((w / 2) * (h / 2)), 0x80) {}
     };
+
+    FrameInput make_fake_i420(int w, int h) {
+        auto storage = std::make_shared<FakeI420Storage>(w, h);
+        FrameInput input{};
+        input.width = w;
+        input.height = h;
+        input.i420 = I420FrameView{
+            .y = storage->y.data(),
+            .u = storage->u.data(),
+            .v = storage->v.data(),
+            .y_stride = w,
+            .u_stride = w / 2,
+            .v_stride = w / 2,
+            .width = w,
+            .height = h,
+            .keep_alive = storage,
+        };
+        return input;
+    }
 
     class MockBackend final : public EncoderBackend {
     public:
@@ -47,25 +53,16 @@ namespace {
         std::atomic<bool> fail_next_encode{false};
         std::atomic<bool> fail_device_lost{false};
         std::atomic<bool> hang_encode{false};
-        std::atomic<bool> async_mode{false};
         std::atomic<bool> ignore_force_key{false};
 
         std::mutex hang_mutex;
         std::condition_variable hang_cv;
         bool release_hang = false;
-
-        std::mutex async_mutex;
-        EncodedOutput async_output;
+        bool hang_done = false;
+        std::atomic<uint8_t> last_y_byte{0};
 
         bool native_input(const FrameInput&) const override { return false; }
-
-        bool deliver_later(EncodedOutput output) override {
-            if (!async_mode.load())
-                return false;
-            std::scoped_lock lock(async_mutex);
-            async_output = std::move(output);
-            return true;
-        }
+        bool deliver_later(EncodedOutput) override { return false; }
 
         std::expected<void, EncoderFault> open(const EncoderSettings&) override {
             ++opens;
@@ -73,27 +70,23 @@ namespace {
         }
 
         std::expected<EncodedPacket, EncoderFault>
-        encode(const FrameInput&, uint32_t timestamp, bool force_key) override {
+        encode(const FrameInput& frame, uint32_t, bool force_key) override {
             ++encodes;
             if (hang_encode.load()) {
                 std::unique_lock lock(hang_mutex);
                 hang_cv.wait_for(lock, std::chrono::seconds(2), [this] { return release_hang; });
+                // Read frame planes AFTER caller has already timed out and left scope:
+                // catches stack/buffer UAF under ASan if FrameInput or keep_alive was not retained.
+                if (frame.i420 && frame.i420->y)
+                    last_y_byte.store(frame.i420->y[0], std::memory_order_relaxed);
+                hang_done = true;
+                hang_cv.notify_all();
                 return std::unexpected(EncoderFault{"hung", false});
             }
             if (fail_next_encode.exchange(false))
                 return std::unexpected(EncoderFault{"driver fault", fail_device_lost.load()});
 
             const bool key = force_key && !ignore_force_key.load();
-            if (async_mode.load()) {
-                EncodedOutput cb;
-                {
-                    std::scoped_lock lock(async_mutex);
-                    cb = async_output;
-                }
-                if (cb)
-                    cb(timestamp, EncodedPacket{{0x00, 0x00, 0x00, 0x01, key ? uint8_t{0x65} : uint8_t{0x41}}, key});
-                return EncodedPacket{{}, false};
-            }
             return EncodedPacket{{0x00, 0x00, 0x00, 0x01, key ? uint8_t{0x65} : uint8_t{0x41}}, key};
         }
 
@@ -107,16 +100,87 @@ namespace {
         bool trusted_rate_control() const override { return true; }
     };
 
+    // Genuine asynchronous backend that buffers submitted frames and delivers them
+    // out-of-band on an independent delivery thread.
+    class RealAsyncBackend final : public EncoderBackend {
+    public:
+        struct Queued {
+            uint32_t timestamp;
+            bool force_key;
+        };
+
+        bool native_input(const FrameInput&) const override { return false; }
+
+        bool deliver_later(EncodedOutput output) override {
+            std::scoped_lock lock(mutex_);
+            output_ = std::move(output);
+            return true;
+        }
+
+        std::expected<void, EncoderFault> open(const EncoderSettings&) override { return {}; }
+
+        std::expected<EncodedPacket, EncoderFault>
+        encode(const FrameInput&, uint32_t timestamp, bool force_key) override {
+            std::scoped_lock lock(mutex_);
+            submitted_.push_back({timestamp, force_key});
+            return EncodedPacket{{}, false};
+        }
+
+        std::expected<RateChange, EncoderFault> set_rates(uint32_t, double) override { return RateChange::Applied; }
+        void close() override {
+            std::scoped_lock lock(mutex_);
+            submitted_.clear();
+        }
+        std::string name() const override { return "RealAsyncMock"; }
+        bool trusted_rate_control() const override { return true; }
+
+        void complete_on_thread(uint32_t timestamp, std::expected<EncodedPacket, EncoderFault> pkt) {
+            EncodedOutput cb;
+            {
+                std::scoped_lock lock(mutex_);
+                cb = output_;
+            }
+            std::thread([cb = std::move(cb), timestamp, pkt = std::move(pkt)]() mutable {
+                if (cb)
+                    cb(timestamp, std::move(pkt));
+            }).join();
+        }
+
+    private:
+        std::mutex mutex_;
+        EncodedOutput output_;
+        std::deque<Queued> submitted_;
+    };
+
 } // namespace
 
 int main() {
-    // 1. Synchronous encode, keyframe enforcement, hysteresis, NeedsReopen, pause/resume
+    // 1. Null factory must never crash (graceful Failed state)
+    {
+        ResilientEncoder enc([]() -> std::shared_ptr<EncoderBackend> { return nullptr; });
+        HWVIDEO_CHECK(enc.failed());
+        HWVIDEO_CHECK(!enc.configure({.codec = VideoCodec::H264, .width = 64, .height = 64, .start_bitrate_bps = 1'000'000})
+                           .has_value());
+        const auto frame = make_fake_i420(64, 64);
+        HWVIDEO_CHECK(enc.encode(frame, 1, false) == EncodeStatus::FallbackSoftware);
+    }
+
+    // 2. Synchronous encode, keyframe enforcement, hysteresis, NeedsReopen, pause/resume, re-entrant callback
     {
         auto backend = std::make_shared<MockBackend>();
         ResilientEncoder enc([backend] { return backend; });
 
         std::vector<EncodedResult> delivered;
-        enc.set_callbacks([&delivered](EncodedResult&& res) { delivered.push_back(std::move(res)); });
+        bool reentered = false;
+        enc.set_callbacks([&](EncodedResult&& res) {
+            delivered.push_back(std::move(res));
+            // Re-entrancy check: calling set_rates() and name() inside on_packet must NOT deadlock!
+            if (!reentered) {
+                reentered = true;
+                (void) enc.name();
+                enc.set_rates(2'050'000, 30.1);
+            }
+        });
 
         HWVIDEO_CHECK(enc.configure({
             .codec = VideoCodec::H264,
@@ -127,61 +191,87 @@ int main() {
             .max_fps = 30.0,
         }).has_value());
 
-        FakeI420 frame64(64, 64);
-        HWVIDEO_CHECK(enc.encode(frame64.input, 1000, false) == EncodeStatus::Ok);
+        const auto frame64 = make_fake_i420(64, 64);
+        HWVIDEO_CHECK(enc.encode(frame64, 1000, false) == EncodeStatus::Ok);
+        HWVIDEO_CHECK(reentered);
         HWVIDEO_CHECK(backend->opens == 1);
         HWVIDEO_CHECK(delivered.size() == 1);
         HWVIDEO_CHECK(delivered[0].packet.key);
 
-        HWVIDEO_CHECK(enc.encode(frame64.input, 2000, false) == EncodeStatus::Ok);
+        // Mismatched i420 view dimensions rejected before touching backend
+        FrameInput bad = frame64;
+        bad.i420->width = 32;
+        HWVIDEO_CHECK(enc.encode(bad, 1500, false) == EncodeStatus::InvalidInput);
+
+        // Second frame is delta
+        HWVIDEO_CHECK(enc.encode(frame64, 2000, false) == EncodeStatus::Ok);
         HWVIDEO_CHECK(delivered.size() == 2 && !delivered[1].packet.key);
 
+        // Rate change within 5% hysteresis -> ignored
         enc.set_rates(2'050'000, 30.2);
         HWVIDEO_CHECK(backend->rate_calls == 0);
 
+        // Significant rate change -> Applied
         enc.set_rates(3'000'000, 30.0);
         HWVIDEO_CHECK(backend->rate_calls == 1);
         HWVIDEO_CHECK(backend->opens == 1);
 
+        // RateChange::NeedsReopen -> closes & reopens on next frame with forced keyframe
         backend->require_reopen_on_rate = true;
         enc.set_rates(1'000'000, 24.0);
         HWVIDEO_CHECK(backend->rate_calls == 2);
-        HWVIDEO_CHECK(enc.encode(frame64.input, 3000, false) == EncodeStatus::Ok);
+        HWVIDEO_CHECK(enc.encode(frame64, 3000, false) == EncodeStatus::Ok);
         HWVIDEO_CHECK(backend->opens == 2);
         HWVIDEO_CHECK(delivered.back().packet.key);
 
-        FakeI420 frame128(128, 128);
-        HWVIDEO_CHECK(enc.encode(frame128.input, 4000, false) == EncodeStatus::Ok);
+        // Resolution change triggers reopen
+        const auto frame128 = make_fake_i420(128, 128);
+        HWVIDEO_CHECK(enc.encode(frame128, 4000, false) == EncodeStatus::Ok);
         HWVIDEO_CHECK(backend->opens == 3);
         HWVIDEO_CHECK(delivered.back().width == 128 && delivered.back().height == 128);
 
+        // Pause (bitrate = 0) and resume
         enc.set_rates(0, 30.0);
-        HWVIDEO_CHECK(enc.encode(frame128.input, 5000, false) == EncodeStatus::Paused);
+        HWVIDEO_CHECK(enc.encode(frame128, 5000, false) == EncodeStatus::Paused);
         enc.set_rates(1'500'000, 30.0);
-        HWVIDEO_CHECK(enc.encode(frame128.input, 6000, false) == EncodeStatus::Ok);
+        HWVIDEO_CHECK(enc.encode(frame128, 6000, false) == EncodeStatus::Ok);
         HWVIDEO_CHECK(backend->opens == 4);
     }
 
-    // 2. Device lost fault marks health broken and triggers FallbackSoftware
+    // 3. Ordinary config fault does NOT poison shared HardwareHealth; device_lost fault DOES
     {
         auto backend = std::make_shared<MockBackend>();
         auto health = std::make_shared<HardwareHealth>();
-        ResilientEncoder enc([backend] { return backend; }, health);
-        HWVIDEO_CHECK(
-            enc.configure({.codec = VideoCodec::H264, .width = 64, .height = 64, .start_bitrate_bps = 1'000'000})
-                .has_value());
-
-        FakeI420 frame(64, 64);
-        backend->fail_next_encode = true;
-        backend->fail_device_lost = true;
-        HWVIDEO_CHECK(enc.encode(frame.input, 100, false) == EncodeStatus::FallbackSoftware);
-        HWVIDEO_CHECK(enc.failed());
-        HWVIDEO_CHECK(health->broken());
-        HWVIDEO_CHECK(health->device_lost());
-        HWVIDEO_CHECK(enc.encode(frame.input, 200, false) == EncodeStatus::FallbackSoftware);
+        {
+            ResilientEncoder enc([backend] { return backend; }, health);
+            HWVIDEO_CHECK(
+                enc.configure({.codec = VideoCodec::H264, .width = 64, .height = 64, .start_bitrate_bps = 1'000'000})
+                    .has_value());
+            const auto frame = make_fake_i420(64, 64);
+            backend->fail_next_encode = true;
+            backend->fail_device_lost = false;
+            HWVIDEO_CHECK(enc.encode(frame, 100, false) == EncodeStatus::FallbackSoftware);
+            HWVIDEO_CHECK(enc.failed());
+            HWVIDEO_CHECK(!health->broken());
+            HWVIDEO_CHECK(!health->device_lost());
+        }
+        {
+            ResilientEncoder enc([backend] { return backend; }, health);
+            HWVIDEO_CHECK(
+                enc.configure({.codec = VideoCodec::H264, .width = 64, .height = 64, .start_bitrate_bps = 1'000'000})
+                    .has_value());
+            const auto frame = make_fake_i420(64, 64);
+            backend->fail_next_encode = true;
+            backend->fail_device_lost = true;
+            HWVIDEO_CHECK(enc.encode(frame, 100, false) == EncodeStatus::FallbackSoftware);
+            HWVIDEO_CHECK(enc.failed());
+            HWVIDEO_CHECK(health->broken());
+            HWVIDEO_CHECK(health->device_lost());
+            HWVIDEO_CHECK(enc.encode(frame, 200, false) == EncodeStatus::FallbackSoftware);
+        }
     }
 
-    // 3. Driver hang timeout detection: caller never blocks and fails over promptly
+    // 4. Driver hang timeout detection + stack FrameInput & keep_alive lifetime safety under ASan/TSan
     {
         auto backend = std::make_shared<MockBackend>();
         backend->hang_encode = true;
@@ -197,41 +287,71 @@ int main() {
             .frame_deadline = std::chrono::milliseconds(50),
         }).has_value());
 
-        FakeI420 frame(64, 64);
         const auto start = std::chrono::steady_clock::now();
-        HWVIDEO_CHECK(enc.encode(frame.input, 100, false) == EncodeStatus::FallbackSoftware);
+        {
+            // FrameInput lives in an inner scope and is destroyed immediately after timeout.
+            const auto scoped_frame = make_fake_i420(64, 64);
+            HWVIDEO_CHECK(enc.encode(scoped_frame, 100, false) == EncodeStatus::FallbackSoftware);
+        }
         const auto elapsed = std::chrono::steady_clock::now() - start;
         HWVIDEO_CHECK(elapsed < std::chrono::milliseconds(800));
         HWVIDEO_CHECK(health->broken());
 
+        // Now release the hung worker AFTER scoped_frame has been destroyed.
+        // Because ResilientEncoder captures FrameInput by value (retaining keep_alive), ASan sees 0 UAF.
         {
-            std::scoped_lock lock(backend->hang_mutex);
+            std::unique_lock lock(backend->hang_mutex);
             backend->release_hang = true;
+            backend->hang_cv.notify_all();
+            HWVIDEO_CHECK(backend->hang_cv.wait_for(lock, std::chrono::seconds(2), [&] { return backend->hang_done; }));
         }
-        backend->hang_cv.notify_all();
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        HWVIDEO_CHECK(backend->last_y_byte.load() == 0x10);
     }
 
-    // 4. Asynchronous delivery backend (VideoToolbox-style)
+    // 5. Genuine out-of-band asynchronous delivery (ordering, drops, keyframe fault)
     {
-        auto backend = std::make_shared<MockBackend>();
-        backend->async_mode = true;
+        auto backend = std::make_shared<RealAsyncBackend>();
         ResilientEncoder enc([backend] { return backend; });
-        std::atomic<int> received{0};
-        enc.set_callbacks([&received](EncodedResult&& res) {
-            HWVIDEO_CHECK(!res.packet.data.empty());
-            ++received;
-        });
+        std::mutex out_mutex;
+        std::vector<uint32_t> delivered_ts;
+        std::vector<uint32_t> dropped_ts;
+        enc.set_callbacks(
+            [&](EncodedResult&& res) {
+                std::scoped_lock lock(out_mutex);
+                delivered_ts.push_back(res.timestamp);
+            },
+            [&](uint32_t ts) {
+                std::scoped_lock lock(out_mutex);
+                dropped_ts.push_back(ts);
+            });
         HWVIDEO_CHECK(
             enc.configure({.codec = VideoCodec::H264, .width = 64, .height = 64, .start_bitrate_bps = 1'000'000})
                 .has_value());
-        FakeI420 frame(64, 64);
-        HWVIDEO_CHECK(enc.encode(frame.input, 10, false) == EncodeStatus::QueuedAsync);
-        HWVIDEO_CHECK(enc.encode(frame.input, 20, false) == EncodeStatus::QueuedAsync);
-        HWVIDEO_CHECK(received.load() == 2);
+
+        const auto frame = make_fake_i420(64, 64);
+        HWVIDEO_CHECK(enc.encode(frame, 100, false) == EncodeStatus::QueuedAsync); // first frame (key)
+        HWVIDEO_CHECK(enc.encode(frame, 200, false) == EncodeStatus::QueuedAsync); // will be skipped -> dropped
+        HWVIDEO_CHECK(enc.encode(frame, 300, false) == EncodeStatus::QueuedAsync);
+
+        // Deliver frame 100 as keyframe from another thread
+        backend->complete_on_thread(100, EncodedPacket{{0x00, 0x00, 0x00, 0x01, 0x65}, true});
+        // Deliver frame 300 directly -> frame 200 must be reported dropped, frame 300 delivered
+        backend->complete_on_thread(300, EncodedPacket{{0x00, 0x00, 0x00, 0x01, 0x41}, false});
+
+        {
+            std::scoped_lock lock(out_mutex);
+            HWVIDEO_CHECK((delivered_ts == std::vector<uint32_t>{100, 300}));
+            HWVIDEO_CHECK((dropped_ts == std::vector<uint32_t>{200}));
+        }
+
+        // Request a keyframe (400) and deliver a non-keyframe -> next encode must fail over
+        HWVIDEO_CHECK(enc.encode(frame, 400, true) == EncodeStatus::QueuedAsync);
+        backend->complete_on_thread(400, EncodedPacket{{0x00, 0x00, 0x00, 0x01, 0x41}, false});
+        HWVIDEO_CHECK(enc.encode(frame, 500, false) == EncodeStatus::FallbackSoftware);
+        HWVIDEO_CHECK(enc.failed());
     }
 
-    // 5. Concurrent encode + set_rates (ThreadSanitizer verification)
+    // 6. Concurrent encode + set_rates (ThreadSanitizer verification)
     {
         auto backend = std::make_shared<MockBackend>();
         ResilientEncoder enc([backend] { return backend; });
@@ -240,7 +360,7 @@ int main() {
         HWVIDEO_CHECK(
             enc.configure({.codec = VideoCodec::H264, .width = 64, .height = 64, .start_bitrate_bps = 2'000'000})
                 .has_value());
-        FakeI420 frame(64, 64);
+        const auto frame = make_fake_i420(64, 64);
         std::atomic<bool> done{false};
         std::thread rater([&enc, &done] {
             for (int i = 0; i < 40 && !done.load(); ++i) {
@@ -249,7 +369,7 @@ int main() {
             }
         });
         for (uint32_t i = 0; i < 40; ++i)
-            HWVIDEO_CHECK(enc.encode(frame.input, i * 33, i == 0) == EncodeStatus::Ok);
+            HWVIDEO_CHECK(enc.encode(frame, i * 33, i == 0) == EncodeStatus::Ok);
         done = true;
         rater.join();
         HWVIDEO_CHECK(count.load() == 40);

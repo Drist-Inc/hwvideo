@@ -5,6 +5,7 @@
 #include "hwvideo/ffmpeg_api.hpp"
 #include "hwvideo/nvenc_api.hpp"
 
+#include <expected>
 #include <memory>
 #include <string>
 #include <vector>
@@ -12,6 +13,11 @@
 namespace hwvideo {
 
     struct D3dDevice;
+
+    // Unified cross-platform factory: constructs the appropriate EncoderBackend for any
+    // HardwareDevice returned by probe_device() / probe_auto() / probe_auto_for().
+    [[nodiscard]] std::expected<std::shared_ptr<EncoderBackend>, std::string>
+    create_encoder_backend(const HardwareDevice& device);
 
     [[nodiscard]] std::shared_ptr<EncoderBackend> create_nvenc_backend(std::shared_ptr<NvencApi> api,
                                                                        int device_ordinal,

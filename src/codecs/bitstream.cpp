@@ -1,6 +1,7 @@
 #include "hwvideo/bitstream.hpp"
 
 #include <algorithm>
+#include <optional>
 
 namespace hwvideo {
     namespace {

@@ -102,6 +102,7 @@ namespace hwvideo {
                     .height = height,
                     .encoded_width = view.encoded_width,
                     .encoded_height = view.encoded_height,
+                    .timestamp = view.timestamp,
                     .timestamp_us = view.timestamp_us,
                     .color = view.color,
                     .format = DecodedVideoFormat::Nv12,
@@ -224,13 +225,18 @@ namespace hwvideo {
             std::unique_ptr<MetalTextures> textures_;
         };
 
-        CVMetalTextureRef plane_texture(CVMetalTextureCacheRef cache, const GpuVideoFrameView& view, size_t plane) {
-            CVPixelBufferRef buffer = static_cast<const detail::VtFrame&>(*view.frame).buffer();
+        CVMetalTextureRef plane_texture(CVMetalTextureCacheRef cache,
+                                        const detail::VtFrame& vt,
+                                        const GpuVideoFrameView& view,
+                                        size_t plane) {
+            CVPixelBufferRef buffer = vt.buffer();
             const size_t scale = plane + 1;
             const size_t width = std::min(CVPixelBufferGetWidthOfPlane(buffer, plane),
                                           static_cast<size_t>(view.texture_width()) / scale);
             const size_t height = std::min(CVPixelBufferGetHeightOfPlane(buffer, plane),
                                            static_cast<size_t>(view.texture_height()) / scale);
+            if (width == 0 || height == 0)
+                return nullptr;
             CVMetalTextureRef texture = nullptr;
             if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault,
                                                           cache,
@@ -246,11 +252,12 @@ namespace hwvideo {
         }
 
         std::unique_ptr<GpuFrameRead> read_buffer(std::shared_ptr<GpuFrameReader::Impl> reader,
+                                                  const detail::VtFrame& vt,
                                                   const GpuVideoFrameView& view) {
             CVMetalTextureCacheFlush(reader->cache, 0);
             auto textures = std::make_unique<MetalTextures>(std::move(reader), view.frame);
-            textures->luma = plane_texture(textures->reader->cache, view, 0);
-            textures->chroma = plane_texture(textures->reader->cache, view, 1);
+            textures->luma = plane_texture(textures->reader->cache, vt, view, 0);
+            textures->chroma = plane_texture(textures->reader->cache, vt, view, 1);
             if (!textures->luma || !textures->chroma)
                 return nullptr;
             return std::make_unique<MetalRead>(std::move(textures));
@@ -282,7 +289,10 @@ namespace hwvideo {
     std::unique_ptr<GpuFrameRead> GpuFrameReader::read(const GpuVideoFrameView& frame) {
         if (!frame.frame || frame.frame->backend() != GpuFrameBackend::VideoToolbox)
             return nullptr;
-        return read_buffer(impl_, frame);
+        const auto* vt = dynamic_cast<const detail::VtFrame*>(frame.frame.get());
+        if (!vt)
+            return nullptr;
+        return read_buffer(impl_, *vt, frame);
     }
 
 } // namespace hwvideo

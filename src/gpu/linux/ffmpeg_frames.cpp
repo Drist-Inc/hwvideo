@@ -135,6 +135,7 @@ namespace hwvideo {
                     .height = view.texture_height(),
                     .encoded_width = view.encoded_width,
                     .encoded_height = view.encoded_height,
+                    .timestamp = view.timestamp,
                     .timestamp_us = view.timestamp_us,
                     .color = view.color,
                     .format = DecodedVideoFormat::Nv12,
@@ -377,6 +378,9 @@ namespace hwvideo {
         std::optional<DecodedVideoFrameView> CudaFrame::read_back(const GpuVideoFrameView& view) const {
             const int width = view.texture_width();
             const int height = view.texture_height();
+            if (width < 2 || height < 2 || width > kMaxFrameDimension || height > kMaxFrameDimension ||
+                planes_[0].pitch < static_cast<size_t>(width) || planes_[1].pitch < static_cast<size_t>(width))
+                return std::nullopt;
             const auto luma = static_cast<size_t>(width) * static_cast<size_t>(height);
             auto pixels = readback_.acquire(luma + luma / 2);
             const auto& cu = *driver_->cu;
@@ -407,6 +411,7 @@ namespace hwvideo {
                 .height = height,
                 .encoded_width = view.encoded_width,
                 .encoded_height = view.encoded_height,
+                .timestamp = view.timestamp,
                 .timestamp_us = view.timestamp_us,
                 .color = view.color,
                 .format = DecodedVideoFormat::Nv12,
@@ -429,6 +434,8 @@ namespace hwvideo {
             const auto* frame = descriptor();
             for (int object = 0; frame && object < std::min(frame->nb_objects, static_cast<int>(AV_DRM_MAX_PLANES));
                  ++object) {
+                if (frame->objects[object].fd < 0)
+                    continue;
                 struct stat status{};
                 if (fstat(frame->objects[object].fd, &status) == 0)
                     identity_[static_cast<size_t>(object)] = status.st_ino;
@@ -441,13 +448,17 @@ namespace hwvideo {
         }
 
         std::optional<DecodedVideoFrameView> VaapiFrame::read_back(const GpuVideoFrameView& view) const {
+            const int width = view.texture_width();
+            const int height = view.texture_height();
+            if (width < 2 || height < 2 || width > kMaxFrameDimension || height > kMaxFrameDimension)
+                return std::nullopt;
             AVFrame* frame = api_->av_frame_alloc();
             if (!frame)
                 return std::nullopt;
             std::shared_ptr<AVFrame> pixels(frame, [api = api_](AVFrame* owned) { api->av_frame_free(&owned); });
             frame->format = AV_PIX_FMT_NV12;
-            frame->width = view.texture_width();
-            frame->height = view.texture_height();
+            frame->width = width;
+            frame->height = height;
             if (api_->av_frame_get_buffer(frame, 0) < 0 || api_->av_hwframe_transfer_data(frame, source_, 0) < 0)
                 return std::nullopt;
             auto result = nv12_frame(view);
@@ -577,7 +588,8 @@ namespace hwvideo {
             const std::string text(address);
             unsigned domain = 0, bus = 0, slot = 0, function = 0;
             char end = 0;
-            if (std::sscanf(text.c_str(), "%x:%x:%x.%x%c", &domain, &bus, &slot, &function, &end) != 4)
+            if (std::sscanf(text.c_str(), "%x:%x:%x.%x%c", &domain, &bus, &slot, &function, &end) != 4 ||
+                domain > 0xFFFFu || bus > 0xFFu || slot > 0x1Fu || function > 0x7u)
                 return {};
             std::array<char, 32> normalized{};
             std::snprintf(normalized.data(), normalized.size(), "%04x:%02x:%02x.%x", domain, bus, slot, function);

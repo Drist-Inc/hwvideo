@@ -3,8 +3,9 @@
 #if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
 
 #include <bit>
-#include <initializer_list>
 #include <mutex>
+#include <string>
+#include <vector>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -40,16 +41,16 @@ namespace hwvideo {
                     }};
         }
 
-        std::shared_ptr<void> open_any(std::initializer_list<const char*> names) {
-            for (const char* name : names) {
-                if (auto library = open_library(name))
+        std::shared_ptr<void> open_any(const std::vector<std::string>& names) {
+            for (const auto& name : names) {
+                if (auto library = open_library(name.c_str()))
                     return library;
             }
             return nullptr;
         }
 
 #if defined(__APPLE__)
-        std::shared_ptr<void> open_bundled(const char* name) {
+        std::shared_ptr<void> open_bundled(const std::string& name) {
             uint32_t size = 0;
             _NSGetExecutablePath(nullptr, &size);
             if (!size)
@@ -115,6 +116,9 @@ namespace hwvideo {
             api.av_frame_get_buffer = symbol<decltype(api.av_frame_get_buffer)>(api.avutil, "av_frame_get_buffer");
             api.av_buffer_ref = symbol<decltype(api.av_buffer_ref)>(api.avutil, "av_buffer_ref");
             api.av_buffer_unref = symbol<decltype(api.av_buffer_unref)>(api.avutil, "av_buffer_unref");
+            api.av_hwdevice_ctx_alloc =
+                symbol<decltype(api.av_hwdevice_ctx_alloc)>(api.avutil, "av_hwdevice_ctx_alloc");
+            api.av_hwdevice_ctx_init = symbol<decltype(api.av_hwdevice_ctx_init)>(api.avutil, "av_hwdevice_ctx_init");
             api.av_hwdevice_ctx_create =
                 symbol<decltype(api.av_hwdevice_ctx_create)>(api.avutil, "av_hwdevice_ctx_create");
             api.av_hwframe_ctx_alloc = symbol<decltype(api.av_hwframe_ctx_alloc)>(api.avutil, "av_hwframe_ctx_alloc");
@@ -135,9 +139,10 @@ namespace hwvideo {
                    api.avcodec_get_hw_frames_parameters && api.av_packet_alloc && api.av_packet_free &&
                    api.av_packet_unref && api.av_frame_alloc && api.av_frame_free && api.av_frame_unref &&
                    api.av_frame_clone && api.av_frame_get_buffer && api.av_buffer_ref && api.av_buffer_unref &&
-                   api.av_hwdevice_ctx_create && api.av_hwframe_ctx_alloc && api.av_hwframe_ctx_init &&
-                   api.av_hwframe_get_buffer && api.av_hwframe_map && api.av_hwframe_transfer_data &&
-                   api.av_opt_set_int && api.av_dict_set && api.av_dict_free;
+                   api.av_hwdevice_ctx_alloc && api.av_hwdevice_ctx_init && api.av_hwdevice_ctx_create &&
+                   api.av_hwframe_ctx_alloc && api.av_hwframe_ctx_init && api.av_hwframe_get_buffer &&
+                   api.av_hwframe_map && api.av_hwframe_transfer_data && api.av_opt_set_int && api.av_dict_set &&
+                   api.av_dict_free;
         }
 
         bool matches_abi(const FfmpegApi& api) {
@@ -145,8 +150,8 @@ namespace hwvideo {
                    (api.avutil_version() >> 16) == LIBAVUTIL_VERSION_MAJOR;
         }
 
-        std::shared_ptr<const FfmpegApi> load_pair(std::initializer_list<const char*> avutil_names,
-                                                   std::initializer_list<const char*> avcodec_names) {
+        std::shared_ptr<const FfmpegApi> load_pair(const std::vector<std::string>& avutil_names,
+                                                   const std::vector<std::string>& avcodec_names) {
             auto api = std::make_shared<FfmpegApi>();
             api->avutil = open_any(avutil_names);
             api->avcodec = open_any(avcodec_names);
@@ -162,25 +167,29 @@ namespace hwvideo {
         std::scoped_lock lock(mutex);
         if (auto api = cached.lock())
             return api;
-#if defined(_WIN32)
-        auto api = load_pair({"avutil-59.dll"}, {"avcodec-61.dll"});
-#elif defined(__APPLE__)
-        auto api = std::make_shared<FfmpegApi>();
-        api->avutil = open_bundled("libavutil.59.dylib");
-        api->avcodec = open_bundled("libavcodec.61.dylib");
-        if (!api->avutil || !api->avcodec || !load_symbols(*api) || !matches_abi(*api))
-            api = load_pair({"libavutil.59.dylib", "/opt/homebrew/lib/libavutil.59.dylib",
-                             "/usr/local/lib/libavutil.59.dylib"},
-                            {"libavcodec.61.dylib", "/opt/homebrew/lib/libavcodec.61.dylib",
-                             "/usr/local/lib/libavcodec.61.dylib"});
-#elif defined(__linux__)
-#if HWVIDEO_FFMPEG_API_LEVEL == 7
-        auto api = load_pair({"libavutil.so.59"}, {"libavcodec.so.61"});
-#else
-        auto api = load_pair({"libavutil.so.58"}, {"libavcodec.so.60"});
-#endif
-#else
+
+        const auto avutil_ver = std::to_string(LIBAVUTIL_VERSION_MAJOR);
+        const auto avcodec_ver = std::to_string(LIBAVCODEC_VERSION_MAJOR);
         std::shared_ptr<const FfmpegApi> api;
+
+#if defined(_WIN32)
+        api = load_pair({"avutil-" + avutil_ver + ".dll"}, {"avcodec-" + avcodec_ver + ".dll"});
+#elif defined(__APPLE__)
+        const std::string util_dylib = "libavutil." + avutil_ver + ".dylib";
+        const std::string codec_dylib = "libavcodec." + avcodec_ver + ".dylib";
+        {
+            auto bundled = std::make_shared<FfmpegApi>();
+            bundled->avutil = open_bundled(util_dylib);
+            bundled->avcodec = open_bundled(codec_dylib);
+            if (bundled->avutil && bundled->avcodec && load_symbols(*bundled) && matches_abi(*bundled))
+                api = std::move(bundled);
+        }
+        if (!api) {
+            api = load_pair({util_dylib, "/opt/homebrew/lib/" + util_dylib, "/usr/local/lib/" + util_dylib},
+                            {codec_dylib, "/opt/homebrew/lib/" + codec_dylib, "/usr/local/lib/" + codec_dylib});
+        }
+#elif defined(__linux__) && !defined(__ANDROID__)
+        api = load_pair({"libavutil.so." + avutil_ver}, {"libavcodec.so." + avcodec_ver});
 #endif
         if (api)
             cached = api;

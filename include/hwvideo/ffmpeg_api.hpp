@@ -13,14 +13,6 @@ extern "C" {
 #include <libavutil/pixfmt.h>
 }
 
-#if !defined(HWVIDEO_FFMPEG_API_LEVEL)
-#if LIBAVCODEC_VERSION_MAJOR >= 61
-#define HWVIDEO_FFMPEG_API_LEVEL 7
-#else
-#define HWVIDEO_FFMPEG_API_LEVEL 6
-#endif
-#endif
-
 #if !defined(AV_FRAME_FLAG_CORRUPT)
 #define AV_FRAME_FLAG_CORRUPT (1 << 0)
 #endif
@@ -54,6 +46,8 @@ namespace hwvideo {
         decltype(&::av_frame_get_buffer) av_frame_get_buffer = nullptr;
         decltype(&::av_buffer_ref) av_buffer_ref = nullptr;
         decltype(&::av_buffer_unref) av_buffer_unref = nullptr;
+        decltype(&::av_hwdevice_ctx_alloc) av_hwdevice_ctx_alloc = nullptr;
+        decltype(&::av_hwdevice_ctx_init) av_hwdevice_ctx_init = nullptr;
         decltype(&::av_hwdevice_ctx_create) av_hwdevice_ctx_create = nullptr;
         decltype(&::av_hwframe_ctx_alloc) av_hwframe_ctx_alloc = nullptr;
         decltype(&::av_hwframe_ctx_init) av_hwframe_ctx_init = nullptr;
