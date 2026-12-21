@@ -66,6 +66,15 @@ namespace driscord::media::detail {
     } // namespace
 
     D3dDevice::~D3dDevice() {
+        if (device) {
+            ComPtr<ID3D11DeviceContext> context;
+            device->GetImmediateContext(&context);
+            if (context) {
+                context->ClearState();
+                context->Flush();
+            }
+            device.Reset();
+        }
         if (media_foundation_started)
             MFShutdown();
     }

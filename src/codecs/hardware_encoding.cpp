@@ -88,10 +88,46 @@ namespace driscord::media::detail {
     }
     void HardwareEncoding::new_call() {
         std::scoped_lock lock(mutex_);
+        release_when_idle_ = false;
         if (state_ != State::Broken || operations_->load() != 0)
             return;
         state_ = State::Pending;
         found_ = {};
+    }
+    void HardwareEncoding::release_idle() {
+        HardwareDevice released;
+        {
+            std::scoped_lock lock(mutex_);
+            if (state_ != State::Ready)
+                return;
+            if (operations_->load() != 0 || backends_->load() != 0 || cleanup_->load() != 0) {
+                release_when_idle_ = true;
+                return;
+            }
+            release_when_idle_ = false;
+            released = std::move(found_);
+            found_ = {};
+            state_ = State::Pending;
+        }
+        if (!released.id.empty()) {
+            LOG_INFO() << "Hardware video encoding: released idle device " << released.id << " on " << released.name;
+        }
+    }
+    void HardwareEncoding::release_if_pending_idle() {
+        HardwareDevice released;
+        {
+            std::scoped_lock lock(mutex_);
+            if (!release_when_idle_ || state_ != State::Ready || operations_->load() != 0 || backends_->load() != 0 ||
+                cleanup_->load() != 0)
+                return;
+            release_when_idle_ = false;
+            released = std::move(found_);
+            found_ = {};
+            state_ = State::Pending;
+        }
+        if (!released.id.empty()) {
+            LOG_INFO() << "Hardware video encoding: released idle device " << released.id << " on " << released.name;
+        }
     }
     void HardwareEncoding::mark_broken(const char* reason, bool device_lost) {
         std::scoped_lock lock(mutex_);
@@ -104,27 +140,41 @@ namespace driscord::media::detail {
     }
     std::shared_ptr<void> HardwareEncoding::operation() {
         ++*operations_;
-        return std::shared_ptr<void>(nullptr, [pending = operations_](void*) { --*pending; });
+        return std::shared_ptr<void>(nullptr, [self = weak_from_this(), pending = operations_](void*) {
+            if (--*pending == 0) {
+                if (auto locked = self.lock())
+                    locked->release_if_pending_idle();
+            }
+        });
     }
     std::shared_ptr<void> HardwareEncoding::backend_lifetime(uint64_t backend_id) {
         ++*backends_;
         return std::shared_ptr<void>(
             nullptr,
-            [active = backends_, backend_id, hardware_owner = static_cast<const void*>(this)](void*) {
-                --*active;
+            [self = weak_from_this(), active = backends_, backend_id, hardware_owner = static_cast<const void*>(this)](
+                void*) {
+                const auto remaining = --*active;
                 LOG_INFO() << "Hardware encoder backend released id=" << backend_id
-                           << " hardware_owner=" << hardware_owner << " active_backend_objects=" << active->load();
+                           << " hardware_owner=" << hardware_owner << " active_backend_objects=" << remaining;
+                if (remaining == 0) {
+                    if (auto locked = self.lock())
+                        locked->release_if_pending_idle();
+                }
             });
     }
     std::shared_ptr<void> HardwareEncoding::pending_cleanup() {
         ++*cleanup_;
-        return std::shared_ptr<void>(nullptr,
-                                     [pending = cleanup_, hardware_owner = static_cast<const void*>(this)](void*) {
-                                         --*pending;
-                                         LOG_INFO()
-                                             << "Hardware encoder cleanup resources hardware_owner=" << hardware_owner
-                                             << " pending_cleanup=" << pending->load();
-                                     });
+        return std::shared_ptr<void>(
+            nullptr,
+            [self = weak_from_this(), pending = cleanup_, hardware_owner = static_cast<const void*>(this)](void*) {
+                const auto remaining = --*pending;
+                LOG_INFO() << "Hardware encoder cleanup resources hardware_owner=" << hardware_owner
+                           << " pending_cleanup=" << remaining;
+                if (remaining == 0) {
+                    if (auto locked = self.lock())
+                        locked->release_if_pending_idle();
+                }
+            });
     }
     EncoderResources HardwareEncoding::resources() const {
         return {backends_->load(), operations_->load(), cleanup_->load()};

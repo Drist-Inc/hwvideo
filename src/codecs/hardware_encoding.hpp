@@ -48,7 +48,7 @@ namespace driscord::media::detail {
         unsigned pending_cleanup = 0;
     };
 
-    class HardwareEncoding final {
+    class HardwareEncoding final : public std::enable_shared_from_this<HardwareEncoding> {
     public:
         HardwareEncoding(NvencLoader load, bool software_h264, DecodeProbe decode_probe = {});
 
@@ -59,6 +59,7 @@ namespace driscord::media::detail {
         [[nodiscard]] std::vector<VideoEncoderInfo> available_encoders();
         void list_encoders(std::function<void(std::vector<VideoEncoderInfo>)> done);
         void new_call();
+        void release_idle();
         void mark_broken(const char* reason, bool device_lost = true);
         [[nodiscard]] std::shared_ptr<void> operation();
         [[nodiscard]] std::shared_ptr<void> backend_lifetime(uint64_t backend_id);
@@ -84,6 +85,7 @@ namespace driscord::media::detail {
         };
 
         void probe_if_pending();
+        void release_if_pending_idle();
 
         const NvencLoader load_;
         const bool software_h264_;
@@ -98,6 +100,7 @@ namespace driscord::media::detail {
         utils::DeadlineWorker decode_worker_;
         utils::DelayedWorker discovery_worker_;
         State state_ = State::Pending;
+        bool release_when_idle_ = false;
         HardwareDevice found_;
         utils::MetricsClock::time_point retry_at_{};
         const std::shared_ptr<std::atomic<unsigned>> operations_ = std::make_shared<std::atomic<unsigned>>(0);
