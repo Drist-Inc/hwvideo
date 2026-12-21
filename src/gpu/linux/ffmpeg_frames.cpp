@@ -1,11 +1,12 @@
-#include "media/video/gpu/linux/ffmpeg_frames.hpp"
+#include "gpu/linux/ffmpeg_frames.hpp"
+#include "hwvideo/adapter_choice.hpp"
+#include "hwvideo/log.hpp"
 
-#include "media/video/codecs/hardware_encoding.hpp"
-#include "utils/log.hpp"
-
+#if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG && defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
 extern "C" {
 #include <libavutil/hwcontext_cuda.h>
 }
+#endif
 
 #include <dlfcn.h>
 #include <sys/stat.h>
@@ -21,588 +22,632 @@ extern "C" {
 #include <system_error>
 #include <utility>
 
-namespace driscord::media::detail {
-    namespace {
-        constexpr int kVaStatusSuccess = 0;
-        constexpr int kVaProfileH264Main = 6;
-        constexpr int kVaProfileH264High = 7;
-        constexpr int kVaProfileH264ConstrainedBaseline = 13;
-        constexpr int kVaProfileAv1Profile0 = 32;
-        constexpr int kVaEntrypointVld = 1;
+namespace hwvideo {
+    namespace detail {
+        namespace {
+            std::optional<unsigned> read_hex(const std::filesystem::path& path) {
+                std::string text;
+                std::ifstream(path) >> text;
+                char* end = nullptr;
+                const auto value = std::strtoul(text.c_str(), &end, 16);
+                if (text.empty() || *end)
+                    return std::nullopt;
+                return static_cast<unsigned>(value);
+            }
 
-        struct VaapiDeviceContext {
-            void* display;
-            unsigned int driver_quirks;
-        };
+            std::filesystem::path sysfs_device(int64_t node, const std::filesystem::path& root) {
+                const auto number = static_cast<dev_t>(node);
+                return root / "sys/dev/char" / (std::to_string(major(number)) + ":" + std::to_string(minor(number))) /
+                       "device";
+            }
 
-        struct LibVa {
-            using MaxNumber = int (*)(void*);
-            using QueryProfiles = int (*)(void*, int*, int*);
-            using QueryEntrypoints = int (*)(void*, int, int*, int*);
-            using VendorString = const char* (*) (void*);
+            template<class Visit>
+            void each_entry(const std::filesystem::path& directory, Visit visit) {
+                std::error_code error;
+                for (auto entry = std::filesystem::directory_iterator(directory, error);
+                     !error && entry != std::filesystem::directory_iterator();
+                     entry.increment(error)) {
+                    if (visit(entry->path()))
+                        return;
+                }
+            }
 
-            std::shared_ptr<void> library;
-            MaxNumber max_profiles = nullptr;
-            QueryProfiles query_profiles = nullptr;
-            MaxNumber max_entrypoints = nullptr;
-            QueryEntrypoints query_entrypoints = nullptr;
-            VendorString vendor = nullptr;
-        };
-
-        std::optional<LibVa> load_libva() {
-            LibVa va;
-            va.library = std::shared_ptr<void>(dlopen("libva.so.2", RTLD_LAZY | RTLD_LOCAL), [](void* library) {
-                if (library)
-                    dlclose(library);
-            });
-            if (!va.library)
-                return std::nullopt;
-            va.max_profiles = reinterpret_cast<LibVa::MaxNumber>(dlsym(va.library.get(), "vaMaxNumProfiles"));
-            va.query_profiles =
-                reinterpret_cast<LibVa::QueryProfiles>(dlsym(va.library.get(), "vaQueryConfigProfiles"));
-            va.max_entrypoints = reinterpret_cast<LibVa::MaxNumber>(dlsym(va.library.get(), "vaMaxNumEntrypoints"));
-            va.query_entrypoints =
-                reinterpret_cast<LibVa::QueryEntrypoints>(dlsym(va.library.get(), "vaQueryConfigEntrypoints"));
-            va.vendor = reinterpret_cast<LibVa::VendorString>(dlsym(va.library.get(), "vaQueryVendorString"));
-            if (!va.max_profiles || !va.query_profiles || !va.max_entrypoints || !va.query_entrypoints || !va.vendor)
-                return std::nullopt;
-            return va;
-        }
-
-        bool va_decodes(const LibVa& va,
-                        void* display,
-                        const std::vector<int>& profiles,
-                        std::initializer_list<int> wanted) {
-            std::vector<int> entrypoints(static_cast<size_t>(std::max(va.max_entrypoints(display), 1)));
-            for (const int profile : profiles) {
-                if (std::ranges::find(wanted, profile) == wanted.end())
-                    continue;
-                int count = 0;
-                if (va.query_entrypoints(display, profile, entrypoints.data(), &count) != kVaStatusSuccess)
-                    continue;
-                const auto listed = entrypoints.begin() + std::clamp(count, 0, static_cast<int>(entrypoints.size()));
-                if (std::find(entrypoints.begin(), listed, kVaEntrypointVld) != listed)
+            std::optional<std::filesystem::path> render_node_in(const std::filesystem::path& drm) {
+                std::optional<std::filesystem::path> found;
+                each_entry(drm, [&](const std::filesystem::path& entry) {
+                    if (!entry.filename().string().starts_with("renderD"))
+                        return false;
+                    found = std::filesystem::path("/dev/dri") / entry.filename();
                     return true;
+                });
+                return found;
             }
-            return false;
-        }
 
-        std::optional<unsigned> read_hex(const std::filesystem::path& path) {
-            std::string text;
-            std::ifstream(path) >> text;
-            char* end = nullptr;
-            const auto value = std::strtoul(text.c_str(), &end, 16);
-            if (text.empty() || *end)
+#if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
+            constexpr int kVaStatusSuccess = 0;
+            constexpr int kVaProfileH264Main = 6;
+            constexpr int kVaProfileH264High = 7;
+            constexpr int kVaProfileH264ConstrainedBaseline = 13;
+            constexpr int kVaProfileAv1Profile0 = 32;
+            constexpr int kVaEntrypointVld = 1;
+
+            struct VaapiDeviceContext {
+                void* display;
+                unsigned int driver_quirks;
+            };
+
+            struct LibVa {
+                using MaxNumber = int (*)(void*);
+                using QueryProfiles = int (*)(void*, int*, int*);
+                using QueryEntrypoints = int (*)(void*, int, int*, int*);
+                using VendorString = const char* (*) (void*);
+
+                std::shared_ptr<void> library;
+                MaxNumber max_profiles = nullptr;
+                QueryProfiles query_profiles = nullptr;
+                MaxNumber max_entrypoints = nullptr;
+                QueryEntrypoints query_entrypoints = nullptr;
+                VendorString vendor = nullptr;
+            };
+
+            std::optional<LibVa> load_libva() {
+                LibVa va;
+                va.library = std::shared_ptr<void>(dlopen("libva.so.2", RTLD_LAZY | RTLD_LOCAL), [](void* library) {
+                    if (library)
+                        dlclose(library);
+                });
+                if (!va.library)
+                    return std::nullopt;
+                va.max_profiles = reinterpret_cast<LibVa::MaxNumber>(dlsym(va.library.get(), "vaMaxNumProfiles"));
+                va.query_profiles =
+                    reinterpret_cast<LibVa::QueryProfiles>(dlsym(va.library.get(), "vaQueryConfigProfiles"));
+                va.max_entrypoints = reinterpret_cast<LibVa::MaxNumber>(dlsym(va.library.get(), "vaMaxNumEntrypoints"));
+                va.query_entrypoints =
+                    reinterpret_cast<LibVa::QueryEntrypoints>(dlsym(va.library.get(), "vaQueryConfigEntrypoints"));
+                va.vendor = reinterpret_cast<LibVa::VendorString>(dlsym(va.library.get(), "vaQueryVendorString"));
+                if (!va.max_profiles || !va.query_profiles || !va.max_entrypoints || !va.query_entrypoints ||
+                    !va.vendor)
+                    return std::nullopt;
+                return va;
+            }
+
+            bool va_decodes(const LibVa& va,
+                            void* display,
+                            const std::vector<int>& profiles,
+                            std::initializer_list<int> wanted) {
+                std::vector<int> entrypoints(static_cast<size_t>(std::max(va.max_entrypoints(display), 1)));
+                for (const int profile : profiles) {
+                    if (std::ranges::find(wanted, profile) == wanted.end())
+                        continue;
+                    int count = 0;
+                    if (va.query_entrypoints(display, profile, entrypoints.data(), &count) != kVaStatusSuccess)
+                        continue;
+                    const auto listed = entrypoints.begin() + std::clamp(count, 0, static_cast<int>(entrypoints.size()));
+                    if (std::find(entrypoints.begin(), listed, kVaEntrypointVld) != listed)
+                        return true;
+                }
+                return false;
+            }
+
+            DecodedVideoFrameView nv12_frame(const GpuVideoFrameView& view) {
+                return {
+                    .width = view.texture_width(),
+                    .height = view.texture_height(),
+                    .encoded_width = view.encoded_width,
+                    .encoded_height = view.encoded_height,
+                    .timestamp_us = view.timestamp_us,
+                    .color = view.color,
+                    .format = DecodedVideoFormat::Nv12,
+                    .keep_alive = nullptr,
+                };
+            }
+
+            DecodeSupport vaapi_decode_support(const FfmpegApi& api, int64_t node) {
+                const auto path = render_node_path(node);
+                const auto va = load_libva();
+                if (!path || !va) {
+                    HWVIDEO_LOG_INFO() << "VA-API decoding unavailable: "
+                                       << (path ? "libva.so.2 is missing" : "no render node");
+                    return {};
+                }
+                auto* device = create_vaapi_device(api, path->string());
+                if (!device) {
+                    HWVIDEO_LOG_INFO() << "VA-API decoding unavailable: cannot open " << path->string();
+                    return {};
+                }
+                auto* display =
+                    static_cast<VaapiDeviceContext*>(reinterpret_cast<AVHWDeviceContext*>(device->data)->hwctx)
+                        ->display;
+                std::vector<int> profiles(static_cast<size_t>(std::max(va->max_profiles(display), 1)));
+                int count = 0;
+                if (va->query_profiles(display, profiles.data(), &count) != kVaStatusSuccess)
+                    count = 0;
+                profiles.resize(static_cast<size_t>(std::clamp(count, 0, static_cast<int>(profiles.size()))));
+                const DecodeSupport support{
+                    .av1 = find_hardware_decoder(api, VideoCodec::Av1, AV_PIX_FMT_VAAPI) &&
+                           va_decodes(*va, display, profiles, {kVaProfileAv1Profile0}),
+                    .h264 = find_hardware_decoder(api, VideoCodec::H264, AV_PIX_FMT_VAAPI) &&
+                            va_decodes(*va,
+                                       display,
+                                       profiles,
+                                       {kVaProfileH264Main, kVaProfileH264High, kVaProfileH264ConstrainedBaseline}),
+                };
+                const char* vendor = va->vendor(display);
+                HWVIDEO_LOG_INFO() << "VA-API decoding on " << path->string() << " ("
+                                   << (vendor ? vendor : "unknown driver") << "): AV1=" << support.av1
+                                   << " H.264=" << support.h264;
+                api.av_buffer_unref(&device);
+                return support;
+            }
+
+            class VaapiFrames final : public FfmpegFrames {
+            public:
+                VaapiFrames(std::shared_ptr<const FfmpegApi> api, std::string node);
+                [[nodiscard]] const char* name() const override;
+                [[nodiscard]] AVBufferRef* device(const FfmpegApi& api) override;
+                [[nodiscard]] AVPixelFormat format() const override;
+                [[nodiscard]] std::shared_ptr<const GpuFrame> take(const AVFrame& frame) override;
+
+            private:
+                const std::shared_ptr<const FfmpegApi> api_;
+                const std::string node_;
+                bool export_failed_ = false;
+            };
+
+            VaapiFrames::VaapiFrames(std::shared_ptr<const FfmpegApi> api, std::string node)
+                : api_(std::move(api))
+                , node_(std::move(node)) {}
+
+            const char* VaapiFrames::name() const { return "VAAPI"; }
+
+            AVBufferRef* VaapiFrames::device(const FfmpegApi& api) { return create_vaapi_device(api, node_); }
+
+            AVPixelFormat VaapiFrames::format() const { return AV_PIX_FMT_VAAPI; }
+
+            std::shared_ptr<const GpuFrame> VaapiFrames::take(const AVFrame& frame) {
+                AVFrame* drm = api_->av_frame_alloc();
+                if (drm) {
+                    drm->format = AV_PIX_FMT_DRM_PRIME;
+                    if (const int mapped = api_->av_hwframe_map(drm, &frame, AV_HWFRAME_MAP_READ); mapped < 0) {
+                        if (!export_failed_)
+                            HWVIDEO_LOG_WARNING()
+                                << "VAAPI DMA-BUF export failed: " << mapped << "; such frames are read back";
+                        export_failed_ = true;
+                        api_->av_frame_free(&drm);
+                    }
+                }
+                AVFrame* source = api_->av_frame_clone(&frame);
+                if (!source) {
+                    api_->av_frame_free(&drm);
+                    return nullptr;
+                }
+                return std::make_shared<VaapiFrame>(api_, source, drm);
+            }
+
+#if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
+            std::optional<int> cuda_ordinal(const CudaDriver& driver, int64_t node) {
+                const auto address = pci_address(node);
+                int count = 0;
+                if (!address || !driver.cu->cuDeviceGetPCIBusId || driver.cu->cuDeviceGetCount(&count) != CUDA_SUCCESS)
+                    return std::nullopt;
+                for (int ordinal = 0; ordinal < count; ++ordinal) {
+                    CUdevice device{};
+                    std::array<char, 32> bus{};
+                    if (driver.cu->cuDeviceGet(&device, ordinal) == CUDA_SUCCESS &&
+                        driver.cu->cuDeviceGetPCIBusId(bus.data(), static_cast<int>(bus.size()), device) ==
+                            CUDA_SUCCESS &&
+                        normalized_pci_address(bus.data()) == *address)
+                        return ordinal;
+                }
                 return std::nullopt;
-            return static_cast<unsigned>(value);
-        }
-
-        std::filesystem::path sysfs_device(int64_t node, const std::filesystem::path& root) {
-            const auto number = static_cast<dev_t>(node);
-            return root / "sys/dev/char" / (std::to_string(major(number)) + ":" + std::to_string(minor(number))) /
-                   "device";
-        }
-
-        template<class Visit>
-        void each_entry(const std::filesystem::path& directory, Visit visit) {
-            std::error_code error;
-            for (auto entry = std::filesystem::directory_iterator(directory, error);
-                 !error && entry != std::filesystem::directory_iterator();
-                 entry.increment(error)) {
-                if (visit(entry->path()))
-                    return;
             }
+
+            bool nvdec_decodes(const CudaDriver& driver, cudaVideoCodec codec) {
+                CUVIDDECODECAPS caps{};
+                caps.eCodecType = codec;
+                caps.eChromaFormat = cudaVideoChromaFormat_420;
+                return driver.cuvid->cuvidGetDecoderCaps(&caps) == CUDA_SUCCESS && caps.bIsSupported &&
+                       (caps.nOutputFormatMask & (1u << cudaVideoSurfaceFormat_NV12)) && caps.nMaxWidth >= 1920 &&
+                       caps.nMaxHeight >= 1080;
+            }
+
+            DecodeSupport cuda_decode_support(const FfmpegApi& api, int64_t node) {
+                const auto driver = load_cuda_driver();
+                const auto ordinal = driver ? cuda_ordinal(*driver, node) : std::nullopt;
+                CUdevice device{};
+                CUcontext context = nullptr;
+                if (!ordinal || !driver->cuvid->cuvidGetDecoderCaps ||
+                    driver->cu->cuDeviceGet(&device, *ordinal) != CUDA_SUCCESS ||
+                    !retain_primary_context(*driver->cu, device, context)) {
+                    HWVIDEO_LOG_INFO() << "NVDEC decoding unavailable: no CUDA device for the render node";
+                    return {};
+                }
+                DecodeSupport support;
+                if (driver->cu->cuCtxPushCurrent(context) == CUDA_SUCCESS) {
+                    support.av1 = find_hardware_decoder(api, VideoCodec::Av1, AV_PIX_FMT_CUDA) &&
+                                  nvdec_decodes(*driver, cudaVideoCodec_AV1);
+                    support.h264 = find_hardware_decoder(api, VideoCodec::H264, AV_PIX_FMT_CUDA) &&
+                                   nvdec_decodes(*driver, cudaVideoCodec_H264);
+                    CUcontext popped = nullptr;
+                    driver->cu->cuCtxPopCurrent(&popped);
+                }
+                driver->cu->cuDevicePrimaryCtxRelease(device);
+                HWVIDEO_LOG_INFO() << "NVDEC decoding on CUDA device " << *ordinal << ": AV1=" << support.av1
+                                   << " H.264=" << support.h264;
+                return support;
+            }
+
+            class CudaFrames final : public FfmpegFrames {
+            public:
+                CudaFrames(std::shared_ptr<const FfmpegApi> api, std::shared_ptr<const CudaDriver> driver, int ordinal);
+                [[nodiscard]] const char* name() const override;
+                [[nodiscard]] AVBufferRef* device(const FfmpegApi& api) override;
+                [[nodiscard]] AVPixelFormat format() const override;
+                [[nodiscard]] std::shared_ptr<const GpuFrame> take(const AVFrame& frame) override;
+
+            private:
+                const std::shared_ptr<const FfmpegApi> api_;
+                const std::shared_ptr<const CudaDriver> driver_;
+                const int ordinal_;
+                ReadbackBuffers readback_;
+            };
+
+            CudaFrames::CudaFrames(std::shared_ptr<const FfmpegApi> api,
+                                   std::shared_ptr<const CudaDriver> driver,
+                                   int ordinal)
+                : api_(std::move(api))
+                , driver_(std::move(driver))
+                , ordinal_(ordinal) {}
+
+            const char* CudaFrames::name() const { return "NVDEC"; }
+
+            AVBufferRef* CudaFrames::device(const FfmpegApi& api) {
+                AVBufferRef* reference = nullptr;
+                if (api.av_hwdevice_ctx_create(&reference,
+                                               AV_HWDEVICE_TYPE_CUDA,
+                                               std::to_string(ordinal_).c_str(),
+                                               nullptr,
+                                               AV_CUDA_USE_PRIMARY_CONTEXT) < 0)
+                    return nullptr;
+                return reference;
+            }
+
+            AVPixelFormat CudaFrames::format() const { return AV_PIX_FMT_CUDA; }
+
+            std::shared_ptr<const GpuFrame> CudaFrames::take(const AVFrame& frame) {
+                AVFrame* source = api_->av_frame_clone(&frame);
+                if (!source)
+                    return nullptr;
+                return nvdec_frame(api_, driver_, source, readback_);
+            }
+#endif
+#endif
+        } // namespace
+
+#if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
+        CudaDriver::~CudaDriver() {
+            cuvid_free_functions(&cuvid);
+            cuda_free_functions(&cu);
         }
 
-        std::optional<std::filesystem::path> render_node_in(const std::filesystem::path& drm) {
-            std::optional<std::filesystem::path> found;
-            each_entry(drm, [&](const std::filesystem::path& entry) {
-                if (!entry.filename().string().starts_with("renderD"))
-                    return false;
-                found = std::filesystem::path("/dev/dri") / entry.filename();
-                return true;
-            });
-            return found;
+        std::shared_ptr<const CudaDriver> load_cuda_driver() {
+            static std::mutex mutex;
+            static std::weak_ptr<const CudaDriver> cached;
+            std::scoped_lock lock(mutex);
+            if (auto driver = cached.lock())
+                return driver;
+            auto driver = std::make_shared<CudaDriver>();
+            if (cuda_load_functions(&driver->cu, nullptr) < 0 || cuvid_load_functions(&driver->cuvid, nullptr) < 0 ||
+                driver->cu->cuInit(0) != CUDA_SUCCESS)
+                return nullptr;
+            cached = driver;
+            return driver;
         }
 
-        DecodedVideoFrameView nv12_frame(const GpuVideoFrameView& view) {
-            return {
-                .width = view.texture_width(),
-                .height = view.texture_height(),
+        bool retain_primary_context(const CudaFunctions& cu, CUdevice device, CUcontext& context) {
+            if (cu.cuDevicePrimaryCtxSetFlags)
+                cu.cuDevicePrimaryCtxSetFlags(device, CU_CTX_SCHED_BLOCKING_SYNC);
+            return cu.cuDevicePrimaryCtxRetain(&context, device) == CUDA_SUCCESS;
+        }
+
+        CudaContextScope::CudaContextScope(const CudaFunctions& cu, CUcontext context)
+            : cu_(cu)
+            , pushed_(context && cu.cuCtxPushCurrent(context) == CUDA_SUCCESS) {}
+
+        CudaContextScope::~CudaContextScope() {
+            CUcontext popped{};
+            if (pushed_)
+                cu_.cuCtxPopCurrent(&popped);
+        }
+
+        bool CudaContextScope::pushed() const { return pushed_; }
+
+        CudaFrame::CudaFrame(std::shared_ptr<const CudaDriver> driver,
+                             CUcontext context,
+                             std::array<CudaPlane, 2> planes,
+                             std::shared_ptr<const void> owner,
+                             const ReadbackBuffers& readback)
+            : GpuFrame(GpuFrameBackend::Cuda)
+            , driver_(std::move(driver))
+            , context_(context)
+            , planes_(planes)
+            , owner_(std::move(owner))
+            , readback_(readback) {}
+
+        std::optional<DecodedVideoFrameView> CudaFrame::read_back(const GpuVideoFrameView& view) const {
+            const int width = view.texture_width();
+            const int height = view.texture_height();
+            const auto luma = static_cast<size_t>(width) * static_cast<size_t>(height);
+            auto pixels = readback_.acquire(luma + luma / 2);
+            const auto& cu = *driver_->cu;
+            {
+                CudaContextScope scope(cu, context_);
+                if (!scope.pushed())
+                    return std::nullopt;
+                for (size_t plane = 0; plane < planes_.size(); ++plane) {
+                    CUDA_MEMCPY2D copy{};
+                    copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+                    copy.srcDevice = planes_[plane].data;
+                    copy.srcPitch = planes_[plane].pitch;
+                    copy.dstMemoryType = CU_MEMORYTYPE_HOST;
+                    copy.dstHost = pixels.get() + (plane == 0 ? 0 : luma);
+                    copy.dstPitch = static_cast<size_t>(width);
+                    copy.WidthInBytes = static_cast<size_t>(width);
+                    copy.Height = static_cast<size_t>(plane == 0 ? height : height / 2);
+                    if (cu.cuMemcpy2D(&copy) != CUDA_SUCCESS)
+                        return std::nullopt;
+                }
+            }
+            auto result = DecodedVideoFrameView{
+                .y = pixels.get(),
+                .u = pixels.get() + luma,
+                .y_stride = width,
+                .u_stride = width,
+                .width = width,
+                .height = height,
                 .encoded_width = view.encoded_width,
                 .encoded_height = view.encoded_height,
                 .timestamp_us = view.timestamp_us,
                 .color = view.color,
                 .format = DecodedVideoFormat::Nv12,
-                .keep_alive = nullptr,
+                .keep_alive = std::move(pixels),
             };
+            return result;
         }
 
-        std::optional<int> cuda_ordinal(const CudaDriver& driver, int64_t node) {
-            const auto address = pci_address(node);
-            int count = 0;
-            if (!address || !driver.cu->cuDeviceGetPCIBusId || driver.cu->cuDeviceGetCount(&count) != CUDA_SUCCESS)
+        CUcontext CudaFrame::context() const { return context_; }
+
+        const std::array<CudaPlane, 2>& CudaFrame::planes() const { return planes_; }
+#endif
+
+#if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
+        VaapiFrame::VaapiFrame(std::shared_ptr<const FfmpegApi> api, AVFrame* source, AVFrame* drm)
+            : GpuFrame(GpuFrameBackend::Vaapi)
+            , api_(std::move(api))
+            , source_(source)
+            , drm_(drm) {
+            const auto* frame = descriptor();
+            for (int object = 0; frame && object < std::min(frame->nb_objects, static_cast<int>(AV_DRM_MAX_PLANES));
+                 ++object) {
+                struct stat status{};
+                if (fstat(frame->objects[object].fd, &status) == 0)
+                    identity_[static_cast<size_t>(object)] = status.st_ino;
+            }
+        }
+
+        VaapiFrame::~VaapiFrame() {
+            api_->av_frame_free(&drm_);
+            api_->av_frame_free(&source_);
+        }
+
+        std::optional<DecodedVideoFrameView> VaapiFrame::read_back(const GpuVideoFrameView& view) const {
+            AVFrame* frame = api_->av_frame_alloc();
+            if (!frame)
                 return std::nullopt;
-            for (int ordinal = 0; ordinal < count; ++ordinal) {
-                CUdevice device{};
-                std::array<char, 32> bus{};
-                if (driver.cu->cuDeviceGet(&device, ordinal) == CUDA_SUCCESS &&
-                    driver.cu->cuDeviceGetPCIBusId(bus.data(), static_cast<int>(bus.size()), device) == CUDA_SUCCESS &&
-                    normalized_pci_address(bus.data()) == *address)
-                    return ordinal;
-            }
-            return std::nullopt;
+            std::shared_ptr<AVFrame> pixels(frame, [api = api_](AVFrame* owned) { api->av_frame_free(&owned); });
+            frame->format = AV_PIX_FMT_NV12;
+            frame->width = view.texture_width();
+            frame->height = view.texture_height();
+            if (api_->av_frame_get_buffer(frame, 0) < 0 || api_->av_hwframe_transfer_data(frame, source_, 0) < 0)
+                return std::nullopt;
+            auto result = nv12_frame(view);
+            result.y = frame->data[0];
+            result.u = frame->data[1];
+            result.y_stride = frame->linesize[0];
+            result.u_stride = frame->linesize[1];
+            result.keep_alive = std::move(pixels);
+            return result;
         }
 
-        bool nvdec_decodes(const CudaDriver& driver, cudaVideoCodec codec) {
-            CUVIDDECODECAPS caps{};
-            caps.eCodecType = codec;
-            caps.eChromaFormat = cudaVideoChromaFormat_420;
-            return driver.cuvid->cuvidGetDecoderCaps(&caps) == CUDA_SUCCESS && caps.bIsSupported &&
-                   (caps.nOutputFormatMask & (1u << cudaVideoSurfaceFormat_NV12)) && caps.nMaxWidth >= 1920 &&
-                   caps.nMaxHeight >= 1080;
+        const AVDRMFrameDescriptor* VaapiFrame::descriptor() const {
+            return drm_ ? reinterpret_cast<const AVDRMFrameDescriptor*>(drm_->data[0]) : nullptr;
         }
 
-        DecodeSupport vaapi_decode_support(const FfmpegApi& api, int64_t node) {
-            const auto path = render_node_path(node);
-            const auto va = load_libva();
-            if (!path || !va) {
-                LOG_INFO() << "VA-API decoding unavailable: " << (path ? "libva.so.2 is missing" : "no render node");
-                return {};
-            }
-            auto* device = create_vaapi_device(api, path->string());
-            if (!device) {
-                LOG_INFO() << "VA-API decoding unavailable: cannot open " << path->string();
-                return {};
-            }
-            auto* display =
-                static_cast<VaapiDeviceContext*>(reinterpret_cast<AVHWDeviceContext*>(device->data)->hwctx)->display;
-            std::vector<int> profiles(static_cast<size_t>(std::max(va->max_profiles(display), 1)));
-            int count = 0;
-            if (va->query_profiles(display, profiles.data(), &count) != kVaStatusSuccess)
-                count = 0;
-            profiles.resize(static_cast<size_t>(std::clamp(count, 0, static_cast<int>(profiles.size()))));
-            const DecodeSupport support{
-                .av1 = find_hardware_decoder(api, VideoCodec::Av1, AV_PIX_FMT_VAAPI) &&
-                       va_decodes(*va, display, profiles, {kVaProfileAv1Profile0}),
-                .h264 = find_hardware_decoder(api, VideoCodec::H264, AV_PIX_FMT_VAAPI) &&
-                        va_decodes(*va,
-                                   display,
-                                   profiles,
-                                   {kVaProfileH264Main, kVaProfileH264High, kVaProfileH264ConstrainedBaseline}),
-            };
-            const char* vendor = va->vendor(display);
-            LOG_INFO() << "VA-API decoding on " << path->string() << " (" << (vendor ? vendor : "unknown driver")
-                       << "): AV1=" << support.av1 << " H.264=" << support.h264;
-            api.av_buffer_unref(&device);
-            return support;
-        }
+        const DmaBufIdentity& VaapiFrame::identity() const { return identity_; }
 
-        DecodeSupport cuda_decode_support(const FfmpegApi& api, int64_t node) {
-            const auto driver = load_cuda_driver();
-            const auto ordinal = driver ? cuda_ordinal(*driver, node) : std::nullopt;
-            CUdevice device{};
+#if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
+        std::shared_ptr<const CudaFrame> nvdec_frame(std::shared_ptr<const FfmpegApi> api,
+                                                     std::shared_ptr<const CudaDriver> driver,
+                                                     AVFrame* source,
+                                                     const ReadbackBuffers& readback) {
             CUcontext context = nullptr;
-            if (!ordinal || !driver->cuvid->cuvidGetDecoderCaps ||
-                driver->cu->cuDeviceGet(&device, *ordinal) != CUDA_SUCCESS ||
-                !retain_primary_context(*driver->cu, device, context)) {
-                LOG_INFO() << "NVDEC decoding unavailable: no CUDA device for the render node";
-                return {};
+            if (source->hw_frames_ctx) {
+                const auto* frames = reinterpret_cast<const AVHWFramesContext*>(source->hw_frames_ctx->data);
+                context = static_cast<const AVCUDADeviceContext*>(frames->device_ctx->hwctx)->cuda_ctx;
             }
-            DecodeSupport support;
-            if (driver->cu->cuCtxPushCurrent(context) == CUDA_SUCCESS) {
-                support.av1 = find_hardware_decoder(api, VideoCodec::Av1, AV_PIX_FMT_CUDA) &&
-                              nvdec_decodes(*driver, cudaVideoCodec_AV1);
-                support.h264 = find_hardware_decoder(api, VideoCodec::H264, AV_PIX_FMT_CUDA) &&
-                               nvdec_decodes(*driver, cudaVideoCodec_H264);
-                CUcontext popped = nullptr;
-                driver->cu->cuCtxPopCurrent(&popped);
-            }
-            driver->cu->cuDevicePrimaryCtxRelease(device);
-            LOG_INFO() << "NVDEC decoding on CUDA device " << *ordinal << ": AV1=" << support.av1
-                       << " H.264=" << support.h264;
-            return support;
+            const std::array<CudaPlane, 2> planes{{
+                {reinterpret_cast<CUdeviceptr>(source->data[0]), static_cast<size_t>(source->linesize[0])},
+                {reinterpret_cast<CUdeviceptr>(source->data[1]), static_cast<size_t>(source->linesize[1])},
+            }};
+            std::shared_ptr<const AVFrame> owner(source,
+                                                 [api = std::move(api)](AVFrame* frame) { api->av_frame_free(&frame); });
+            return std::make_shared<CudaFrame>(std::move(driver), context, planes, std::move(owner), readback);
         }
 
-        class VaapiFrames final : public FfmpegFrames {
-        public:
-            VaapiFrames(std::shared_ptr<const FfmpegApi> api, std::string node);
-            [[nodiscard]] const char* name() const override;
-            [[nodiscard]] AVBufferRef* device(const FfmpegApi& api) override;
-            [[nodiscard]] AVPixelFormat format() const override;
-            [[nodiscard]] std::shared_ptr<const GpuFrame> take(const AVFrame& frame) override;
+        std::unique_ptr<FfmpegFrames>
+        create_cuda_frames(std::shared_ptr<const FfmpegApi> api, std::shared_ptr<const CudaDriver> driver, int ordinal) {
+            return std::make_unique<CudaFrames>(std::move(api), std::move(driver), ordinal);
+        }
+#endif
 
-        private:
-            const std::shared_ptr<const FfmpegApi> api_;
-            const std::string node_;
-            bool export_failed_ = false;
-        };
+        std::unique_ptr<FfmpegFrames> create_vaapi_frames(std::shared_ptr<const FfmpegApi> api, std::string node) {
+            return std::make_unique<VaapiFrames>(std::move(api), std::move(node));
+        }
 
-        VaapiFrames::VaapiFrames(std::shared_ptr<const FfmpegApi> api, std::string node)
-            : api_(std::move(api))
-            , node_(std::move(node)) {}
+        AVBufferRef*
+        create_vaapi_device(const FfmpegApi& api, const std::string& node, const std::filesystem::path& root) {
+            AVBufferRef* device = nullptr;
+            if (api.av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VAAPI, node.c_str(), nullptr, 0) >= 0)
+                return device;
 
-        const char* VaapiFrames::name() const { return "VAAPI"; }
-
-        AVBufferRef* VaapiFrames::device(const FfmpegApi& api) { return create_vaapi_device(api, node_); }
-
-        AVPixelFormat VaapiFrames::format() const { return AV_PIX_FMT_VAAPI; }
-
-        std::shared_ptr<const GpuFrame> VaapiFrames::take(const AVFrame& frame) {
-            AVFrame* drm = api_->av_frame_alloc();
-            if (drm) {
-                drm->format = AV_PIX_FMT_DRM_PRIME;
-                if (const int mapped = api_->av_hwframe_map(drm, &frame, AV_HWFRAME_MAP_READ); mapped < 0) {
-                    if (!export_failed_)
-                        LOG_WARNING() << "VAAPI DMA-BUF export failed: " << mapped << "; such frames are read back";
-                    export_failed_ = true;
-                    api_->av_frame_free(&drm);
-                }
-            }
-            AVFrame* source = api_->av_frame_clone(&frame);
-            if (!source) {
-                api_->av_frame_free(&drm);
+            // libva versions before Xe support look for xe_drv_video.so instead of iHD on this node.
+            std::error_code error;
+            const auto driver = root / "sys/class/drm" / std::filesystem::path(node).filename() / "device/driver";
+            if (std::getenv("LIBVA_DRIVER_NAME") || std::filesystem::read_symlink(driver, error).filename() != "xe")
                 return nullptr;
-            }
-            return std::make_shared<VaapiFrame>(api_, source, drm);
+
+            AVDictionary* options = nullptr;
+            const auto result =
+                api.av_dict_set(&options, "driver", "iHD", 0) < 0
+                    ? -1
+                    : api.av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VAAPI, node.c_str(), options, 0);
+            api.av_dict_free(&options);
+            return result >= 0 ? device : nullptr;
         }
+#endif
 
-        class CudaFrames final : public FfmpegFrames {
-        public:
-            CudaFrames(std::shared_ptr<const FfmpegApi> api, std::shared_ptr<const CudaDriver> driver, int ordinal);
-            [[nodiscard]] const char* name() const override;
-            [[nodiscard]] AVBufferRef* device(const FfmpegApi& api) override;
-            [[nodiscard]] AVPixelFormat format() const override;
-            [[nodiscard]] std::shared_ptr<const GpuFrame> take(const AVFrame& frame) override;
-
-        private:
-            const std::shared_ptr<const FfmpegApi> api_;
-            const std::shared_ptr<const CudaDriver> driver_;
-            const int ordinal_;
-            ReadbackBuffers readback_;
-        };
-
-        CudaFrames::CudaFrames(std::shared_ptr<const FfmpegApi> api,
-                               std::shared_ptr<const CudaDriver> driver,
-                               int ordinal)
-            : api_(std::move(api))
-            , driver_(std::move(driver))
-            , ordinal_(ordinal) {}
-
-        const char* CudaFrames::name() const { return "NVDEC"; }
-
-        AVBufferRef* CudaFrames::device(const FfmpegApi& api) {
-            AVBufferRef* reference = nullptr;
-            if (api.av_hwdevice_ctx_create(&reference,
-                                           AV_HWDEVICE_TYPE_CUDA,
-                                           std::to_string(ordinal_).c_str(),
-                                           nullptr,
-                                           AV_CUDA_USE_PRIMARY_CONTEXT) < 0)
-                return nullptr;
-            return reference;
-        }
-
-        AVPixelFormat CudaFrames::format() const { return AV_PIX_FMT_CUDA; }
-
-        std::shared_ptr<const GpuFrame> CudaFrames::take(const AVFrame& frame) {
-            AVFrame* source = api_->av_frame_clone(&frame);
-            if (!source)
-                return nullptr;
-            return nvdec_frame(api_, driver_, source, readback_);
-        }
-    } // namespace
-
-    CudaDriver::~CudaDriver() {
-        cuvid_free_functions(&cuvid);
-        cuda_free_functions(&cu);
-    }
-
-    std::shared_ptr<const CudaDriver> load_cuda_driver() {
-        static std::mutex mutex;
-        static std::weak_ptr<const CudaDriver> cached;
-        std::scoped_lock lock(mutex);
-        if (auto driver = cached.lock())
-            return driver;
-        auto driver = std::make_shared<CudaDriver>();
-        if (cuda_load_functions(&driver->cu, nullptr) < 0 || cuvid_load_functions(&driver->cuvid, nullptr) < 0 ||
-            driver->cu->cuInit(0) != CUDA_SUCCESS)
-            return nullptr;
-        cached = driver;
-        return driver;
-    }
-
-    bool retain_primary_context(const CudaFunctions& cu, CUdevice device, CUcontext& context) {
-        if (cu.cuDevicePrimaryCtxSetFlags)
-            cu.cuDevicePrimaryCtxSetFlags(device, CU_CTX_SCHED_BLOCKING_SYNC);
-        return cu.cuDevicePrimaryCtxRetain(&context, device) == CUDA_SUCCESS;
-    }
-
-    VaapiFrame::VaapiFrame(std::shared_ptr<const FfmpegApi> api, AVFrame* source, AVFrame* drm)
-        : GpuFrame(GpuFrameBackend::Vaapi)
-        , api_(std::move(api))
-        , source_(source)
-        , drm_(drm) {
-        const auto* frame = descriptor();
-        for (int object = 0; frame && object < std::min(frame->nb_objects, static_cast<int>(AV_DRM_MAX_PLANES));
-             ++object) {
+        int64_t device_number(const std::filesystem::path& node) {
             struct stat status{};
-            if (fstat(frame->objects[object].fd, &status) == 0)
-                identity_[static_cast<size_t>(object)] = status.st_ino;
+            if (stat(node.c_str(), &status) != 0 || !S_ISCHR(status.st_mode))
+                return 0;
+            return static_cast<int64_t>(status.st_rdev);
         }
-    }
 
-    VaapiFrame::~VaapiFrame() {
-        api_->av_frame_free(&drm_);
-        api_->av_frame_free(&source_);
-    }
-
-    std::optional<DecodedVideoFrameView> VaapiFrame::read_back(const GpuVideoFrameView& view) const {
-        AVFrame* frame = api_->av_frame_alloc();
-        if (!frame)
-            return std::nullopt;
-        std::shared_ptr<AVFrame> pixels(frame, [api = api_](AVFrame* owned) { api->av_frame_free(&owned); });
-        frame->format = AV_PIX_FMT_NV12;
-        frame->width = view.texture_width();
-        frame->height = view.texture_height();
-        if (api_->av_frame_get_buffer(frame, 0) < 0 || api_->av_hwframe_transfer_data(frame, source_, 0) < 0)
-            return std::nullopt;
-        auto result = nv12_frame(view);
-        result.y = frame->data[0];
-        result.u = frame->data[1];
-        result.y_stride = frame->linesize[0];
-        result.u_stride = frame->linesize[1];
-        result.keep_alive = std::move(pixels);
-        return result;
-    }
-
-    const AVDRMFrameDescriptor* VaapiFrame::descriptor() const {
-        return drm_ ? reinterpret_cast<const AVDRMFrameDescriptor*>(drm_->data[0]) : nullptr;
-    }
-
-    const DmaBufIdentity& VaapiFrame::identity() const { return identity_; }
-
-    CudaContextScope::CudaContextScope(const CudaFunctions& cu, CUcontext context)
-        : cu_(cu)
-        , pushed_(context && cu.cuCtxPushCurrent(context) == CUDA_SUCCESS) {}
-
-    CudaContextScope::~CudaContextScope() {
-        CUcontext popped{};
-        if (pushed_)
-            cu_.cuCtxPopCurrent(&popped);
-    }
-
-    bool CudaContextScope::pushed() const { return pushed_; }
-
-    CudaFrame::CudaFrame(std::shared_ptr<const CudaDriver> driver,
-                         CUcontext context,
-                         std::array<CudaPlane, 2> planes,
-                         std::shared_ptr<const void> owner,
-                         const ReadbackBuffers& readback)
-        : GpuFrame(GpuFrameBackend::Cuda)
-        , driver_(std::move(driver))
-        , context_(context)
-        , planes_(planes)
-        , owner_(std::move(owner))
-        , readback_(readback) {}
-
-    std::optional<DecodedVideoFrameView> CudaFrame::read_back(const GpuVideoFrameView& view) const {
-        const int width = view.texture_width();
-        const int height = view.texture_height();
-        const auto luma = static_cast<size_t>(width) * static_cast<size_t>(height);
-        auto pixels = readback_.acquire(luma + luma / 2);
-        const auto& cu = *driver_->cu;
-        {
-            CudaContextScope scope(cu, context_);
-            if (!scope.pushed())
-                return std::nullopt;
-            for (size_t plane = 0; plane < planes_.size(); ++plane) {
-                CUDA_MEMCPY2D copy{};
-                copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
-                copy.srcDevice = planes_[plane].data;
-                copy.srcPitch = planes_[plane].pitch;
-                copy.dstMemoryType = CU_MEMORYTYPE_HOST;
-                copy.dstHost = pixels.get() + (plane == 0 ? 0 : luma);
-                copy.dstPitch = static_cast<size_t>(width);
-                copy.WidthInBytes = static_cast<size_t>(width);
-                copy.Height = static_cast<size_t>(plane == 0 ? height : height / 2);
-                if (cu.cuMemcpy2D(&copy) != CUDA_SUCCESS)
-                    return std::nullopt;
-            }
-        }
-        auto result = nv12_frame(view);
-        result.y = pixels.get();
-        result.u = pixels.get() + luma;
-        result.y_stride = width;
-        result.u_stride = width;
-        result.keep_alive = std::move(pixels);
-        return result;
-    }
-
-    CUcontext CudaFrame::context() const { return context_; }
-
-    const std::array<CudaPlane, 2>& CudaFrame::planes() const { return planes_; }
-
-    std::shared_ptr<const CudaFrame> nvdec_frame(std::shared_ptr<const FfmpegApi> api,
-                                                 std::shared_ptr<const CudaDriver> driver,
-                                                 AVFrame* source,
-                                                 const ReadbackBuffers& readback) {
-        CUcontext context = nullptr;
-        if (source->hw_frames_ctx) {
-            const auto* frames = reinterpret_cast<const AVHWFramesContext*>(source->hw_frames_ctx->data);
-            context = static_cast<const AVCUDADeviceContext*>(frames->device_ctx->hwctx)->cuda_ctx;
-        }
-        const std::array<CudaPlane, 2> planes{{
-            {reinterpret_cast<CUdeviceptr>(source->data[0]), static_cast<size_t>(source->linesize[0])},
-            {reinterpret_cast<CUdeviceptr>(source->data[1]), static_cast<size_t>(source->linesize[1])},
-        }};
-        std::shared_ptr<const AVFrame> owner(source,
-                                             [api = std::move(api)](AVFrame* frame) { api->av_frame_free(&frame); });
-        return std::make_shared<CudaFrame>(std::move(driver), context, planes, std::move(owner), readback);
-    }
-
-    std::unique_ptr<FfmpegFrames> create_vaapi_frames(std::shared_ptr<const FfmpegApi> api, std::string node) {
-        return std::make_unique<VaapiFrames>(std::move(api), std::move(node));
-    }
-
-    std::unique_ptr<FfmpegFrames>
-    create_cuda_frames(std::shared_ptr<const FfmpegApi> api, std::shared_ptr<const CudaDriver> driver, int ordinal) {
-        return std::make_unique<CudaFrames>(std::move(api), std::move(driver), ordinal);
-    }
-
-    int64_t device_number(const std::filesystem::path& node) {
-        struct stat status{};
-        if (stat(node.c_str(), &status) != 0 || !S_ISCHR(status.st_mode))
-            return 0;
-        return static_cast<int64_t>(status.st_rdev);
-    }
-
-    AVBufferRef* create_vaapi_device(const FfmpegApi& api, const std::string& node, const std::filesystem::path& root) {
-        AVBufferRef* device = nullptr;
-        if (api.av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VAAPI, node.c_str(), nullptr, 0) >= 0)
-            return device;
-
-        // libva versions before Xe support look for xe_drv_video.so instead of iHD on this node.
-        std::error_code error;
-        const auto driver = root / "sys/class/drm" / std::filesystem::path(node).filename() / "device/driver";
-        if (std::getenv("LIBVA_DRIVER_NAME") || std::filesystem::read_symlink(driver, error).filename() != "xe")
-            return nullptr;
-
-        AVDictionary* options = nullptr;
-        const auto result = api.av_dict_set(&options, "driver", "iHD", 0) < 0
-                                ? -1
-                                : api.av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VAAPI, node.c_str(), options, 0);
-        api.av_dict_free(&options);
-        return result >= 0 ? device : nullptr;
-    }
-
-    std::optional<std::filesystem::path> render_node_path(int64_t node) {
-        std::optional<std::filesystem::path> found;
-        if (node == 0)
+        std::optional<std::filesystem::path> render_node_path(int64_t node) {
+            std::optional<std::filesystem::path> found;
+            if (node == 0)
+                return found;
+            each_entry("/dev/dri", [&](const std::filesystem::path& entry) {
+                if (!entry.filename().string().starts_with("renderD") || device_number(entry) != node)
+                    return false;
+                found = entry;
+                return true;
+            });
             return found;
-        each_entry("/dev/dri", [&](const std::filesystem::path& entry) {
-            if (!entry.filename().string().starts_with("renderD") || device_number(entry) != node)
-                return false;
-            found = entry;
-            return true;
-        });
-        return found;
-    }
+        }
 
-    std::optional<std::filesystem::path> render_node_of_device(int64_t device, const std::filesystem::path& root) {
-        if (device == 0)
-            return std::nullopt;
-        return render_node_in(sysfs_device(device, root) / "drm");
-    }
+        std::optional<std::filesystem::path> render_node_of_device(int64_t device, const std::filesystem::path& root) {
+            if (device == 0)
+                return std::nullopt;
+            return render_node_in(sysfs_device(device, root) / "drm");
+        }
 
-    std::optional<std::filesystem::path> render_node_of_pci(std::string_view address,
-                                                            const std::filesystem::path& root) {
-        const auto normalized = normalized_pci_address(address);
-        if (normalized.empty())
-            return std::nullopt;
-        return render_node_in(root / "sys/bus/pci/devices" / normalized / "drm");
-    }
+        std::optional<std::filesystem::path> render_node_of_pci(std::string_view address,
+                                                                const std::filesystem::path& root) {
+            const auto normalized = normalized_pci_address(address);
+            if (normalized.empty())
+                return std::nullopt;
+            return render_node_in(root / "sys/bus/pci/devices" / normalized / "drm");
+        }
 
-    std::optional<std::filesystem::path>
-    render_node_of_ids(unsigned vendor, unsigned device, const std::filesystem::path& root) {
-        std::optional<std::filesystem::path> found;
-        each_entry(root / "sys/class/drm", [&](const std::filesystem::path& entry) {
-            const auto name = entry.filename().string();
-            if (!name.starts_with("renderD") || read_hex(entry / "device/vendor") != vendor ||
-                read_hex(entry / "device/device") != device)
-                return false;
-            found = std::filesystem::path("/dev/dri") / name;
-            return true;
-        });
-        return found;
-    }
+        std::optional<std::filesystem::path>
+        render_node_of_ids(unsigned vendor, unsigned device, const std::filesystem::path& root) {
+            std::optional<std::filesystem::path> found;
+            each_entry(root / "sys/class/drm", [&](const std::filesystem::path& entry) {
+                const auto name = entry.filename().string();
+                if (!name.starts_with("renderD") || read_hex(entry / "device/vendor") != vendor ||
+                    read_hex(entry / "device/device") != device)
+                    return false;
+                found = std::filesystem::path("/dev/dri") / name;
+                return true;
+            });
+            return found;
+        }
 
-    std::optional<std::string> pci_address(int64_t node, const std::filesystem::path& root) {
-        if (node == 0)
-            return std::nullopt;
-        std::error_code error;
-        const auto device = std::filesystem::canonical(sysfs_device(node, root), error);
-        auto address = error ? std::string() : normalized_pci_address(device.filename().string());
-        return address.empty() ? std::nullopt : std::optional(std::move(address));
-    }
+        std::optional<std::string> pci_address(int64_t node, const std::filesystem::path& root) {
+            if (node == 0)
+                return std::nullopt;
+            std::error_code error;
+            const auto device = std::filesystem::canonical(sysfs_device(node, root), error);
+            auto address = error ? std::string() : normalized_pci_address(device.filename().string());
+            return address.empty() ? std::nullopt : std::optional(std::move(address));
+        }
 
-    std::string normalized_pci_address(std::string_view address) {
-        const std::string text(address);
-        unsigned domain = 0, bus = 0, slot = 0, function = 0;
-        char end = 0;
-        if (std::sscanf(text.c_str(), "%x:%x:%x.%x%c", &domain, &bus, &slot, &function, &end) != 4)
-            return {};
-        std::array<char, 32> normalized{};
-        std::snprintf(normalized.data(), normalized.size(), "%04x:%02x:%02x.%x", domain, bus, slot, function);
-        return normalized.data();
-    }
+        std::string normalized_pci_address(std::string_view address) {
+            const std::string text(address);
+            unsigned domain = 0, bus = 0, slot = 0, function = 0;
+            char end = 0;
+            if (std::sscanf(text.c_str(), "%x:%x:%x.%x%c", &domain, &bus, &slot, &function, &end) != 4)
+                return {};
+            std::array<char, 32> normalized{};
+            std::snprintf(normalized.data(), normalized.size(), "%04x:%02x:%02x.%x", domain, bus, slot, function);
+            return normalized.data();
+        }
 
-    LinuxDecodeBackend decode_backend(int64_t node, const std::filesystem::path& root) {
-        if (node == 0)
-            return LinuxDecodeBackend::None;
-        const auto vendor = read_hex(sysfs_device(node, root) / "vendor");
-        if (!vendor)
-            return LinuxDecodeBackend::None;
-        return *vendor == kNvidiaVendor ? LinuxDecodeBackend::Cuda : LinuxDecodeBackend::Vaapi;
-    }
+        LinuxDecodeBackend decode_backend(int64_t node, const std::filesystem::path& root) {
+            if (node == 0)
+                return LinuxDecodeBackend::None;
+            const auto vendor = read_hex(sysfs_device(node, root) / "vendor");
+            if (!vendor)
+                return LinuxDecodeBackend::None;
+            return *vendor == kNvidiaVendor ? LinuxDecodeBackend::Cuda : LinuxDecodeBackend::Vaapi;
+        }
+    } // namespace detail
 
+#if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
     std::unique_ptr<FfmpegFrames> create_decode_frames(std::shared_ptr<const FfmpegApi> api, int64_t render_adapter) {
-        const auto backend = api ? decode_backend(render_adapter) : LinuxDecodeBackend::None;
+        const auto backend = api ? detail::decode_backend(render_adapter) : detail::LinuxDecodeBackend::None;
         switch (backend) {
-            case LinuxDecodeBackend::None:
+            case detail::LinuxDecodeBackend::None:
                 return nullptr;
-            case LinuxDecodeBackend::Vaapi: {
-                const auto node = render_node_path(render_adapter);
-                return node ? create_vaapi_frames(std::move(api), node->string()) : nullptr;
+            case detail::LinuxDecodeBackend::Vaapi: {
+                const auto node = detail::render_node_path(render_adapter);
+                return node ? detail::create_vaapi_frames(std::move(api), node->string()) : nullptr;
             }
-            case LinuxDecodeBackend::Cuda: {
-                auto driver = load_cuda_driver();
-                const auto ordinal = driver ? cuda_ordinal(*driver, render_adapter) : std::nullopt;
-                return ordinal ? create_cuda_frames(std::move(api), std::move(driver), *ordinal) : nullptr;
+            case detail::LinuxDecodeBackend::Cuda: {
+#if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
+                auto driver = detail::load_cuda_driver();
+                const auto ordinal = driver ? detail::cuda_ordinal(*driver, render_adapter) : std::nullopt;
+                return ordinal ? detail::create_cuda_frames(std::move(api), std::move(driver), *ordinal) : nullptr;
+#else
+                return nullptr;
+#endif
             }
         }
-        LOG_ERROR() << "Linux hardware decoding: no backend " << static_cast<int>(backend);
+        HWVIDEO_LOG_ERROR() << "Linux hardware decoding: no backend " << static_cast<int>(backend);
         return nullptr;
     }
+#endif
 
     DecodeSupport hardware_decode_support(int64_t render_adapter) {
+#if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
         const auto api = load_ffmpeg_api();
         if (!api) {
-            LOG_INFO() << "Linux hardware decoding unavailable: FFmpeg " << LIBAVCODEC_VERSION_MAJOR << "/"
-                       << LIBAVUTIL_VERSION_MAJOR << " libraries are missing or incompatible";
+            HWVIDEO_LOG_INFO() << "Linux hardware decoding unavailable: FFmpeg " << LIBAVCODEC_VERSION_MAJOR << "/"
+                               << LIBAVUTIL_VERSION_MAJOR << " libraries are missing or incompatible";
             return {};
         }
-        const auto backend = decode_backend(render_adapter);
+        const auto backend = detail::decode_backend(render_adapter);
         switch (backend) {
-            case LinuxDecodeBackend::None:
-                LOG_INFO() << "Linux hardware decoding unavailable: the renderer has no DRM render node";
+            case detail::LinuxDecodeBackend::None:
+                HWVIDEO_LOG_INFO() << "Linux hardware decoding unavailable: the renderer has no DRM render node";
                 return {};
-            case LinuxDecodeBackend::Vaapi:
-                return vaapi_decode_support(*api, render_adapter);
-            case LinuxDecodeBackend::Cuda:
-                return cuda_decode_support(*api, render_adapter);
+            case detail::LinuxDecodeBackend::Vaapi:
+                return detail::vaapi_decode_support(*api, render_adapter);
+            case detail::LinuxDecodeBackend::Cuda:
+#if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
+                return detail::cuda_decode_support(*api, render_adapter);
+#else
+                HWVIDEO_LOG_INFO() << "NVDEC decoding unavailable: built without nv-codec-headers";
+                return {};
+#endif
         }
-        LOG_ERROR() << "Linux hardware decoding: no backend " << static_cast<int>(backend);
+        HWVIDEO_LOG_ERROR() << "Linux hardware decoding: no backend " << static_cast<int>(backend);
         return {};
+#else
+        (void) render_adapter;
+        return {};
+#endif
     }
 
-} // namespace driscord::media::detail
+} // namespace hwvideo

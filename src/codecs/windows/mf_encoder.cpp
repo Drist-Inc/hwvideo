@@ -1,15 +1,9 @@
-#include "media/video/codecs/windows/mf_encoder.hpp"
-#include "media/media_config.hpp"
-#include "media/video/codecs/h264_bitstream.hpp"
-#include "media/video/codecs/hardware_encoder.hpp"
-#include "media/video/codecs/windows/hardware_adapter.hpp"
-#include "media/video/gpu/windows/d3d11_device.hpp"
-#include "media/video/gpu/windows/d3d11_frame_buffer.hpp"
-
-#include "api/video/i420_buffer.h"
-#include "common_video/h264/h264_common.h"
-#include "rtc_base/logging.h"
-#include "third_party/libyuv/include/libyuv/convert.h"
+#include "codecs/windows/hardware_adapter.hpp"
+#include "gpu/windows/d3d11_device.hpp"
+#include "hwvideo/backends.hpp"
+#include "hwvideo/bitstream.hpp"
+#include "hwvideo/frame_geometry.hpp"
+#include "hwvideo/log.hpp"
 
 #include <codecapi.h>
 #include <d3d11.h>
@@ -34,7 +28,7 @@
 #include <utility>
 #include <vector>
 
-namespace driscord::media::detail {
+namespace hwvideo {
     using Microsoft::WRL::ComPtr;
 
     namespace {
@@ -47,10 +41,7 @@ namespace driscord::media::detail {
                 std::min<uint64_t>(static_cast<uint64_t>(bitrate) * 5 / 4, std::numeric_limits<UINT32>::max()));
         }
 
-        UINT32 mf_buffer_size(uint32_t bitrate) {
-            // CODECAPI_AVEncCommonBufferSize is in bytes; bitrate / 16 is ~500 ms.
-            return std::max<UINT32>(1U, bitrate / 16);
-        }
+        UINT32 mf_buffer_size(uint32_t bitrate) { return std::max<UINT32>(1U, bitrate / 16); }
 
         int64_t mf_frame_duration(double fps) {
             return static_cast<int64_t>(std::llround(kHundredNanosecondsPerSecond / std::max(1.0, fps)));
@@ -89,16 +80,8 @@ namespace driscord::media::detail {
                 std::ostringstream message;
                 message << "Media Foundation H.264: " << name << " not applied (0x" << std::hex
                         << static_cast<uint32_t>(status) << ")";
-                RTC_LOG(LS_INFO) << message.str();
+                HWVIDEO_LOG_INFO() << message.str();
             }
-        }
-
-        bool has_parameter_sets(std::span<const uint8_t> annex_b) {
-            const auto nalus = webrtc::H264::FindNaluIndices(annex_b);
-            return std::ranges::any_of(nalus, [annex_b](const webrtc::H264::NaluIndex& nalu) {
-                return nalu.payload_size > 0 &&
-                       webrtc::H264::ParseNaluType(annex_b[nalu.payload_start_offset]) == webrtc::H264::kSps;
-            });
         }
 
         HRESULT describe_video(IMFMediaType& type, const GUID& subtype, const EncoderSettings& params) {
@@ -120,26 +103,25 @@ namespace driscord::media::detail {
             ~MfBackend() override;
             MfBackend(const MfBackend&) = delete;
             MfBackend& operator=(const MfBackend&) = delete;
-            bool native_input(const webrtc::VideoFrameBuffer& buffer) const override;
+            bool native_input(const FrameInput& frame) const override;
             bool deliver_later(EncodedOutput output) override;
             std::expected<void, EncoderFault> open(const EncoderSettings& params) override;
-            std::expected<EncodedFrame, EncoderFault>
-            encode(const webrtc::VideoFrameBuffer& buffer, uint32_t rtp_timestamp, bool key) override;
+            std::expected<EncodedPacket, EncoderFault>
+            encode(const FrameInput& frame, uint32_t rtp_timestamp, bool key) override;
             std::expected<RateChange, EncoderFault> set_rates(uint32_t bitrate, double fps) override;
             void close() override;
             std::string name() const override;
             bool trusted_rate_control() const override;
 
         private:
-            std::expected<EncodedFrame, EncoderFault> encode_i420(const webrtc::I420BufferInterface& i420,
-                                                                  bool force_key);
-            std::expected<EncodedFrame, EncoderFault> encode_texture(const D3d11FrameBuffer& frame, bool force_key);
-            std::expected<EncodedFrame, EncoderFault> encode_sample(IMFSample& sample, bool force_key);
+            std::expected<EncodedPacket, EncoderFault> encode_i420(const I420FrameView& i420, bool force_key);
+            std::expected<EncodedPacket, EncoderFault> encode_native(ID3D11Texture2D& texture, bool force_key);
+            std::expected<EncodedPacket, EncoderFault> encode_sample(IMFSample& sample, bool force_key);
             std::expected<ComPtr<IMFSample>, EncoderFault> make_sample(ID3D11Texture2D& texture);
             std::expected<void, EncoderFault> create_textures(int width, int height);
             std::expected<void, EncoderFault> negotiate(const EncoderSettings& params);
-            std::expected<ComPtr<IMFSample>, EncoderFault> upload(const webrtc::I420BufferInterface& i420);
-            std::expected<std::optional<EncodedFrame>, EncoderFault> take_output();
+            std::expected<ComPtr<IMFSample>, EncoderFault> upload(const I420FrameView& i420);
+            std::expected<std::optional<EncodedPacket>, EncoderFault> take_output();
 
             std::shared_ptr<D3dDevice> d3d_;
             const std::string mft_name_;
@@ -153,7 +135,6 @@ namespace driscord::media::detail {
             ComPtr<ID3D11DeviceContext> context_;
             ComPtr<ID3D11Texture2D> staging_;
             std::array<ComPtr<ID3D11Texture2D>, 4> ring_;
-            std::unique_ptr<D3d11EncoderInput> textures_;
             ComPtr<IMFSample> output_sample_;
             std::vector<uint8_t> sequence_header_;
             bool provides_samples_{};
@@ -168,13 +149,13 @@ namespace driscord::media::detail {
         MfBackend::MfBackend(std::shared_ptr<D3dDevice> d3d, std::string mft_name)
             : d3d_(std::move(d3d))
             , mft_name_(std::move(mft_name)) {}
+
         MfBackend::~MfBackend() { close(); }
 
         bool MfBackend::deliver_later(EncodedOutput) { return false; }
 
-        bool MfBackend::native_input(const webrtc::VideoFrameBuffer& buffer) const {
-            const auto* native = D3d11FrameBuffer::from(buffer);
-            return native && native->device() == d3d_->device.Get();
+        bool MfBackend::native_input(const FrameInput& frame) const {
+            return frame.native.kind == NativeFrameKind::D3d11Texture && frame.native.handle != nullptr && d3d_ != nullptr;
         }
 
         std::string MfBackend::name() const { return "MediaFoundation (" + mft_name_ + ")"; }
@@ -182,10 +163,9 @@ namespace driscord::media::detail {
         bool MfBackend::trusted_rate_control() const { return false; }
 
         void MfBackend::close() {
-            ensure_com_mta();
+            detail::ensure_com_mta();
             output_sample_.Reset();
             for (auto& texture : ring_) texture.Reset();
-            textures_.reset();
             staging_.Reset();
             context_.Reset();
             codec_api_.Reset();
@@ -260,7 +240,7 @@ namespace driscord::media::detail {
         }
 
         std::expected<void, EncoderFault> MfBackend::open(const EncoderSettings& params) {
-            ensure_com_mta();
+            detail::ensure_com_mta();
             close();
             if (params.codec != VideoCodec::H264)
                 return failure("hardware H.264 MFT", MF_E_INVALIDMEDIATYPE);
@@ -271,7 +251,7 @@ namespace driscord::media::detail {
             frame_duration_ = mf_frame_duration(params.fps);
             next_sample_time_ = 0;
             frame_index_ = 0;
-            auto candidates = hardware_h264_activates(d3d_->luid);
+            auto candidates = detail::hardware_h264_activates(d3d_->luid);
             if (candidates.empty())
                 return failure("hardware H.264 MFT", MF_E_TOPO_CODEC_NOT_FOUND);
             HRESULT status = MF_E_TOPO_CODEC_NOT_FOUND;
@@ -365,7 +345,7 @@ namespace driscord::media::detail {
         }
 
         std::expected<RateChange, EncoderFault> MfBackend::set_rates(uint32_t bitrate, double fps) {
-            ensure_com_mta();
+            detail::ensure_com_mta();
             frame_duration_ = mf_frame_duration(fps);
             if (!codec_api_ || bitrate == bitrate_)
                 return RateChange::Applied;
@@ -380,27 +360,27 @@ namespace driscord::media::detail {
             return RateChange::Applied;
         }
 
-        std::expected<ComPtr<IMFSample>, EncoderFault> MfBackend::upload(const webrtc::I420BufferInterface& i420) {
+        std::expected<ComPtr<IMFSample>, EncoderFault> MfBackend::upload(const I420FrameView& i420) {
             D3D11_MAPPED_SUBRESOURCE mapped{};
             HRESULT status = context_->Map(staging_.Get(), 0, D3D11_MAP_WRITE, 0, &mapped);
             if (FAILED(status))
                 return failure("Map", status);
             auto* y = static_cast<uint8_t*>(mapped.pData);
-            const int converted = libyuv::I420ToNV12(i420.DataY(),
-                                                     i420.StrideY(),
-                                                     i420.DataU(),
-                                                     i420.StrideU(),
-                                                     i420.DataV(),
-                                                     i420.StrideV(),
-                                                     y,
-                                                     static_cast<int>(mapped.RowPitch),
-                                                     y + static_cast<size_t>(mapped.RowPitch) * height_,
-                                                     static_cast<int>(mapped.RowPitch),
-                                                     width_,
-                                                     height_);
+            const bool converted = i420_to_nv12(i420.y,
+                                                i420.y_stride,
+                                                i420.u,
+                                                i420.u_stride,
+                                                i420.v,
+                                                i420.v_stride,
+                                                y,
+                                                static_cast<int>(mapped.RowPitch),
+                                                y + static_cast<size_t>(mapped.RowPitch) * static_cast<size_t>(height_),
+                                                static_cast<int>(mapped.RowPitch),
+                                                width_,
+                                                height_);
             context_->Unmap(staging_.Get(), 0);
-            if (converted)
-                return failure("I420ToNV12", E_INVALIDARG);
+            if (!converted)
+                return failure("i420_to_nv12", E_INVALIDARG);
             auto& texture = ring_[static_cast<size_t>(frame_index_) % ring_.size()];
             context_->CopyResource(texture.Get(), staging_.Get());
             return make_sample(*texture.Get());
@@ -428,7 +408,7 @@ namespace driscord::media::detail {
             return sample;
         }
 
-        std::expected<std::optional<EncodedFrame>, EncoderFault> MfBackend::take_output() {
+        std::expected<std::optional<EncodedPacket>, EncoderFault> MfBackend::take_output() {
             MFT_OUTPUT_DATA_BUFFER output{};
             DWORD state = 0;
             if (!provides_samples_) {
@@ -446,11 +426,11 @@ namespace driscord::media::detail {
             if (output.pEvents)
                 output.pEvents->Release();
             if (status == MF_E_TRANSFORM_NEED_MORE_INPUT)
-                return std::optional<EncodedFrame>{};
+                return std::optional<EncodedPacket>{};
             if (FAILED(status))
                 return failure("ProcessOutput", status);
             if (!produced)
-                return std::optional<EncodedFrame>{};
+                return std::optional<EncodedPacket>{};
             ComPtr<IMFMediaBuffer> contiguous;
             HRESULT read = produced->ConvertToContiguousBuffer(&contiguous);
             if (FAILED(read))
@@ -467,32 +447,28 @@ namespace driscord::media::detail {
             }
             const bool key = h264_has_idr(payload);
             const size_t header =
-                key && !sequence_header_.empty() && !has_parameter_sets(payload) ? sequence_header_.size() : 0;
-            auto image = webrtc::EncodedImageBuffer::Create(header + payload.size());
+                key && !sequence_header_.empty() && !h264_has_sps(payload) ? sequence_header_.size() : 0;
+            std::vector<uint8_t> packet_bytes(header + payload.size());
             if (header)
-                std::memcpy(image->data(), sequence_header_.data(), header);
-            std::memcpy(image->data() + header, payload.data(), payload.size());
+                std::memcpy(packet_bytes.data(), sequence_header_.data(), header);
+            std::memcpy(packet_bytes.data() + header, payload.data(), payload.size());
             contiguous->Unlock();
-            return EncodedFrame{std::move(image), key};
+            return EncodedPacket{std::move(packet_bytes), key};
         }
 
-        std::expected<EncodedFrame, EncoderFault>
-        MfBackend::encode(const webrtc::VideoFrameBuffer& buffer, uint32_t, bool key) {
+        std::expected<EncodedPacket, EncoderFault> MfBackend::encode(const FrameInput& frame, uint32_t, bool key) {
             if (native_) {
-                const auto* frame = D3d11FrameBuffer::from(buffer);
-                if (!frame)
+                if (!frame.native.valid() || frame.native.kind != NativeFrameKind::D3d11Texture)
                     return failure("Not a Direct3D 11 frame", E_INVALIDARG);
-                return encode_texture(*frame, key);
+                return encode_native(*static_cast<ID3D11Texture2D*>(const_cast<void*>(frame.native.handle)), key);
             }
-            const auto* i420 = buffer.GetI420();
-            if (!i420)
+            if (!frame.i420)
                 return failure("Not an I420 frame", E_INVALIDARG);
-            return encode_i420(*i420, key);
+            return encode_i420(*frame.i420, key);
         }
 
-        std::expected<EncodedFrame, EncoderFault> MfBackend::encode_i420(const webrtc::I420BufferInterface& i420,
-                                                                         bool force_key) {
-            ensure_com_mta();
+        std::expected<EncodedPacket, EncoderFault> MfBackend::encode_i420(const I420FrameView& i420, bool force_key) {
+            detail::ensure_com_mta();
             if (!transform_)
                 return failure("encoder closed", MF_E_SHUTDOWN);
             auto sample = upload(i420);
@@ -501,37 +477,17 @@ namespace driscord::media::detail {
             return encode_sample(*sample->Get(), force_key);
         }
 
-        std::expected<EncodedFrame, EncoderFault> MfBackend::encode_texture(const D3d11FrameBuffer& frame,
-                                                                            bool force_key) {
-            ensure_com_mta();
+        std::expected<EncodedPacket, EncoderFault> MfBackend::encode_native(ID3D11Texture2D& texture, bool force_key) {
+            detail::ensure_com_mta();
             if (!transform_)
                 return failure("encoder closed", MF_E_SHUTDOWN);
-            auto shared = frame.shared_nv12();
-            if (!shared)
-                return failure("Shared BGRA to NV12 video processor", shared.error());
-            if (*shared) {
-                auto sample = make_sample(*(*shared)->texture.Get());
-                if (!sample)
-                    return std::unexpected(sample.error());
-                return encode_sample(*sample->Get(), force_key);
-            }
-            if (!textures_) {
-                textures_ = std::make_unique<D3d11EncoderInput>(d3d_, width_, height_);
-                if (auto created = textures_->create(); !created) {
-                    textures_.reset();
-                    return failure("NV12 texture ring", created.error());
-                }
-            }
-            auto nv12 = textures_->convert(frame);
-            if (!nv12)
-                return failure("BGRA to NV12 video processor", nv12.error());
-            auto sample = make_sample(*nv12->texture);
+            auto sample = make_sample(texture);
             if (!sample)
                 return std::unexpected(sample.error());
             return encode_sample(*sample->Get(), force_key);
         }
 
-        std::expected<EncodedFrame, EncoderFault> MfBackend::encode_sample(IMFSample& sample, bool force_key) {
+        std::expected<EncodedPacket, EncoderFault> MfBackend::encode_sample(IMFSample& sample, bool force_key) {
             if (force_key && codec_api_)
                 set_optional("key frame", set_uint32(*codec_api_.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1));
             bool fed = false;
@@ -570,12 +526,10 @@ namespace driscord::media::detail {
         }
     } // namespace
 
-    std::unique_ptr<webrtc::VideoEncoder> create_mf_encoder(std::shared_ptr<D3dDevice> d3d,
-                                                            std::string name,
-                                                            const webrtc::SdpVideoFormat& format,
-                                                            std::shared_ptr<HardwareEncoding> hardware) {
-        return create_hardware_encoder(format, std::move(hardware), [d3d, name] {
-            return std::make_shared<MfBackend>(d3d, name);
-        });
+    std::shared_ptr<EncoderBackend> create_mf_backend(std::shared_ptr<D3dDevice> d3d, std::string mft_name) {
+        if (!d3d)
+            return nullptr;
+        return std::make_shared<MfBackend>(std::move(d3d), std::move(mft_name));
     }
-} // namespace driscord::media::detail
+
+} // namespace hwvideo

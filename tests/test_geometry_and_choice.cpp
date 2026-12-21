@@ -1,0 +1,187 @@
+#include "hwvideo/adapter_choice.hpp"
+#include "hwvideo/frame_geometry.hpp"
+#include "hwvideo/readback_buffers.hpp"
+#include "test_check.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <thread>
+#include <utility>
+#include <vector>
+
+using namespace hwvideo;
+
+int main() {
+    // 1. fit_within & fit_nv12_within
+    HWVIDEO_CHECK((fit_within(1920, 1080, 1920, 1080) == FrameSize{1920, 1080}));
+    HWVIDEO_CHECK((fit_within(3840, 2160, 1920, 1080) == FrameSize{1920, 1080}));
+    HWVIDEO_CHECK((fit_within(0, 1080, 1920, 1080) == FrameSize{0, 0}));
+    HWVIDEO_CHECK((fit_within(1920, 1080, 0, 1080) == FrameSize{0, 0}));
+
+    const auto nv12_odd = fit_nv12_within(1921, 1081, 1921, 1081);
+    HWVIDEO_CHECK(nv12_odd.width == 1920 && nv12_odd.height == 1080);
+    HWVIDEO_CHECK(nv12_odd.width % 2 == 0 && nv12_odd.height % 2 == 0);
+    HWVIDEO_CHECK((fit_nv12_within(100, 100, 1, 100) == FrameSize{0, 0}));
+    const auto nv12_small = fit_nv12_within(3, 3, 2, 2);
+    HWVIDEO_CHECK((nv12_small == FrameSize{2, 2}));
+
+    // 2. crop_and_scale
+    const TextureView full{{0, 0, 1920, 1080}, 1920, 1080};
+    const auto half = crop_and_scale(full, {480, 270, 960, 540}, 640, 360);
+    HWVIDEO_CHECK(half.has_value());
+    HWVIDEO_CHECK((half->source == PixelRect{480, 270, 960, 540}));
+    HWVIDEO_CHECK(half->width == 640 && half->height == 360);
+
+    // Chained crop_and_scale
+    const auto quarter = crop_and_scale(*half, {160, 90, 320, 180}, 320, 180);
+    HWVIDEO_CHECK(quarter.has_value());
+    HWVIDEO_CHECK((quarter->source == PixelRect{720, 405, 480, 270}));
+
+    // Reject out-of-bounds and invalid dimensions
+    HWVIDEO_CHECK(!crop_and_scale(full, {-1, 0, 100, 100}, 100, 100));
+    HWVIDEO_CHECK(!crop_and_scale(full, {1900, 0, 100, 100}, 100, 100));
+    HWVIDEO_CHECK(!crop_and_scale(full, {0, 0, 0, 100}, 100, 100));
+    HWVIDEO_CHECK(!crop_and_scale(full, {0, 0, 100, 100}, 0, 100));
+
+    // Overflow guard on large source.x
+    const TextureView near_max{{std::numeric_limits<int>::max() - 10, 0, 100, 100}, 100, 100};
+    HWVIDEO_CHECK(!crop_and_scale(near_max, {50, 0, 50, 100}, 50, 100));
+
+    // 3. next_free_slot
+    const std::array<bool, 4> busy1{true, true, false, true};
+    HWVIDEO_CHECK(next_free_slot(busy1, 0) == 2);
+    HWVIDEO_CHECK(next_free_slot(busy1, 3) == 2);
+    HWVIDEO_CHECK(next_free_slot(busy1, 10) == 2);
+
+    const std::array<bool, 3> all_busy{true, true, true};
+    HWVIDEO_CHECK(!next_free_slot(all_busy, 0).has_value());
+    HWVIDEO_CHECK(!next_free_slot({}, 0).has_value());
+
+    // 4. choose_adapter
+    const std::vector<AdapterCandidate> adapters{
+        {0x8086, 1, false, true},
+        {kNvidiaVendor, 2, true, true},
+        {0x1002, 3, false, true},
+    };
+    const auto auto_pick = choose_adapter(adapters);
+    HWVIDEO_CHECK(auto_pick.has_value() && auto_pick->index == 1 && auto_pick->backend == HardwareBackend::Nvenc);
+
+    const auto mf_pick = choose_adapter(adapters, HardwareBackend::MediaFoundation);
+    HWVIDEO_CHECK(mf_pick.has_value() && mf_pick->index == 0 && mf_pick->backend == HardwareBackend::MediaFoundation);
+
+    const std::vector<AdapterCandidate> nvidia_only{{kNvidiaVendor, 2, false, true}};
+    HWVIDEO_CHECK(!choose_adapter(nvidia_only).has_value());
+    const auto nvidia_mf = choose_adapter(nvidia_only, HardwareBackend::MediaFoundation);
+    HWVIDEO_CHECK(nvidia_mf.has_value() && nvidia_mf->index == 0 &&
+                  nvidia_mf->backend == HardwareBackend::MediaFoundation);
+
+    // 5. i420_to_nv12 <-> nv12_to_i420 exact round-trip (with padded strides & odd size)
+    for (const auto [w, h] : std::array<std::pair<int, int>, 2>{{{16, 12}, {15, 9}}}) {
+        const int uv_w = (w + 1) / 2;
+        const int uv_h = (h + 1) / 2;
+        const int src_y_stride = w + 7;
+        const int src_u_stride = uv_w + 3;
+        const int src_v_stride = uv_w + 5;
+        const int nv12_y_stride = w + 11;
+        const int nv12_uv_stride = uv_w * 2 + 6;
+
+        std::vector<uint8_t> src_y(static_cast<size_t>(src_y_stride * h), 0);
+        std::vector<uint8_t> src_u(static_cast<size_t>(src_u_stride * uv_h), 0);
+        std::vector<uint8_t> src_v(static_cast<size_t>(src_v_stride * uv_h), 0);
+        for (int r = 0; r < h; ++r)
+            for (int c = 0; c < w; ++c)
+                src_y[static_cast<size_t>(r * src_y_stride + c)] = static_cast<uint8_t>((r * 31 + c * 7) & 0xFF);
+        for (int r = 0; r < uv_h; ++r) {
+            for (int c = 0; c < uv_w; ++c) {
+                src_u[static_cast<size_t>(r * src_u_stride + c)] = static_cast<uint8_t>((r * 13 + c * 5 + 1) & 0xFF);
+                src_v[static_cast<size_t>(r * src_v_stride + c)] = static_cast<uint8_t>((r * 19 + c * 3 + 99) & 0xFF);
+            }
+        }
+
+        std::vector<uint8_t> nv12_y(static_cast<size_t>(nv12_y_stride * h), 0xCC);
+        std::vector<uint8_t> nv12_uv(static_cast<size_t>(nv12_uv_stride * uv_h), 0xCC);
+        HWVIDEO_CHECK(i420_to_nv12(src_y.data(),
+                                   src_y_stride,
+                                   src_u.data(),
+                                   src_u_stride,
+                                   src_v.data(),
+                                   src_v_stride,
+                                   nv12_y.data(),
+                                   nv12_y_stride,
+                                   nv12_uv.data(),
+                                   nv12_uv_stride,
+                                   w,
+                                   h));
+
+        std::vector<uint8_t> out_y(static_cast<size_t>(src_y_stride * h), 0);
+        std::vector<uint8_t> out_u(static_cast<size_t>(src_u_stride * uv_h), 0);
+        std::vector<uint8_t> out_v(static_cast<size_t>(src_v_stride * uv_h), 0);
+        HWVIDEO_CHECK(nv12_to_i420(nv12_y.data(),
+                                   nv12_y_stride,
+                                   nv12_uv.data(),
+                                   nv12_uv_stride,
+                                   out_y.data(),
+                                   src_y_stride,
+                                   out_u.data(),
+                                   src_u_stride,
+                                   out_v.data(),
+                                   src_v_stride,
+                                   w,
+                                   h));
+
+        for (int r = 0; r < h; ++r)
+            for (int c = 0; c < w; ++c)
+                HWVIDEO_CHECK(out_y[static_cast<size_t>(r * src_y_stride + c)] ==
+                              src_y[static_cast<size_t>(r * src_y_stride + c)]);
+        for (int r = 0; r < uv_h; ++r) {
+            for (int c = 0; c < uv_w; ++c) {
+                HWVIDEO_CHECK(out_u[static_cast<size_t>(r * src_u_stride + c)] ==
+                              src_u[static_cast<size_t>(r * src_u_stride + c)]);
+                HWVIDEO_CHECK(out_v[static_cast<size_t>(r * src_v_stride + c)] ==
+                              src_v[static_cast<size_t>(r * src_v_stride + c)]);
+            }
+        }
+    }
+
+    // Reject bad strides / null pointers
+    std::array<uint8_t, 64> dummy{};
+    HWVIDEO_CHECK(!i420_to_nv12(nullptr, 8, dummy.data(), 4, dummy.data(), 4, dummy.data(), 8, dummy.data(), 8, 8, 8));
+    HWVIDEO_CHECK(!i420_to_nv12(dummy.data(), 4, dummy.data(), 4, dummy.data(), 4, dummy.data(), 8, dummy.data(), 8, 8, 8));
+
+    // 6. ReadbackBuffers reuse, generation change, and multi-thread safety
+    ReadbackBuffers pool;
+    const uint8_t* first_ptr = nullptr;
+    {
+        auto b1 = pool.acquire(1024);
+        b1[0] = 0x5A;
+        first_ptr = b1.get();
+    }
+    {
+        auto b2 = pool.acquire(1024);
+        HWVIDEO_CHECK(b2.get() == first_ptr);
+    }
+    {
+        auto b3 = pool.acquire(2048);
+        HWVIDEO_CHECK(b3 != nullptr);
+    }
+    pool.clear();
+
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&pool, t] {
+            for (int i = 0; i < 64; ++i) {
+                const size_t sz = (i % 2 == 0) ? 512 : 1024;
+                auto buf = pool.acquire(sz);
+                buf[0] = static_cast<uint8_t>(t);
+                buf[sz - 1] = static_cast<uint8_t>(i);
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+
+    std::cout << "test_geometry_and_choice: PASS\n";
+    return 0;
+}

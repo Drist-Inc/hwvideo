@@ -1,7 +1,6 @@
-#include "media/media_config.hpp"
-#include "media/video/gpu/frame_reader.hpp"
-#include "media/video/gpu/linux/ffmpeg_frames.hpp"
-#include "utils/log.hpp"
+#include "gpu/linux/ffmpeg_frames.hpp"
+#include "hwvideo/frame_reader.hpp"
+#include "hwvideo/log.hpp"
 
 #define EGL_NO_X11
 #define MESA_EGL_NO_X11_HEADERS
@@ -18,7 +17,8 @@
 #include <utility>
 #include <vector>
 
-namespace driscord::media::detail {
+namespace hwvideo::detail {
+#if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
     namespace {
         constexpr uint32_t fourcc(char a, char b, char c, char d) {
             return static_cast<uint32_t>(a) | (static_cast<uint32_t>(b) << 8) | (static_cast<uint32_t>(c) << 16) |
@@ -99,6 +99,7 @@ namespace driscord::media::detail {
         attributes.push_back(EGL_NONE);
         return attributes;
     }
+#endif
 
     bool has_extension(const char* list, std::string_view name) {
         for (std::string_view rest = list ? list : ""; !rest.empty();) {
@@ -110,9 +111,9 @@ namespace driscord::media::detail {
         return false;
     }
 
-} // namespace driscord::media::detail
+} // namespace hwvideo::detail
 
-namespace driscord::media {
+namespace hwvideo {
     namespace {
         using detail::has_extension;
         using GlProc = GpuFrameReader::GlProc;
@@ -231,16 +232,20 @@ namespace driscord::media {
 
         struct Pair {
             std::array<GLuint, 2> textures{};
+#if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
             std::array<CUgraphicsResource, 2> resources{};
             CUcontext context = nullptr;
             CUdevice device = 0;
+#endif
             int width = 0;
             int height = 0;
             PairKind kind = PairKind::DmaBuf;
             PairState state = PairState::Free;
             GLsync fence = nullptr;
             std::shared_ptr<const GpuFrame> lease;
+#if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
             detail::DmaBufIdentity identity{};
+#endif
             size_t reads = 0;
             uint64_t used = 0;
         };
@@ -275,6 +280,7 @@ namespace driscord::media {
         }
 
         std::optional<std::filesystem::path> nvidia_render_node() {
+#if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
             const auto driver = detail::load_cuda_driver();
             unsigned count = 0;
             CUdevice device{};
@@ -284,6 +290,9 @@ namespace driscord::media {
                 driver->cu->cuDeviceGetPCIBusId(bus.data(), static_cast<int>(bus.size()), device) != CUDA_SUCCESS)
                 return std::nullopt;
             return detail::render_node_of_pci(bus.data());
+#else
+            return std::nullopt;
+#endif
         }
 
         std::optional<std::filesystem::path> glx_render_node(GlProc proc) {
@@ -316,9 +325,11 @@ namespace driscord::media {
         void* display = nullptr;
         EglFunctions egl;
         DmaBufImport import = DmaBufImport::Disabled;
+#if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
         std::shared_ptr<const detail::CudaDriver> cuda;
         CudaInterop interop = CudaInterop::Unchecked;
         std::vector<CUdevice> cuda_devices;
+#endif
         std::vector<Pair> pairs;
         uint64_t serial = 0;
         bool reported = false;
@@ -334,11 +345,13 @@ namespace driscord::media {
         [[nodiscard]] std::optional<size_t> read_dma_buf(const GpuVideoFrameView& view);
         [[nodiscard]] bool import_image(GLuint texture, const std::vector<int32_t>& attributes);
         [[nodiscard]] std::optional<size_t> read_cuda(const GpuVideoFrameView& view);
+#if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
         [[nodiscard]] std::optional<size_t> cuda_pair(const detail::CudaFrame& frame, int width, int height);
         [[nodiscard]] bool register_cuda(Pair& pair, CUdevice device);
         [[nodiscard]] bool copy_cuda(const Pair& pair, const detail::CudaFrame& frame);
         [[nodiscard]] bool cuda_ready();
         [[nodiscard]] CudaInterop check_cuda();
+#endif
         void report(std::string_view problem);
     };
 
@@ -398,7 +411,7 @@ namespace driscord::media {
             case GpuFrameBackend::VideoToolbox:
                 return std::nullopt;
         }
-        LOG_ERROR() << "GL frame reader: no frame backend " << static_cast<int>(backend);
+        HWVIDEO_LOG_ERROR() << "GL frame reader: no frame backend " << static_cast<int>(backend);
         return std::nullopt;
     }
 
@@ -432,6 +445,7 @@ namespace driscord::media {
     }
 
     void GpuFrameReader::Impl::reset(Pair& pair) {
+#if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
         if (pair.context) {
             if (cuda->cu->cuCtxPushCurrent(pair.context) == CUDA_SUCCESS) {
                 for (auto* resource : pair.resources) {
@@ -443,6 +457,7 @@ namespace driscord::media {
             }
             cuda->cu->cuDevicePrimaryCtxRelease(pair.device);
         }
+#endif
         if (pair.textures[0])
             gl.delete_textures(static_cast<GLsizei>(pair.textures.size()), pair.textures.data());
         const auto used = pair.used;
@@ -503,6 +518,7 @@ namespace driscord::media {
     }
 
     std::optional<size_t> GpuFrameReader::Impl::read_dma_buf(const GpuVideoFrameView& view) {
+#if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
         if (import != DmaBufImport::Available)
             return std::nullopt;
         const auto& frame = static_cast<const detail::VaapiFrame&>(*view.frame);
@@ -536,6 +552,10 @@ namespace driscord::media {
         }
         pair.identity = identity;
         return begin(*index, view.frame);
+#else
+        (void) view;
+        return std::nullopt;
+#endif
     }
 
     bool GpuFrameReader::Impl::import_image(GLuint texture, const std::vector<int32_t>& attributes) {
@@ -563,6 +583,7 @@ namespace driscord::media {
     }
 
     std::optional<size_t> GpuFrameReader::Impl::read_cuda(const GpuVideoFrameView& view) {
+#if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
         if (!cuda_ready())
             return std::nullopt;
         const auto& frame = static_cast<const detail::CudaFrame&>(*view.frame);
@@ -574,8 +595,13 @@ namespace driscord::media {
         if (!index)
             return std::nullopt;
         return begin(*index, view.frame);
+#else
+        (void) view;
+        return std::nullopt;
+#endif
     }
 
+#if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
     std::optional<size_t> GpuFrameReader::Impl::cuda_pair(const detail::CudaFrame& frame, int width, int height) {
         CUdevice device{};
         if (cuda->cu->cuCtxGetDevice(&device) != CUDA_SUCCESS ||
@@ -675,7 +701,7 @@ namespace driscord::media {
                 interop = check_cuda();
                 return interop == CudaInterop::Available;
         }
-        LOG_ERROR() << "GL frame reader: no CUDA interop state " << static_cast<int>(interop);
+        HWVIDEO_LOG_ERROR() << "GL frame reader: no CUDA interop state " << static_cast<int>(interop);
         return false;
     }
 
@@ -690,15 +716,16 @@ namespace driscord::media {
         cuda_devices.assign(devices.begin(), devices.begin() + (listed ? std::min<size_t>(count, devices.size()) : 0));
         if (!cuda_devices.empty())
             return CudaInterop::Available;
-        LOG_INFO() << "GL frame reader: no CUDA-GL interop with this renderer; NVDEC frames are read back";
+        HWVIDEO_LOG_INFO() << "GL frame reader: no CUDA-GL interop with this renderer; NVDEC frames are read back";
         return CudaInterop::Unavailable;
     }
+#endif
 
     void GpuFrameReader::Impl::report(std::string_view problem) {
         if (reported)
             return;
         reported = true;
-        LOG_WARNING() << "GL frame reader: " << problem << "; frames are read back";
+        HWVIDEO_LOG_WARNING() << "GL frame reader: " << problem << "; frames are read back";
     }
 
     GpuFrameReader::GpuFrameReader(std::shared_ptr<Impl> impl)
@@ -714,7 +741,8 @@ namespace driscord::media {
         const auto* extensions = reinterpret_cast<const char*>(gl.string(GL_EXTENSIONS));
         clear_errors(gl);
         if (!has_fences(version, extensions)) {
-            LOG_INFO() << "GL frame reader unavailable: no GL sync objects in " << (version ? version : "no context");
+            HWVIDEO_LOG_INFO() << "GL frame reader unavailable: no GL sync objects in "
+                               << (version ? version : "no context");
             return nullptr;
         }
         auto impl = std::make_shared<Impl>();
@@ -722,8 +750,8 @@ namespace driscord::media {
         impl->display = egl_display;
         if (egl_display && load(impl->egl, egl_display, gl_proc, extensions))
             impl->import = DmaBufImport::Available;
-        LOG_INFO() << "GL frame reader on " << version << ": DMA-BUF import "
-                   << (impl->import == DmaBufImport::Available ? "on" : "off");
+        HWVIDEO_LOG_INFO() << "GL frame reader on " << version << ": DMA-BUF import "
+                           << (impl->import == DmaBufImport::Available ? "on" : "off");
         return std::make_unique<GpuFrameReader>(std::move(impl));
     }
 
@@ -740,8 +768,8 @@ namespace driscord::media {
         auto node = egl_display ? egl_render_node(egl_display, gl_proc) : std::nullopt;
         if (!node)
             node = glx_render_node(gl_proc);
-        LOG_INFO() << "GL render node: " << (node ? node->string() : "none");
+        HWVIDEO_LOG_INFO() << "GL render node: " << (node ? node->string() : "none");
         return node ? detail::device_number(*node) : 0;
     }
 
-} // namespace driscord::media
+} // namespace hwvideo

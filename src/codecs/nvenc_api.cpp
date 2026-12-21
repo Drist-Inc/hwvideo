@@ -1,6 +1,7 @@
-#include "media/video/codecs/nvenc_api.hpp"
+#include "hwvideo/nvenc_api.hpp"
+#include "hwvideo/log.hpp"
 
-#include "utils/log.hpp"
+#if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
 
 #include <algorithm>
 #include <bit>
@@ -15,7 +16,7 @@
 #include <dlfcn.h>
 #endif
 
-namespace driscord::media::detail {
+namespace hwvideo {
     namespace {
         std::shared_ptr<void> open_library(const char* name) {
             void* handle = nullptr;
@@ -146,7 +147,7 @@ namespace driscord::media::detail {
             case State::Failed:
                 return;
         }
-        LOG_ERROR() << "NvencSession::Current: no state " << static_cast<int>(state_);
+        HWVIDEO_LOG_ERROR() << "NvencSession::Current: no state " << static_cast<int>(state_);
     }
 
     bool NvencSession::Current::entered() const { return state_ != State::Failed; }
@@ -229,9 +230,7 @@ namespace driscord::media::detail {
                 return std::unexpected("height limit unavailable");
             return support;
         }
-    } // namespace
 
-    namespace {
         std::expected<NvencDevice, std::string>
         query_device(const std::shared_ptr<NvencApi>& api, int ordinal, void* d3d11_device, std::string& reason) {
             NvencSession session(api);
@@ -278,8 +277,8 @@ namespace driscord::media::detail {
             return query_device(api, *ordinal, nullptr, reason);
         }
         std::optional<NvencDevice> h264_only;
-        for (int ordinal = 0; ordinal < count; ++ordinal) {
-            auto device = query_device(api, ordinal, nullptr, reason);
+        for (int idx = 0; idx < count; ++idx) {
+            auto device = query_device(api, idx, nullptr, reason);
             if (!device)
                 continue;
             if (device->av1.supported)
@@ -318,4 +317,28 @@ namespace driscord::media::detail {
             return name;
         return "NVIDIA GPU " + std::to_string(ordinal);
     }
-} // namespace driscord::media::detail
+
+} // namespace hwvideo
+
+#else
+
+namespace hwvideo {
+
+    std::expected<std::shared_ptr<NvencApi>, std::string> load_nvenc_api(const char*) {
+        return std::unexpected("Built without nv-codec-headers (NVENC disabled)");
+    }
+
+    std::expected<NvencDevice, std::string>
+    find_nvenc_device(const std::shared_ptr<NvencApi>&, void*, std::optional<int>) {
+        return std::unexpected("Built without nv-codec-headers (NVENC disabled)");
+    }
+
+    std::vector<NvencDevice> find_nvenc_devices(const std::shared_ptr<NvencApi>&) { return {}; }
+
+    std::string nvenc_device_name(const std::shared_ptr<NvencApi>&, int ordinal) {
+        return "NVIDIA GPU " + std::to_string(ordinal);
+    }
+
+} // namespace hwvideo
+
+#endif

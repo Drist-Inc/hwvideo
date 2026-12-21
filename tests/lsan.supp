@@ -1,0 +1,8 @@
+# System GPU/FFmpeg driver shared libraries loaded via dlopen() in test_discovery_smoke
+# perform one-time global allocations that remain after dlclose().
+leak:<unknown module>
+leak:libavcodec
+leak:libavutil
+leak:libva
+leak:libnvidia-encode
+leak:libcuda

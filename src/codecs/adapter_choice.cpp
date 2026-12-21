@@ -1,6 +1,6 @@
-#include "media/video/codecs/adapter_choice.hpp"
+#include "hwvideo/adapter_choice.hpp"
 
-namespace driscord::media::detail {
+namespace hwvideo {
 
     std::optional<AdapterChoice> choose_adapter(std::span<const AdapterCandidate> adapters,
                                                 std::optional<HardwareBackend> preferred) {
@@ -18,4 +18,4 @@ namespace driscord::media::detail {
         return std::nullopt;
     }
 
-} // namespace driscord::media::detail
+} // namespace hwvideo

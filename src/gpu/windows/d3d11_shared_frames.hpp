@@ -1,6 +1,6 @@
 #pragma once
 
-#include "media/types.hpp"
+#include "hwvideo/types.hpp"
 
 #include <d3d11.h>
 
@@ -8,7 +8,7 @@
 #include <functional>
 #include <memory>
 
-namespace driscord::media::detail {
+namespace hwvideo::detail {
 
     class D3d11SharedFrames;
 
@@ -19,4 +19,4 @@ namespace driscord::media::detail {
                  int height,
                  const std::function<HRESULT(ID3D11Texture2D& target)>& draw);
 
-} // namespace driscord::media::detail
+} // namespace hwvideo::detail

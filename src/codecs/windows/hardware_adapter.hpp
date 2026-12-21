@@ -1,8 +1,8 @@
 #pragma once
 
-#include "media/video/codecs/adapter_choice.hpp"
-#include "media/video/codecs/nvenc_api.hpp"
-#include "media/video/gpu/windows/d3d11_device.hpp"
+#include "gpu/windows/d3d11_device.hpp"
+#include "hwvideo/adapter_choice.hpp"
+#include "hwvideo/nvenc_api.hpp"
 
 #include <mfidl.h>
 #include <wrl/client.h>
@@ -15,7 +15,7 @@
 #include <string_view>
 #include <vector>
 
-namespace driscord::media::detail {
+namespace hwvideo::detail {
 
     struct HardwareAdapter {
         std::shared_ptr<D3dDevice> d3d;
@@ -34,4 +34,4 @@ namespace driscord::media::detail {
                             std::optional<int64_t> luid = std::nullopt,
                             std::optional<std::string_view> persistent_id = std::nullopt);
 
-} // namespace driscord::media::detail
+} // namespace hwvideo::detail

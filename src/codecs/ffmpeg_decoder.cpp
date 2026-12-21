@@ -1,13 +1,7 @@
-#include "media/video/codecs/ffmpeg_decoder.hpp"
-#include "media/media_config.hpp"
-#include "media/video/sinks.hpp"
+#include "hwvideo/decoder.hpp"
+#include "hwvideo/log.hpp"
 
-#include "api/make_ref_counted.h"
-#include "api/video/color_space.h"
-#include "api/video/encoded_image.h"
-#include "modules/video_coding/include/video_error_codes.h"
-#include "utils/log.hpp"
-#include "utils/metrics.hpp"
+#if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
 
 #include <algorithm>
 #include <chrono>
@@ -17,9 +11,9 @@
 #include <optional>
 #include <utility>
 
-namespace driscord::media::detail {
+namespace hwvideo {
     namespace {
-        using Clock = utils::MetricsClock;
+        using Clock = std::chrono::steady_clock;
         constexpr size_t kMaxPendingMetadata = 64;
 
         const char* decoder_name(VideoCodec codec) {
@@ -29,42 +23,27 @@ namespace driscord::media::detail {
                 case VideoCodec::H264:
                     return "h264";
             }
-            LOG_ERROR() << "FFmpeg decoder: no codec " << static_cast<int>(codec);
+            HWVIDEO_LOG_ERROR() << "FFmpeg decoder: no codec " << static_cast<int>(codec);
             return "";
         }
 
-        webrtc::VideoCodecType codec_type(VideoCodec codec) {
-            switch (codec) {
-                case VideoCodec::Av1:
-                    return webrtc::kVideoCodecAV1;
-                case VideoCodec::H264:
-                    return webrtc::kVideoCodecH264;
-            }
-            LOG_ERROR() << "FFmpeg decoder: no codec " << static_cast<int>(codec);
-            return webrtc::kVideoCodecGeneric;
+        VideoColor frame_colour(const AVFrame& frame) {
+            const bool full = frame.color_range == AVCOL_RANGE_JPEG;
+            const bool bt601 = frame.colorspace == AVCOL_SPC_BT470BG || frame.colorspace == AVCOL_SPC_SMPTE170M;
+            if (bt601)
+                return full ? VideoColor::Bt601Full : VideoColor::Bt601Limited;
+            return full ? VideoColor::Bt709Full : VideoColor::Bt709Limited;
         }
 
-        webrtc::ColorSpace frame_colour(const AVFrame& frame) {
-            webrtc::ColorSpace colour;
-            colour.set_primaries_from_uint8(static_cast<uint8_t>(frame.color_primaries));
-            colour.set_transfer_from_uint8(static_cast<uint8_t>(frame.color_trc));
-            colour.set_matrix_from_uint8(static_cast<uint8_t>(frame.colorspace));
-            colour.set_range_from_uint8(static_cast<uint8_t>(frame.color_range == AVCOL_RANGE_JPEG
-                                                                 ? webrtc::ColorSpace::RangeID::kFull
-                                                                 : webrtc::ColorSpace::RangeID::kLimited));
-            return colour;
-        }
-
-        class FfmpegDecoder final : public webrtc::VideoDecoder {
+        class FfmpegDecoder final : public VideoDecoder {
         public:
             FfmpegDecoder(std::shared_ptr<const FfmpegApi> api, VideoCodec codec, std::unique_ptr<FfmpegFrames> frames);
             ~FfmpegDecoder() override;
-            bool Configure(const Settings& settings) override;
-            int32_t Decode(const webrtc::EncodedImage& image, int64_t render_time_ms) override;
-            int32_t RegisterDecodeCompleteCallback(webrtc::DecodedImageCallback* callback) override;
-            int32_t Release() override;
-            DecoderInfo GetDecoderInfo() const override;
-            const char* ImplementationName() const override;
+            bool configure() override;
+            void set_callback(DecodedCallback callback) override;
+            DecodeStatus decode(const EncodedInput& input) override;
+            void release() override;
+            const char* name() const override;
 
         private:
             enum class State
@@ -72,18 +51,20 @@ namespace driscord::media::detail {
                 Unconfigured,
                 AwaitingKeyframe,
                 Decoding,
-                Failed
+                Failed,
             };
+
             struct Metadata {
-                uint32_t rtp_timestamp = 0;
+                uint32_t timestamp = 0;
                 int64_t ntp_time_ms = 0;
-                std::optional<webrtc::ColorSpace> colour;
+                std::optional<VideoColor> color;
             };
+
             static AVPixelFormat select_format(AVCodecContext* context, const AVPixelFormat* formats);
             bool open_codec();
             bool prepare_pool(AVCodecContext& context);
-            int32_t output(Clock::time_point started);
-            int32_t fail(const char* operation, int status);
+            DecodeStatus output(Clock::time_point started);
+            DecodeStatus fail(const char* operation, int status);
 
             const std::shared_ptr<const FfmpegApi> api_;
             const VideoCodec codec_;
@@ -92,7 +73,7 @@ namespace driscord::media::detail {
             AVCodecContext* context_ = nullptr;
             AVPacket* packet_ = nullptr;
             AVFrame* frame_ = nullptr;
-            webrtc::DecodedImageCallback* callback_ = nullptr;
+            DecodedCallback callback_;
             State state_ = State::Unconfigured;
             int64_t next_pts_ = 0;
             std::map<int64_t, Metadata> pending_;
@@ -105,12 +86,10 @@ namespace driscord::media::detail {
             , codec_(codec)
             , frames_(std::move(frames)) {}
 
-        FfmpegDecoder::~FfmpegDecoder() { Release(); }
+        FfmpegDecoder::~FfmpegDecoder() { release(); }
 
-        bool FfmpegDecoder::Configure(const Settings& settings) {
-            Release();
-            if (settings.codec_type() != codec_type(codec_) && settings.codec_type() != webrtc::kVideoCodecGeneric)
-                return false;
+        bool FfmpegDecoder::configure() {
+            release();
             return open_codec();
         }
 
@@ -122,7 +101,8 @@ namespace driscord::media::detail {
             state_ = State::Unconfigured;
             const auto* codec = find_hardware_decoder(*api_, codec_, frames_->format());
             if (!codec) {
-                LOG_WARNING() << frames_->name() << " " << decoder_name(codec_) << ": no FFmpeg hardware decoder";
+                HWVIDEO_LOG_WARNING() << frames_->name() << " " << decoder_name(codec_)
+                                      << ": no FFmpeg hardware decoder";
                 return false;
             }
             if (!device_)
@@ -133,8 +113,8 @@ namespace driscord::media::detail {
             if (context_)
                 context_->hw_device_ctx = api_->av_buffer_ref(device_);
             if (!context_ || !packet_ || !frame_ || !context_->hw_device_ctx) {
-                LOG_WARNING() << frames_->name() << " " << decoder_name(codec_) << ": device unavailable";
-                Release();
+                HWVIDEO_LOG_WARNING() << frames_->name() << " " << decoder_name(codec_) << ": device unavailable";
+                release();
                 return false;
             }
             context_->opaque = this;
@@ -146,32 +126,26 @@ namespace driscord::media::detail {
                 context_->hwaccel_flags |= AV_HWACCEL_FLAG_ALLOW_PROFILE_MISMATCH;
             context_->extra_hw_frames = 0;
             if (const int opened = api_->avcodec_open2(context_, codec, nullptr); opened < 0) {
-                LOG_WARNING() << frames_->name() << " " << decoder_name(codec_) << ": open failed: " << opened;
-                Release();
+                HWVIDEO_LOG_WARNING() << frames_->name() << " " << decoder_name(codec_) << ": open failed: " << opened;
+                release();
                 return false;
             }
             state_ = State::AwaitingKeyframe;
             return true;
         }
 
-        int32_t FfmpegDecoder::RegisterDecodeCompleteCallback(webrtc::DecodedImageCallback* callback) {
-            callback_ = callback;
-            return WEBRTC_VIDEO_CODEC_OK;
-        }
+        void FfmpegDecoder::set_callback(DecodedCallback callback) { callback_ = std::move(callback); }
 
-        int32_t FfmpegDecoder::Release() {
+        void FfmpegDecoder::release() {
             api_->av_frame_free(&frame_);
             api_->av_packet_free(&packet_);
             api_->avcodec_free_context(&context_);
             api_->av_buffer_unref(&device_);
             pending_.clear();
             state_ = State::Unconfigured;
-            return WEBRTC_VIDEO_CODEC_OK;
         }
 
-        webrtc::VideoDecoder::DecoderInfo FfmpegDecoder::GetDecoderInfo() const { return {frames_->name(), true}; }
-
-        const char* FfmpegDecoder::ImplementationName() const { return frames_->name(); }
+        const char* FfmpegDecoder::name() const { return frames_->name(); }
 
         AVPixelFormat FfmpegDecoder::select_format(AVCodecContext* context, const AVPixelFormat* formats) {
             auto& decoder = *static_cast<FfmpegDecoder*>(context->opaque);
@@ -207,37 +181,37 @@ namespace driscord::media::detail {
                     return true;
                 }
             }
-            LOG_ERROR() << "FFmpeg decoder: no codec " << static_cast<int>(codec_);
+            HWVIDEO_LOG_ERROR() << "FFmpeg decoder: no codec " << static_cast<int>(codec_);
             return false;
         }
 
-        int32_t FfmpegDecoder::fail(const char* operation, int status) {
+        DecodeStatus FfmpegDecoder::fail(const char* operation, int status) {
             if (state_ != State::Failed)
-                LOG_WARNING() << frames_->name() << " " << decoder_name(codec_) << " " << operation
-                              << " failed: " << status << "; using software decoding";
+                HWVIDEO_LOG_WARNING() << frames_->name() << " " << decoder_name(codec_) << " " << operation
+                                      << " failed: " << status << "; using software decoding";
             state_ = State::Failed;
             pending_.clear();
             if (frame_)
                 api_->av_frame_unref(frame_);
-            return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+            return DecodeStatus::FallbackSoftware;
         }
 
-        int32_t FfmpegDecoder::Decode(const webrtc::EncodedImage& image, int64_t) {
+        DecodeStatus FfmpegDecoder::decode(const EncodedInput& input) {
             if (state_ == State::Unconfigured || !callback_)
-                return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
+                return DecodeStatus::Uninitialized;
             if (state_ == State::Failed)
-                return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
-            if (!image.data() || !image.size() || image.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
-                return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
-            if (state_ == State::AwaitingKeyframe && !image.IsKey())
-                return WEBRTC_VIDEO_CODEC_ERROR;
-            if (codec_ == VideoCodec::Av1 && image.IsKey() && context_->width > 0 && image._encodedWidth > 0 &&
-                image._encodedHeight > 0 &&
-                (image._encodedWidth != static_cast<uint32_t>(context_->width) ||
-                 image._encodedHeight != static_cast<uint32_t>(context_->height))) {
+                return DecodeStatus::FallbackSoftware;
+            if (input.data.empty() || input.data.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
+                return DecodeStatus::InvalidInput;
+            if (state_ == State::AwaitingKeyframe && !input.keyframe)
+                return DecodeStatus::NeedKeyframe;
+            if (codec_ == VideoCodec::Av1 && input.keyframe && context_->width > 0 && input.encoded_width > 0 &&
+                input.encoded_height > 0 &&
+                (input.encoded_width != static_cast<uint32_t>(context_->width) ||
+                 input.encoded_height != static_cast<uint32_t>(context_->height))) {
                 // FFmpeg 7.1 keeps AV1 hardware surfaces at the previous sequence size.
-                LOG_INFO() << frames_->name() << " av1 resolution changed: " << context_->width << "x"
-                           << context_->height << " -> " << image._encodedWidth << "x" << image._encodedHeight;
+                HWVIDEO_LOG_INFO() << frames_->name() << " av1 resolution changed: " << context_->width << "x"
+                                   << context_->height << " -> " << input.encoded_width << "x" << input.encoded_height;
                 if (!open_codec())
                     return fail("resolution change", AVERROR(EIO));
             }
@@ -247,14 +221,14 @@ namespace driscord::media::detail {
             while (pending_.size() >= kMaxPendingMetadata) pending_.erase(pending_.begin());
             pending_.emplace(pts,
                              Metadata{
-                                 .rtp_timestamp = image.RtpTimestamp(),
-                                 .ntp_time_ms = image.NtpTimeMs(),
-                                 .colour = image.ColorSpace() ? std::optional(*image.ColorSpace()) : std::nullopt,
+                                 .timestamp = input.timestamp,
+                                 .ntp_time_ms = input.ntp_time_ms,
+                                 .color = input.color,
                              });
-            packet_->data = const_cast<uint8_t*>(image.data());
-            packet_->size = static_cast<int>(image.size());
+            packet_->data = const_cast<uint8_t*>(input.data.data());
+            packet_->size = static_cast<int>(input.data.size());
             packet_->pts = pts;
-            packet_->flags = image.IsKey() ? AV_PKT_FLAG_KEY : 0;
+            packet_->flags = input.keyframe ? AV_PKT_FLAG_KEY : 0;
             const int sent = api_->avcodec_send_packet(context_, packet_);
             packet_->data = nullptr;
             packet_->size = 0;
@@ -269,17 +243,17 @@ namespace driscord::media::detail {
                 if (received < 0)
                     return fail("frame decoding", received);
                 const auto status = output(started);
-                if (status != WEBRTC_VIDEO_CODEC_OK && status != WEBRTC_VIDEO_CODEC_NO_OUTPUT)
+                if (status != DecodeStatus::Ok && status != DecodeStatus::NoOutput)
                     return status;
-                delivered = delivered || status == WEBRTC_VIDEO_CODEC_OK;
-                dropped = dropped || status == WEBRTC_VIDEO_CODEC_NO_OUTPUT;
+                delivered = delivered || status == DecodeStatus::Ok;
+                dropped = dropped || status == DecodeStatus::NoOutput;
             }
             if (delivered)
-                return WEBRTC_VIDEO_CODEC_OK;
-            return (dropped && !pending_.contains(pts)) ? WEBRTC_VIDEO_CODEC_NO_OUTPUT : WEBRTC_VIDEO_CODEC_OK;
+                return DecodeStatus::Ok;
+            return (dropped && !pending_.contains(pts)) ? DecodeStatus::NoOutput : DecodeStatus::Ok;
         }
 
-        int32_t FfmpegDecoder::output(Clock::time_point started) {
+        DecodeStatus FfmpegDecoder::output(Clock::time_point started) {
             const auto* pool = frame_->hw_frames_ctx
                                    ? reinterpret_cast<const AVHWFramesContext*>(frame_->hw_frames_ctx->data)
                                    : nullptr;
@@ -288,13 +262,13 @@ namespace driscord::media::detail {
             if (pool->sw_format != AV_PIX_FMT_NV12)
                 return fail("NV12 output", pool->sw_format);
             if ((frame_->flags & AV_FRAME_FLAG_CORRUPT) || frame_->decode_error_flags) {
-                LOG_WARNING() << frames_->name() << " " << decoder_name(codec_)
-                              << " corrupt frame flags=" << frame_->flags << " errors=" << frame_->decode_error_flags
-                              << "; waiting for a keyframe";
+                HWVIDEO_LOG_WARNING() << frames_->name() << " " << decoder_name(codec_)
+                                      << " corrupt frame flags=" << frame_->flags
+                                      << " errors=" << frame_->decode_error_flags << "; waiting for a keyframe";
                 api_->av_frame_unref(frame_);
                 pending_.clear();
                 state_ = State::AwaitingKeyframe;
-                return WEBRTC_VIDEO_CODEC_ERROR;
+                return DecodeStatus::NeedKeyframe;
             }
             const auto metadata = pending_.find(frame_->pts);
             if (metadata == pending_.end())
@@ -303,23 +277,23 @@ namespace driscord::media::detail {
             pending_.erase(metadata);
             const int width = frame_->width;
             const int height = frame_->height;
-            const auto colour = stamp.colour.value_or(frame_colour(*frame_));
+            const auto colour = stamp.color.value_or(frame_colour(*frame_));
             auto gpu = frames_->take(*frame_);
             api_->av_frame_unref(frame_);
             if (!gpu)
-                return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
-            auto frame =
-                webrtc::VideoFrame::Builder()
-                    .set_video_frame_buffer(webrtc::make_ref_counted<GpuFrameBuffer>(std::move(gpu), width, height))
-                    .set_rtp_timestamp(stamp.rtp_timestamp)
-                    .set_ntp_time_ms(stamp.ntp_time_ms)
-                    .set_color_space(colour)
-                    .build();
+                return DecodeStatus::NoOutput;
+            const GpuVideoFrameView view{
+                .frame = std::move(gpu),
+                .width = width,
+                .height = height,
+                .encoded_width = width,
+                .encoded_height = height,
+                .timestamp_us = stamp.ntp_time_ms * 1000,
+                .color = colour,
+            };
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
-            callback_->Decoded(frame,
-                               static_cast<int32_t>(std::min<int64_t>(elapsed, std::numeric_limits<int32_t>::max())),
-                               std::nullopt);
-            return WEBRTC_VIDEO_CODEC_OK;
+            callback_(view, static_cast<int32_t>(std::min<int64_t>(elapsed, std::numeric_limits<int32_t>::max())));
+            return DecodeStatus::Ok;
         }
 
     } // namespace
@@ -337,12 +311,14 @@ namespace driscord::media::detail {
         }
     }
 
-    std::unique_ptr<webrtc::VideoDecoder> create_ffmpeg_decoder(std::shared_ptr<const FfmpegApi> api,
-                                                                VideoCodec codec,
-                                                                std::unique_ptr<FfmpegFrames> frames) {
+    std::unique_ptr<VideoDecoder> create_ffmpeg_decoder(std::shared_ptr<const FfmpegApi> api,
+                                                        VideoCodec codec,
+                                                        std::unique_ptr<FfmpegFrames> frames) {
         if (!api || !frames)
             return nullptr;
         return std::make_unique<FfmpegDecoder>(std::move(api), codec, std::move(frames));
     }
 
-} // namespace driscord::media::detail
+} // namespace hwvideo
+
+#endif

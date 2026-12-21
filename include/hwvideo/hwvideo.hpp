@@ -1,0 +1,16 @@
+#pragma once
+
+#include "hwvideo/adapter_choice.hpp"
+#include "hwvideo/backends.hpp"
+#include "hwvideo/bitstream.hpp"
+#include "hwvideo/decoder.hpp"
+#include "hwvideo/device_discovery.hpp"
+#include "hwvideo/encoder.hpp"
+#include "hwvideo/ffmpeg_api.hpp"
+#include "hwvideo/frame_geometry.hpp"
+#include "hwvideo/frame_reader.hpp"
+#include "hwvideo/log.hpp"
+#include "hwvideo/nvenc_api.hpp"
+#include "hwvideo/readback_buffers.hpp"
+#include "hwvideo/resilient_encoder.hpp"
+#include "hwvideo/types.hpp"

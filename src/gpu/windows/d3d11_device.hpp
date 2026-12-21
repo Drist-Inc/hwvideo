@@ -4,11 +4,12 @@
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <string>
 #include <vector>
 
-namespace driscord::media::detail {
+namespace hwvideo {
 
     struct D3dDevice {
         D3dDevice() = default;
@@ -24,13 +25,23 @@ namespace driscord::media::detail {
         bool media_foundation_started = false;
     };
 
-    void ensure_com_mta();
-    std::string wide_to_utf8(const wchar_t* text);
-    int64_t luid_value(const LUID& luid);
-    std::vector<std::shared_ptr<D3dDevice>> enumerate_d3d_devices();
-    [[nodiscard]] Microsoft::WRL::ComPtr<ID3D11Device> create_d3d_device(int64_t luid);
-    [[nodiscard]] int64_t device_luid(ID3D11Device& device);
-    [[nodiscard]] bool raise_gpu_priority(const D3dDevice& d3d);
-    void restore_gpu_priority();
+    namespace detail {
+        void ensure_com_mta();
+        std::string wide_to_utf8(const wchar_t* text);
+        int64_t luid_value(const LUID& luid);
+        std::vector<std::shared_ptr<D3dDevice>> enumerate_d3d_devices();
+        [[nodiscard]] Microsoft::WRL::ComPtr<ID3D11Device> create_d3d_device(int64_t luid);
+        [[nodiscard]] int64_t device_luid(ID3D11Device& device);
+        [[nodiscard]] std::expected<Microsoft::WRL::ComPtr<ID3D11Texture2D>, HRESULT>
+        create_nv12_texture(ID3D11Device& device,
+                            int width,
+                            int height,
+                            D3D11_USAGE usage,
+                            UINT bind_flags,
+                            UINT cpu_access_flags,
+                            UINT misc_flags = 0);
+        [[nodiscard]] bool raise_gpu_priority(const D3dDevice& d3d);
+        void restore_gpu_priority();
+    } // namespace detail
 
-} // namespace driscord::media::detail
+} // namespace hwvideo

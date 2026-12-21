@@ -1,18 +1,21 @@
 #pragma once
 
-#include "media/types.hpp"
+#include "hwvideo/types.hpp"
 
-#include <array>
 #include <cstdint>
 #include <memory>
 
 #if defined(_WIN32)
-#include <d3d11.h>
+struct ID3D11Device;
+struct ID3D11DeviceContext;
 #endif
 
-namespace driscord::media {
+namespace hwvideo {
 
-    using PlaneTextures = std::array<uint64_t, 2>;
+    struct PlaneTextures {
+        uint64_t luma = 0;
+        uint64_t chroma = 0;
+    };
 
     class GpuFrameRead {
     public:
@@ -22,21 +25,24 @@ namespace driscord::media {
 
     class GpuFrameReader final {
     public:
-#if defined(_WIN32)
-        [[nodiscard]] static std::unique_ptr<GpuFrameReader> create(ID3D11Device* device, ID3D11DeviceContext* context);
-#elif defined(__APPLE__)
-        [[nodiscard]] static std::unique_ptr<GpuFrameReader> create(void* metal_device, void* metal_queue);
-#else
-        using GlProc = void* (*) (const char* name);
-        [[nodiscard]] static std::unique_ptr<GpuFrameReader> create(void* egl_display, GlProc gl_proc);
-#endif
+        struct Impl;
+        using GlProc = void (*(*)(const char*))();
+
         ~GpuFrameReader();
         GpuFrameReader(const GpuFrameReader&) = delete;
         GpuFrameReader& operator=(const GpuFrameReader&) = delete;
 
+#if defined(_WIN32)
+        [[nodiscard]] static std::unique_ptr<GpuFrameReader> create(ID3D11Device* device,
+                                                                    ID3D11DeviceContext* context);
+#elif defined(__APPLE__)
+        [[nodiscard]] static std::unique_ptr<GpuFrameReader> create(void* metal_device, void* metal_queue);
+#else
+        [[nodiscard]] static std::unique_ptr<GpuFrameReader> create(void* egl_display, GlProc gl_proc);
+#endif
+
         [[nodiscard]] std::unique_ptr<GpuFrameRead> read(const GpuVideoFrameView& frame);
 
-        struct Impl;
         explicit GpuFrameReader(std::shared_ptr<Impl> impl);
 
     private:
@@ -47,4 +53,4 @@ namespace driscord::media {
     [[nodiscard]] int64_t gl_render_adapter(void* egl_display, GpuFrameReader::GlProc gl_proc);
 #endif
 
-} // namespace driscord::media
+} // namespace hwvideo

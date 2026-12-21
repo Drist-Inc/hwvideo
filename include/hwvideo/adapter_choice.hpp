@@ -5,9 +5,9 @@
 #include <optional>
 #include <span>
 
-namespace driscord::media::detail {
+namespace hwvideo {
 
-    inline constexpr uint32_t kNvidiaVendor = 0x10DE;
+    constexpr uint32_t kNvidiaVendor = 0x10DE;
 
     struct AdapterCandidate {
         uint32_t vendor = 0;
@@ -16,20 +16,22 @@ namespace driscord::media::detail {
         bool h264_mft_ok = false;
     };
 
-    enum class HardwareBackend
+    enum class HardwareBackend : uint8_t
     {
         Nvenc,
         MediaFoundation,
         Vaapi,
-        VideoToolbox
+        VideoToolbox,
     };
 
     struct AdapterChoice {
         size_t index = 0;
         HardwareBackend backend = HardwareBackend::Nvenc;
+
+        bool operator==(const AdapterChoice&) const = default;
     };
 
-    std::optional<AdapterChoice> choose_adapter(std::span<const AdapterCandidate> adapters,
-                                                std::optional<HardwareBackend> preferred = std::nullopt);
+    [[nodiscard]] std::optional<AdapterChoice>
+    choose_adapter(std::span<const AdapterCandidate> adapters, std::optional<HardwareBackend> preferred = std::nullopt);
 
-} // namespace driscord::media::detail
+} // namespace hwvideo

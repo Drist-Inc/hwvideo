@@ -1,14 +1,11 @@
-#include "media/video/gpu/frame_reader.hpp"
-#include "media/video/gpu/macos/cv_pixel_frame.hpp"
+#include "hwvideo/decoder.hpp"
+#include "hwvideo/frame_reader.hpp"
+#include "hwvideo/log.hpp"
 
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <VideoToolbox/VideoToolbox.h>
-
-#include "media/video/codecs/ffmpeg_decoder.hpp"
-#include "media/video/codecs/hardware_encoding.hpp"
-#include "utils/log.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -18,163 +15,166 @@
 #include <optional>
 #include <utility>
 
-namespace driscord::media::detail {
-    namespace {
-        constexpr CMVideoCodecType kAv1CodecType = ('a' << 24) | ('v' << 16) | ('0' << 8) | '1';
+namespace hwvideo {
+    namespace detail {
+        namespace {
+            constexpr CMVideoCodecType kAv1CodecType = ('a' << 24) | ('v' << 16) | ('0' << 8) | '1';
 
-        class VtFrame final : public GpuFrame {
-        public:
-            explicit VtFrame(CVPixelBufferRef buffer);
-            ~VtFrame() override;
-            VtFrame(const VtFrame&) = delete;
-            VtFrame& operator=(const VtFrame&) = delete;
+            class VtFrame final : public GpuFrame {
+            public:
+                explicit VtFrame(CVPixelBufferRef buffer);
+                ~VtFrame() override;
+                VtFrame(const VtFrame&) = delete;
+                VtFrame& operator=(const VtFrame&) = delete;
 
-            [[nodiscard]] CVPixelBufferRef buffer() const noexcept;
-            [[nodiscard]] std::optional<DecodedVideoFrameView> read_back(const GpuVideoFrameView& view) const override;
+                [[nodiscard]] CVPixelBufferRef buffer() const noexcept;
+                [[nodiscard]] std::optional<DecodedVideoFrameView>
+                read_back(const GpuVideoFrameView& view) const override;
 
-        private:
-            CVPixelBufferRef const buffer_;
-        };
-
-        std::shared_ptr<uint8_t[]> padded_nv12(CVPixelBufferRef buffer, size_t width, size_t height) {
-            auto pixels = std::make_shared_for_overwrite<uint8_t[]>(width * height + width * (height / 2));
-            uint8_t* target = pixels.get();
-            for (size_t plane = 0; plane < 2; ++plane) {
-                const auto* source = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(buffer, plane));
-                const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
-                const size_t pixel = plane + 1;
-                const size_t bytes = std::min(CVPixelBufferGetWidthOfPlane(buffer, plane) * pixel, width);
-                const size_t source_rows = CVPixelBufferGetHeightOfPlane(buffer, plane);
-                const size_t rows = height / pixel;
-                if (!source || bytes < pixel || source_rows == 0)
-                    return nullptr;
-                for (size_t row = 0; row < rows; ++row) {
-                    uint8_t* line = target + row * width;
-                    std::memcpy(line, source + std::min(row, source_rows - 1) * stride, bytes);
-                    for (size_t x = bytes; x < width; ++x) line[x] = line[x - pixel];
-                }
-                target += width * rows;
-            }
-            return pixels;
-        }
-
-        VtFrame::VtFrame(CVPixelBufferRef buffer)
-            : GpuFrame(GpuFrameBackend::VideoToolbox)
-            , buffer_(CVPixelBufferRetain(buffer)) {}
-
-        VtFrame::~VtFrame() { CVPixelBufferRelease(buffer_); }
-
-        CVPixelBufferRef VtFrame::buffer() const noexcept { return buffer_; }
-
-        std::optional<DecodedVideoFrameView> VtFrame::read_back(const GpuVideoFrameView& view) const {
-            if (CVPixelBufferLockBaseAddress(buffer_, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
-                return std::nullopt;
-            std::shared_ptr<const void> locked(CVPixelBufferRetain(buffer_), [](CVPixelBufferRef buffer) {
-                CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
-                CVPixelBufferRelease(buffer);
-            });
-            const int width = view.texture_width();
-            const int height = view.texture_height();
-            const auto* y = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(buffer_, 0));
-            const auto* u = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(buffer_, 1));
-            auto y_stride = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(buffer_, 0));
-            auto u_stride = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(buffer_, 1));
-            if (!y || !u)
-                return std::nullopt;
-            if (CVPixelBufferGetWidthOfPlane(buffer_, 0) < static_cast<size_t>(width) ||
-                CVPixelBufferGetHeightOfPlane(buffer_, 0) < static_cast<size_t>(height) ||
-                CVPixelBufferGetWidthOfPlane(buffer_, 1) * 2 < static_cast<size_t>(width) ||
-                CVPixelBufferGetHeightOfPlane(buffer_, 1) * 2 < static_cast<size_t>(height)) {
-                auto padded = padded_nv12(buffer_, static_cast<size_t>(width), static_cast<size_t>(height));
-                if (!padded)
-                    return std::nullopt;
-                y = padded.get();
-                u = padded.get() + static_cast<size_t>(width) * height;
-                y_stride = width;
-                u_stride = width;
-                locked = std::move(padded);
-            }
-            return DecodedVideoFrameView{
-                .y = y,
-                .u = u,
-                .y_stride = y_stride,
-                .u_stride = u_stride,
-                .width = width,
-                .height = height,
-                .encoded_width = view.encoded_width,
-                .encoded_height = view.encoded_height,
-                .timestamp_us = view.timestamp_us,
-                .color = view.color,
-                .format = DecodedVideoFormat::Nv12,
-                .keep_alive = std::move(locked),
+            private:
+                CVPixelBufferRef const buffer_;
             };
-        }
 
-        class VideoToolboxFrames final : public FfmpegFrames {
-        public:
-            [[nodiscard]] const char* name() const override;
-            [[nodiscard]] AVBufferRef* device(const FfmpegApi& api) override;
-            [[nodiscard]] AVPixelFormat format() const override;
-            [[nodiscard]] std::shared_ptr<const GpuFrame> take(const AVFrame& frame) override;
-        };
+            std::shared_ptr<uint8_t[]> padded_nv12(CVPixelBufferRef buffer, size_t width, size_t height) {
+                auto pixels = std::make_shared_for_overwrite<uint8_t[]>(width * height + width * (height / 2));
+                uint8_t* target = pixels.get();
+                for (size_t plane = 0; plane < 2; ++plane) {
+                    const auto* source = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(buffer, plane));
+                    const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
+                    const size_t pixel = plane + 1;
+                    const size_t bytes = std::min(CVPixelBufferGetWidthOfPlane(buffer, plane) * pixel, width);
+                    const size_t source_rows = CVPixelBufferGetHeightOfPlane(buffer, plane);
+                    const size_t rows = height / pixel;
+                    if (!source || bytes < pixel || source_rows == 0)
+                        return nullptr;
+                    for (size_t row = 0; row < rows; ++row) {
+                        uint8_t* line = target + row * width;
+                        std::memcpy(line, source + std::min(row, source_rows - 1) * stride, bytes);
+                        for (size_t x = bytes; x < width; ++x) line[x] = line[x - pixel];
+                    }
+                    target += width * rows;
+                }
+                return pixels;
+            }
 
-        const char* VideoToolboxFrames::name() const { return "VideoToolbox"; }
+            VtFrame::VtFrame(CVPixelBufferRef buffer)
+                : GpuFrame(GpuFrameBackend::VideoToolbox)
+                , buffer_(CVPixelBufferRetain(buffer)) {}
 
-        AVBufferRef* VideoToolboxFrames::device(const FfmpegApi& api) {
-            AVBufferRef* reference = nullptr;
-            if (api.av_hwdevice_ctx_create(&reference, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nullptr, nullptr, 0) < 0)
-                return nullptr;
-            return reference;
-        }
+            VtFrame::~VtFrame() { CVPixelBufferRelease(buffer_); }
 
-        AVPixelFormat VideoToolboxFrames::format() const { return AV_PIX_FMT_VIDEOTOOLBOX; }
+            CVPixelBufferRef VtFrame::buffer() const noexcept { return buffer_; }
 
-        std::shared_ptr<const GpuFrame> VideoToolboxFrames::take(const AVFrame& frame) {
-            auto* buffer = reinterpret_cast<CVPixelBufferRef>(frame.data[3]);
-            if (!buffer || !CVPixelBufferGetIOSurface(buffer))
-                return nullptr;
-            const OSType format = CVPixelBufferGetPixelFormatType(buffer);
-            if (format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
-                format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
-                return nullptr;
-            return std::make_shared<VtFrame>(buffer);
-        }
-    } // namespace
+            std::optional<DecodedVideoFrameView> VtFrame::read_back(const GpuVideoFrameView& view) const {
+                if (CVPixelBufferLockBaseAddress(buffer_, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
+                    return std::nullopt;
+                std::shared_ptr<const void> locked(CVPixelBufferRetain(buffer_), [](CVPixelBufferRef buffer) {
+                    CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+                    CVPixelBufferRelease(buffer);
+                });
+                const int width = view.texture_width();
+                const int height = view.texture_height();
+                const auto* y = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(buffer_, 0));
+                const auto* u = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(buffer_, 1));
+                auto y_stride = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(buffer_, 0));
+                auto u_stride = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(buffer_, 1));
+                if (!y || !u)
+                    return std::nullopt;
+                if (CVPixelBufferGetWidthOfPlane(buffer_, 0) < static_cast<size_t>(width) ||
+                    CVPixelBufferGetHeightOfPlane(buffer_, 0) < static_cast<size_t>(height) ||
+                    CVPixelBufferGetWidthOfPlane(buffer_, 1) * 2 < static_cast<size_t>(width) ||
+                    CVPixelBufferGetHeightOfPlane(buffer_, 1) * 2 < static_cast<size_t>(height)) {
+                    auto padded = padded_nv12(buffer_, static_cast<size_t>(width), static_cast<size_t>(height));
+                    if (!padded)
+                        return std::nullopt;
+                    y = padded.get();
+                    u = padded.get() + static_cast<size_t>(width) * height;
+                    y_stride = width;
+                    u_stride = width;
+                    locked = std::move(padded);
+                }
+                return DecodedVideoFrameView{
+                    .y = y,
+                    .u = u,
+                    .y_stride = y_stride,
+                    .u_stride = u_stride,
+                    .width = width,
+                    .height = height,
+                    .encoded_width = view.encoded_width,
+                    .encoded_height = view.encoded_height,
+                    .timestamp_us = view.timestamp_us,
+                    .color = view.color,
+                    .format = DecodedVideoFormat::Nv12,
+                    .keep_alive = std::move(locked),
+                };
+            }
 
-    std::shared_ptr<const GpuFrame> pixel_buffer_frame(CVPixelBufferRef buffer) {
-        if (!buffer || !CVPixelBufferGetIOSurface(buffer))
-            return nullptr;
-        return std::make_shared<VtFrame>(buffer);
-    }
+#if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
+            class VideoToolboxFrames final : public FfmpegFrames {
+            public:
+                [[nodiscard]] const char* name() const override;
+                [[nodiscard]] AVBufferRef* device(const FfmpegApi& api) override;
+                [[nodiscard]] AVPixelFormat format() const override;
+                [[nodiscard]] std::shared_ptr<const GpuFrame> take(const AVFrame& frame) override;
+            };
 
+            const char* VideoToolboxFrames::name() const { return "VideoToolbox"; }
+
+            AVBufferRef* VideoToolboxFrames::device(const FfmpegApi& api) {
+                AVBufferRef* reference = nullptr;
+                if (api.av_hwdevice_ctx_create(&reference, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nullptr, nullptr, 0) < 0)
+                    return nullptr;
+                return reference;
+            }
+
+            AVPixelFormat VideoToolboxFrames::format() const { return AV_PIX_FMT_VIDEOTOOLBOX; }
+
+            std::shared_ptr<const GpuFrame> VideoToolboxFrames::take(const AVFrame& frame) {
+                auto* buffer = reinterpret_cast<CVPixelBufferRef>(frame.data[3]);
+                if (!buffer || !CVPixelBufferGetIOSurface(buffer))
+                    return nullptr;
+                const OSType format = CVPixelBufferGetPixelFormatType(buffer);
+                if (format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+                    format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+                    return nullptr;
+                return std::make_shared<VtFrame>(buffer);
+            }
+#endif
+        } // namespace
+    } // namespace detail
+
+#if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
     std::unique_ptr<FfmpegFrames> create_decode_frames(std::shared_ptr<const FfmpegApi>, int64_t) {
-        return std::make_unique<VideoToolboxFrames>();
+        return std::make_unique<detail::VideoToolboxFrames>();
     }
+#endif
 
     DecodeSupport hardware_decode_support(int64_t) {
+#if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
         const auto api = load_ffmpeg_api();
-        if (!api) {
-            LOG_INFO() << "VideoToolbox decoding unavailable: FFmpeg " << LIBAVCODEC_VERSION_MAJOR << "/"
-                       << LIBAVUTIL_VERSION_MAJOR << " libraries are missing or incompatible";
+        if (!api)
             return {};
-        }
         const DecodeSupport support{
             .av1 = find_hardware_decoder(*api, VideoCodec::Av1, AV_PIX_FMT_VIDEOTOOLBOX) &&
-                   VTIsHardwareDecodeSupported(kAv1CodecType),
+                   VTIsHardwareDecodeSupported(detail::kAv1CodecType),
             .h264 = find_hardware_decoder(*api, VideoCodec::H264, AV_PIX_FMT_VIDEOTOOLBOX) &&
                     VTIsHardwareDecodeSupported(kCMVideoCodecType_H264),
         };
-        LOG_INFO() << "VideoToolbox decoding: AV1=" << support.av1 << " H.264=" << support.h264;
+        HWVIDEO_LOG_INFO() << "VideoToolbox decoding: AV1=" << support.av1 << " H.264=" << support.h264;
         return support;
+#else
+        return {};
+#endif
     }
 
-} // namespace driscord::media::detail
-
-namespace driscord::media {
-
     struct GpuFrameReader::Impl {
-        Impl(CVMetalTextureCacheRef cache, id<MTLCommandQueue> queue);
-        ~Impl();
+        Impl(CVMetalTextureCacheRef cache, id<MTLCommandQueue> queue)
+            : cache(cache)
+            , queue([queue retain]) {}
+        ~Impl() {
+            CFRelease(cache);
+            [queue release];
+        }
         Impl(const Impl&) = delete;
         Impl& operator=(const Impl&) = delete;
 
@@ -182,73 +182,47 @@ namespace driscord::media {
         const id<MTLCommandQueue> queue;
     };
 
-    GpuFrameReader::Impl::Impl(CVMetalTextureCacheRef cache, id<MTLCommandQueue> queue)
-        : cache(cache)
-        , queue([queue retain]) {}
-
-    GpuFrameReader::Impl::~Impl() {
-        CFRelease(cache);
-        [queue release];
-    }
-
     namespace {
         struct MetalTextures {
-            MetalTextures(std::shared_ptr<GpuFrameReader::Impl> reader, std::shared_ptr<const GpuFrame> frame);
-            ~MetalTextures();
-            MetalTextures(const MetalTextures&) = delete;
-            MetalTextures& operator=(const MetalTextures&) = delete;
-
+            MetalTextures(std::shared_ptr<GpuFrameReader::Impl> reader, std::shared_ptr<const GpuFrame> frame)
+                : reader(std::move(reader))
+                , frame(std::move(frame)) {}
+            ~MetalTextures() {
+                if (luma)
+                    CFRelease(luma);
+                if (chroma)
+                    CFRelease(chroma);
+            }
             const std::shared_ptr<GpuFrameReader::Impl> reader;
             const std::shared_ptr<const GpuFrame> frame;
             CVMetalTextureRef luma = nullptr;
             CVMetalTextureRef chroma = nullptr;
         };
 
-        MetalTextures::MetalTextures(std::shared_ptr<GpuFrameReader::Impl> reader,
-                                     std::shared_ptr<const GpuFrame> frame)
-            : reader(std::move(reader))
-            , frame(std::move(frame)) {}
-
-        MetalTextures::~MetalTextures() {
-            if (luma)
-                CFRelease(luma);
-            if (chroma)
-                CFRelease(chroma);
-        }
-
         class MetalRead final : public GpuFrameRead {
         public:
-            explicit MetalRead(std::unique_ptr<MetalTextures> textures);
-            ~MetalRead() override;
-            MetalRead(const MetalRead&) = delete;
-            MetalRead& operator=(const MetalRead&) = delete;
-
-            [[nodiscard]] PlaneTextures textures() const override;
+            explicit MetalRead(std::unique_ptr<MetalTextures> textures)
+                : textures_(std::move(textures)) {}
+            ~MetalRead() override {
+                @autoreleasepool {
+                    id<MTLCommandBuffer> fence = [textures_->reader->queue commandBuffer];
+                    if (!fence)
+                        return;
+                    MetalTextures* held = textures_.release();
+                    [fence addCompletedHandler:^(id<MTLCommandBuffer>) {
+                      delete held;
+                    }];
+                    [fence commit];
+                }
+            }
+            [[nodiscard]] PlaneTextures textures() const override {
+                return {static_cast<uint64_t>(reinterpret_cast<uintptr_t>(CVMetalTextureGetTexture(textures_->luma))),
+                        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(CVMetalTextureGetTexture(textures_->chroma)))};
+            }
 
         private:
             std::unique_ptr<MetalTextures> textures_;
         };
-
-        MetalRead::MetalRead(std::unique_ptr<MetalTextures> textures)
-            : textures_(std::move(textures)) {}
-
-        MetalRead::~MetalRead() {
-            @autoreleasepool {
-                id<MTLCommandBuffer> fence = [textures_->reader->queue commandBuffer];
-                if (!fence)
-                    return;
-                MetalTextures* held = textures_.release();
-                [fence addCompletedHandler:^(id<MTLCommandBuffer>) {
-                  delete held;
-                }];
-                [fence commit];
-            }
-        }
-
-        PlaneTextures MetalRead::textures() const {
-            return {static_cast<uint64_t>(reinterpret_cast<uintptr_t>(CVMetalTextureGetTexture(textures_->luma))),
-                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(CVMetalTextureGetTexture(textures_->chroma)))};
-        }
 
         CVMetalTextureRef plane_texture(CVMetalTextureCacheRef cache, const GpuVideoFrameView& view, size_t plane) {
             CVPixelBufferRef buffer = static_cast<const detail::VtFrame&>(*view.frame).buffer();
@@ -298,7 +272,7 @@ namespace driscord::media {
                                       nullptr,
                                       &cache) != kCVReturnSuccess ||
             !cache) {
-            LOG_WARNING() << "VideoToolbox frames: no Metal texture cache";
+            HWVIDEO_LOG_WARNING() << "VideoToolbox frames: no Metal texture cache";
             return nullptr;
         }
         return std::make_unique<GpuFrameReader>(
@@ -306,20 +280,9 @@ namespace driscord::media {
     }
 
     std::unique_ptr<GpuFrameRead> GpuFrameReader::read(const GpuVideoFrameView& frame) {
-        if (!frame.frame)
+        if (!frame.frame || frame.frame->backend() != GpuFrameBackend::VideoToolbox)
             return nullptr;
-        const auto backend = frame.frame->backend();
-        switch (backend) {
-            case GpuFrameBackend::VideoToolbox:
-                return read_buffer(impl_, frame);
-            case GpuFrameBackend::ReadBackOnly:
-            case GpuFrameBackend::D3d11:
-            case GpuFrameBackend::Vaapi:
-            case GpuFrameBackend::Cuda:
-                return nullptr;
-        }
-        LOG_ERROR() << "VideoToolbox frames: no backend " << static_cast<int>(backend);
-        return nullptr;
+        return read_buffer(impl_, frame);
     }
 
-} // namespace driscord::media
+} // namespace hwvideo

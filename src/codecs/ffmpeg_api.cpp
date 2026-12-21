@@ -1,55 +1,160 @@
-#include "media/video/codecs/ffmpeg_api.hpp"
-#include "utils/log.hpp"
+#include "hwvideo/ffmpeg_api.hpp"
+
+#if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
 
 #include <bit>
+#include <initializer_list>
 #include <mutex>
-#include <string>
 
 #if defined(_WIN32)
 #include <windows.h>
-#else
+#elif defined(__APPLE__)
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <filesystem>
+#elif defined(__linux__)
 #include <dlfcn.h>
 #endif
 
-namespace driscord::media::detail {
+namespace hwvideo {
     namespace {
+        std::shared_ptr<void> open_library(const char* name) {
+            void* handle = nullptr;
 #if defined(_WIN32)
-        std::string library_name(const char* name, int major) {
-            return std::string(name) + "-" + std::to_string(major) + ".dll";
-        }
-        void* open_library(const std::string& name) {
-            return LoadLibraryExA(name.c_str(),
-                                  nullptr,
-                                  LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-        }
-        void close_library(void* library) { FreeLibrary(static_cast<HMODULE>(library)); }
-        template<class T>
-        T symbol(void* library, const char* name) {
-            return std::bit_cast<T>(GetProcAddress(static_cast<HMODULE>(library), name));
-        }
+            handle = LoadLibraryExA(name, nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+#elif defined(__linux__) || defined(__APPLE__)
+            handle = dlopen(name, RTLD_NOW | RTLD_LOCAL);
 #else
-        std::string library_name(const char* name, int major) {
-#if defined(__APPLE__)
-            return "@rpath/lib" + std::string(name) + "." + std::to_string(major) + ".dylib";
+            (void) name;
+#endif
+            return {handle, [](void* library) {
+#if defined(_WIN32)
+                        if (library)
+                            FreeLibrary(static_cast<HMODULE>(library));
+#elif defined(__linux__) || defined(__APPLE__)
+                        if (library)
+                            dlclose(library);
 #else
-            return "lib" + std::string(name) + ".so." + std::to_string(major);
+                        (void) library;
 #endif
+                    }};
         }
-        void* open_library(const std::string& name) { return dlopen(name.c_str(), RTLD_LAZY | RTLD_LOCAL); }
-        void close_library(void* library) { dlclose(library); }
-        template<class T>
-        T symbol(void* library, const char* name) {
-            return reinterpret_cast<T>(dlsym(library, name));
-        }
-#endif
-    } // namespace
 
-    FfmpegApi::~FfmpegApi() {
-        if (codec)
-            close_library(codec);
-        if (util)
-            close_library(util);
-    }
+        std::shared_ptr<void> open_any(std::initializer_list<const char*> names) {
+            for (const char* name : names) {
+                if (auto library = open_library(name))
+                    return library;
+            }
+            return nullptr;
+        }
+
+#if defined(__APPLE__)
+        std::shared_ptr<void> open_bundled(const char* name) {
+            uint32_t size = 0;
+            _NSGetExecutablePath(nullptr, &size);
+            if (!size)
+                return nullptr;
+            std::string executable(size, '\0');
+            if (_NSGetExecutablePath(executable.data(), &size) != 0)
+                return nullptr;
+            const auto directory = std::filesystem::path(executable.c_str()).parent_path();
+            const std::filesystem::path candidates[] = {
+                directory / "../Frameworks" / name,
+                directory / name,
+            };
+            for (const auto& candidate : candidates) {
+                if (auto library = open_library(candidate.c_str()))
+                    return library;
+            }
+            return nullptr;
+        }
+#endif
+
+        template<typename T>
+        T symbol(const std::shared_ptr<void>& library, const char* name) {
+            if (!library)
+                return nullptr;
+#if defined(_WIN32)
+            return std::bit_cast<T>(GetProcAddress(static_cast<HMODULE>(library.get()), name));
+#elif defined(__linux__) || defined(__APPLE__)
+            return reinterpret_cast<T>(dlsym(library.get(), name));
+#else
+            (void) name;
+            return nullptr;
+#endif
+        }
+
+        bool load_symbols(FfmpegApi& api) {
+            api.avcodec_version = symbol<decltype(api.avcodec_version)>(api.avcodec, "avcodec_version");
+            api.avutil_version = symbol<decltype(api.avutil_version)>(api.avutil, "avutil_version");
+            api.avcodec_find_decoder_by_name =
+                symbol<decltype(api.avcodec_find_decoder_by_name)>(api.avcodec, "avcodec_find_decoder_by_name");
+            api.avcodec_find_encoder_by_name =
+                symbol<decltype(api.avcodec_find_encoder_by_name)>(api.avcodec, "avcodec_find_encoder_by_name");
+            api.avcodec_get_hw_config =
+                symbol<decltype(api.avcodec_get_hw_config)>(api.avcodec, "avcodec_get_hw_config");
+            api.avcodec_alloc_context3 =
+                symbol<decltype(api.avcodec_alloc_context3)>(api.avcodec, "avcodec_alloc_context3");
+            api.avcodec_free_context = symbol<decltype(api.avcodec_free_context)>(api.avcodec, "avcodec_free_context");
+            api.avcodec_open2 = symbol<decltype(api.avcodec_open2)>(api.avcodec, "avcodec_open2");
+            api.avcodec_send_packet = symbol<decltype(api.avcodec_send_packet)>(api.avcodec, "avcodec_send_packet");
+            api.avcodec_receive_frame =
+                symbol<decltype(api.avcodec_receive_frame)>(api.avcodec, "avcodec_receive_frame");
+            api.avcodec_send_frame = symbol<decltype(api.avcodec_send_frame)>(api.avcodec, "avcodec_send_frame");
+            api.avcodec_receive_packet =
+                symbol<decltype(api.avcodec_receive_packet)>(api.avcodec, "avcodec_receive_packet");
+            api.avcodec_get_hw_frames_parameters =
+                symbol<decltype(api.avcodec_get_hw_frames_parameters)>(api.avcodec, "avcodec_get_hw_frames_parameters");
+            api.av_packet_alloc = symbol<decltype(api.av_packet_alloc)>(api.avcodec, "av_packet_alloc");
+            api.av_packet_free = symbol<decltype(api.av_packet_free)>(api.avcodec, "av_packet_free");
+            api.av_packet_unref = symbol<decltype(api.av_packet_unref)>(api.avcodec, "av_packet_unref");
+            api.av_frame_alloc = symbol<decltype(api.av_frame_alloc)>(api.avutil, "av_frame_alloc");
+            api.av_frame_free = symbol<decltype(api.av_frame_free)>(api.avutil, "av_frame_free");
+            api.av_frame_unref = symbol<decltype(api.av_frame_unref)>(api.avutil, "av_frame_unref");
+            api.av_frame_clone = symbol<decltype(api.av_frame_clone)>(api.avutil, "av_frame_clone");
+            api.av_frame_get_buffer = symbol<decltype(api.av_frame_get_buffer)>(api.avutil, "av_frame_get_buffer");
+            api.av_buffer_ref = symbol<decltype(api.av_buffer_ref)>(api.avutil, "av_buffer_ref");
+            api.av_buffer_unref = symbol<decltype(api.av_buffer_unref)>(api.avutil, "av_buffer_unref");
+            api.av_hwdevice_ctx_create =
+                symbol<decltype(api.av_hwdevice_ctx_create)>(api.avutil, "av_hwdevice_ctx_create");
+            api.av_hwframe_ctx_alloc = symbol<decltype(api.av_hwframe_ctx_alloc)>(api.avutil, "av_hwframe_ctx_alloc");
+            api.av_hwframe_ctx_init = symbol<decltype(api.av_hwframe_ctx_init)>(api.avutil, "av_hwframe_ctx_init");
+            api.av_hwframe_get_buffer =
+                symbol<decltype(api.av_hwframe_get_buffer)>(api.avutil, "av_hwframe_get_buffer");
+            api.av_hwframe_map = symbol<decltype(api.av_hwframe_map)>(api.avutil, "av_hwframe_map");
+            api.av_hwframe_transfer_data =
+                symbol<decltype(api.av_hwframe_transfer_data)>(api.avutil, "av_hwframe_transfer_data");
+            api.av_opt_set_int = symbol<decltype(api.av_opt_set_int)>(api.avutil, "av_opt_set_int");
+            api.av_dict_set = symbol<decltype(api.av_dict_set)>(api.avutil, "av_dict_set");
+            api.av_dict_free = symbol<decltype(api.av_dict_free)>(api.avutil, "av_dict_free");
+
+            return api.avcodec_version && api.avutil_version && api.avcodec_find_decoder_by_name &&
+                   api.avcodec_find_encoder_by_name && api.avcodec_get_hw_config && api.avcodec_alloc_context3 &&
+                   api.avcodec_free_context && api.avcodec_open2 && api.avcodec_send_packet &&
+                   api.avcodec_receive_frame && api.avcodec_send_frame && api.avcodec_receive_packet &&
+                   api.avcodec_get_hw_frames_parameters && api.av_packet_alloc && api.av_packet_free &&
+                   api.av_packet_unref && api.av_frame_alloc && api.av_frame_free && api.av_frame_unref &&
+                   api.av_frame_clone && api.av_frame_get_buffer && api.av_buffer_ref && api.av_buffer_unref &&
+                   api.av_hwdevice_ctx_create && api.av_hwframe_ctx_alloc && api.av_hwframe_ctx_init &&
+                   api.av_hwframe_get_buffer && api.av_hwframe_map && api.av_hwframe_transfer_data &&
+                   api.av_opt_set_int && api.av_dict_set && api.av_dict_free;
+        }
+
+        bool matches_abi(const FfmpegApi& api) {
+            return (api.avcodec_version() >> 16) == LIBAVCODEC_VERSION_MAJOR &&
+                   (api.avutil_version() >> 16) == LIBAVUTIL_VERSION_MAJOR;
+        }
+
+        std::shared_ptr<const FfmpegApi> load_pair(std::initializer_list<const char*> avutil_names,
+                                                   std::initializer_list<const char*> avcodec_names) {
+            auto api = std::make_shared<FfmpegApi>();
+            api->avutil = open_any(avutil_names);
+            api->avcodec = open_any(avcodec_names);
+            if (!api->avutil || !api->avcodec || !load_symbols(*api) || !matches_abi(*api))
+                return nullptr;
+            return api;
+        }
+    } // namespace
 
     std::shared_ptr<const FfmpegApi> load_ffmpeg_api() {
         static std::mutex mutex;
@@ -57,33 +162,31 @@ namespace driscord::media::detail {
         std::scoped_lock lock(mutex);
         if (auto api = cached.lock())
             return api;
+#if defined(_WIN32)
+        auto api = load_pair({"avutil-59.dll"}, {"avcodec-61.dll"});
+#elif defined(__APPLE__)
         auto api = std::make_shared<FfmpegApi>();
-        api->util = open_library(library_name("avutil", LIBAVUTIL_VERSION_MAJOR));
-        api->codec = open_library(library_name("avcodec", LIBAVCODEC_VERSION_MAJOR));
-        if (!api->codec || !api->util)
-            return nullptr;
-#define DRISCORD_FFMPEG_LOAD(library, name)                                                                            \
-    api->name = symbol<decltype(api->name)>(api->library, #name);                                                      \
-    if (!api->name)                                                                                                    \
-        return nullptr;
-#define DRISCORD_FFMPEG_LOAD_CODEC(name) DRISCORD_FFMPEG_LOAD(codec, name)
-#define DRISCORD_FFMPEG_LOAD_UTIL(name) DRISCORD_FFMPEG_LOAD(util, name)
-        DRISCORD_FFMPEG_CODEC_FUNCTIONS(DRISCORD_FFMPEG_LOAD_CODEC)
-        DRISCORD_FFMPEG_UTIL_FUNCTIONS(DRISCORD_FFMPEG_LOAD_UTIL)
-#undef DRISCORD_FFMPEG_LOAD_UTIL
-#undef DRISCORD_FFMPEG_LOAD_CODEC
-#undef DRISCORD_FFMPEG_LOAD
-        if ((api->avcodec_version() >> 16) != LIBAVCODEC_VERSION_MAJOR ||
-            (api->avutil_version() >> 16) != LIBAVUTIL_VERSION_MAJOR)
-            return nullptr;
-        const auto version = [](unsigned value) {
-            return std::to_string(value >> 16) + "." + std::to_string((value >> 8) & 255) + "." +
-                   std::to_string(value & 255);
-        };
-        LOG_INFO() << "FFmpeg loaded avcodec_version=" << version(api->avcodec_version())
-                   << " avutil_version=" << version(api->avutil_version());
-        cached = api;
+        api->avutil = open_bundled("libavutil.59.dylib");
+        api->avcodec = open_bundled("libavcodec.61.dylib");
+        if (!api->avutil || !api->avcodec || !load_symbols(*api) || !matches_abi(*api))
+            api = load_pair({"libavutil.59.dylib", "/opt/homebrew/lib/libavutil.59.dylib",
+                             "/usr/local/lib/libavutil.59.dylib"},
+                            {"libavcodec.61.dylib", "/opt/homebrew/lib/libavcodec.61.dylib",
+                             "/usr/local/lib/libavcodec.61.dylib"});
+#elif defined(__linux__)
+#if HWVIDEO_FFMPEG_API_LEVEL == 7
+        auto api = load_pair({"libavutil.so.59"}, {"libavcodec.so.61"});
+#else
+        auto api = load_pair({"libavutil.so.58"}, {"libavcodec.so.60"});
+#endif
+#else
+        std::shared_ptr<const FfmpegApi> api;
+#endif
+        if (api)
+            cached = api;
         return api;
     }
 
-} // namespace driscord::media::detail
+} // namespace hwvideo
+
+#endif

@@ -1,6 +1,5 @@
-#include "media/video/codecs/windows/hardware_adapter.hpp"
-
-#include "rtc_base/logging.h"
+#include "codecs/windows/hardware_adapter.hpp"
+#include "hwvideo/log.hpp"
 
 #include <mfapi.h>
 #include <mftransform.h>
@@ -10,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-namespace driscord::media::detail {
+namespace hwvideo::detail {
     using Microsoft::WRL::ComPtr;
 
     namespace {
@@ -92,14 +91,11 @@ namespace driscord::media::detail {
         media_foundation.started = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
         std::vector<HardwareAdapter> probed;
         for (const auto& d3d : enumerate_d3d_devices()) {
-            if (d3d->vendor == kNvidiaVendor) {
-                if (nvenc) {
-                    if (auto found = find_nvenc_device(nvenc, d3d->device.Get())) {
-                        probed.push_back({d3d, HardwareBackend::Nvenc, *found, {}});
-                    } else {
-                        RTC_LOG(LS_INFO) << "NVENC on " << d3d->name << ": " << found.error();
-                    }
-                }
+            if (d3d->vendor == kNvidiaVendor && nvenc) {
+                if (auto found = find_nvenc_device(nvenc, d3d->device.Get()))
+                    probed.push_back({d3d, HardwareBackend::Nvenc, *found, {}});
+                else
+                    HWVIDEO_LOG_INFO() << "NVENC on " << d3d->name << ": " << found.error();
             }
             if (media_foundation.started) {
                 if (const auto activate = hardware_h264_activate(d3d->luid)) {
@@ -130,11 +126,11 @@ namespace driscord::media::detail {
         if (!choice)
             return std::unexpected("No NVENC or hardware H.264 Media Foundation adapter");
         auto& chosen = probed[choice->index];
-        RTC_LOG(LS_INFO) << "Hardware video encoding on " << chosen.d3d->name
-                         << (choice->backend == HardwareBackend::Nvenc ? " (NVENC over Direct3D 11)"
-                                                                       : " (Media Foundation H.264)")
-                         << (chosen.mft_name.empty() ? "" : ": " + chosen.mft_name);
+        HWVIDEO_LOG_INFO() << "Hardware video encoding on " << chosen.d3d->name
+                           << (choice->backend == HardwareBackend::Nvenc ? " (NVENC over Direct3D 11)"
+                                                                         : " (Media Foundation H.264)")
+                           << (chosen.mft_name.empty() ? "" : ": " + chosen.mft_name);
         return HardwareAdapter{chosen.d3d, choice->backend, chosen.nvenc, chosen.mft_name};
     }
 
-} // namespace driscord::media::detail
+} // namespace hwvideo::detail

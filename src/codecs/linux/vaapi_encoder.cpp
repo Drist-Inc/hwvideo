@@ -1,16 +1,18 @@
-#include "media/video/codecs/ffmpeg_api.hpp"
-#include "media/video/codecs/h264_bitstream.hpp"
-#include "media/video/codecs/platform_h264.hpp"
-#include "media/video/gpu/linux/ffmpeg_frames.hpp"
+#include "hwvideo/backends.hpp"
+#include "hwvideo/bitstream.hpp"
+#include "hwvideo/ffmpeg_api.hpp"
+#include "hwvideo/frame_geometry.hpp"
+#include "gpu/linux/ffmpeg_frames.hpp"
 
-#include "third_party/libyuv/include/libyuv/convert.h"
+#if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
 
 #include <cmath>
 #include <filesystem>
+#include <span>
 #include <string_view>
 #include <utility>
 
-namespace driscord::media::detail {
+namespace hwvideo {
     namespace {
         std::unexpected<EncoderFault> fault(std::string message) {
             return std::unexpected(EncoderFault{std::move(message), true});
@@ -21,11 +23,11 @@ namespace driscord::media::detail {
             VaapiBackend(std::string id, std::shared_ptr<const FfmpegApi> api);
             ~VaapiBackend() override;
             void release_resources() override;
-            bool native_input(const webrtc::VideoFrameBuffer& buffer) const override;
+            bool native_input(const FrameInput& frame) const override;
             bool deliver_later(EncodedOutput output) override;
             std::expected<void, EncoderFault> open(const EncoderSettings& settings) override;
-            std::expected<EncodedFrame, EncoderFault>
-            encode(const webrtc::VideoFrameBuffer& buffer, uint32_t rtp_timestamp, bool key) override;
+            std::expected<EncodedPacket, EncoderFault>
+            encode(const FrameInput& frame, uint32_t rtp_timestamp, bool key) override;
             std::expected<RateChange, EncoderFault> set_rates(uint32_t bitrate, double fps) override;
             void close() override;
             std::string name() const override;
@@ -45,6 +47,7 @@ namespace driscord::media::detail {
             AVPacket* packet_ = nullptr;
             int64_t pts_ = 0;
         };
+
         constexpr std::string_view kNodePrefix = "vaapi:/dev/dri/renderD";
 
         VaapiBackend::VaapiBackend(std::string id, std::shared_ptr<const FfmpegApi> api)
@@ -53,7 +56,9 @@ namespace driscord::media::detail {
                         ? "VA-API H.264 (" + std::filesystem::path(id_.substr(6)).filename().string() + ")"
                         : id_)
             , api_(std::move(api)) {}
+
         VaapiBackend::~VaapiBackend() { release_resources(); }
+
         void VaapiBackend::release_resources() {
             close();
             if (api_) {
@@ -61,15 +66,20 @@ namespace driscord::media::detail {
                 api_->av_buffer_unref(&device_);
             }
         }
+
         bool VaapiBackend::deliver_later(EncodedOutput) { return false; }
 
-        bool VaapiBackend::native_input(const webrtc::VideoFrameBuffer&) const { return false; }
+        bool VaapiBackend::native_input(const FrameInput&) const { return false; }
+
         std::string VaapiBackend::name() const { return name_; }
+
         bool VaapiBackend::trusted_rate_control() const { return true; }
+
         std::expected<RateChange, EncoderFault> VaapiBackend::set_rates(uint32_t bitrate, double fps) {
             // libavcodec fixes the VA-API rate control when the encoder opens.
             return bitrate == bitrate_ && std::lround(fps) == fps_ ? RateChange::Applied : RateChange::NeedsReopen;
         }
+
         void VaapiBackend::close() {
             if (!api_)
                 return;
@@ -78,6 +88,7 @@ namespace driscord::media::detail {
             api_->av_frame_free(&hardware_);
             api_->avcodec_free_context(&context_);
         }
+
         std::expected<void, EncoderFault> VaapiBackend::open(const EncoderSettings& settings) {
             close();
             if (settings.codec != VideoCodec::H264 || !id_.starts_with(kNodePrefix))
@@ -93,7 +104,7 @@ namespace driscord::media::detail {
                 return fault("FFmpeg has no VA-API H.264 encoder");
             // Keep the driver connection across rate changes to avoid repeated iHD initialization.
             if (!device_)
-                device_ = create_vaapi_device(*api_, node);
+                device_ = detail::create_vaapi_device(*api_, node);
             if (!device_)
                 return fault("Cannot open VA-API render device " + node);
             if (pool_) {
@@ -127,7 +138,11 @@ namespace driscord::media::detail {
             context_->bit_rate = settings.bitrate;
             context_->gop_size = fps * 10;
             context_->max_b_frames = 0;
+#if defined(AV_PROFILE_H264_MAIN)
+            context_->profile = settings.h264_main ? AV_PROFILE_H264_MAIN : AV_PROFILE_H264_CONSTRAINED_BASELINE;
+#else
             context_->profile = settings.h264_main ? FF_PROFILE_H264_MAIN : FF_PROFILE_H264_CONSTRAINED_BASELINE;
+#endif
             context_->flags |= AV_CODEC_FLAG_LOW_DELAY;
             context_->hw_frames_ctx = api_->av_buffer_ref(pool_);
             api_->av_opt_set_int(context_->priv_data, "async_depth", 1, 0);
@@ -143,11 +158,13 @@ namespace driscord::media::detail {
             fps_ = fps;
             return {};
         }
-        std::expected<EncodedFrame, EncoderFault>
-        VaapiBackend::encode(const webrtc::VideoFrameBuffer& buffer, uint32_t, bool key) {
-            const auto* frame = buffer.GetI420();
-            if (!frame || !context_ || frame->width() != context_->width || frame->height() != context_->height)
+
+        std::expected<EncodedPacket, EncoderFault>
+        VaapiBackend::encode(const FrameInput& input, uint32_t, bool key) {
+            if (!input.i420 || !context_ || input.i420->width != context_->width ||
+                input.i420->height != context_->height)
                 return fault("VA-API input does not match the session");
+            const auto& frame = *input.i420;
             api_->av_frame_unref(hardware_);
             api_->av_frame_unref(mapped_);
             if (api_->av_hwframe_get_buffer(pool_, hardware_, 0) < 0)
@@ -155,20 +172,20 @@ namespace driscord::media::detail {
             mapped_->format = AV_PIX_FMT_NV12;
             if (api_->av_hwframe_map(mapped_, hardware_, AV_HWFRAME_MAP_WRITE | AV_HWFRAME_MAP_OVERWRITE) < 0)
                 return fault("VA-API frame mapping failed");
-            const int converted = libyuv::I420ToNV12(frame->DataY(),
-                                                     frame->StrideY(),
-                                                     frame->DataU(),
-                                                     frame->StrideU(),
-                                                     frame->DataV(),
-                                                     frame->StrideV(),
-                                                     mapped_->data[0],
-                                                     mapped_->linesize[0],
-                                                     mapped_->data[1],
-                                                     mapped_->linesize[1],
-                                                     frame->width(),
-                                                     frame->height());
+            const bool converted = i420_to_nv12(frame.y,
+                                                frame.y_stride,
+                                                frame.u,
+                                                frame.u_stride,
+                                                frame.v,
+                                                frame.v_stride,
+                                                mapped_->data[0],
+                                                mapped_->linesize[0],
+                                                mapped_->data[1],
+                                                mapped_->linesize[1],
+                                                frame.width,
+                                                frame.height);
             api_->av_frame_unref(mapped_);
-            if (converted)
+            if (!converted)
                 return fault("NV12 conversion failed");
             hardware_->pts = pts_++;
             hardware_->pict_type = key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
@@ -181,16 +198,18 @@ namespace driscord::media::detail {
             const bool idr = h264_has_idr(bytes);
             if (key && !idr)
                 return fault("VA-API did not produce the requested IDR frame");
-            return EncodedFrame{webrtc::EncodedImageBuffer::Create(bytes.data(), bytes.size()), idr};
+            return EncodedPacket{std::vector<uint8_t>(bytes.begin(), bytes.end()), idr};
         }
     } // namespace
+
     std::shared_ptr<EncoderBackend> create_platform_h264_backend(const std::string& id) {
-        return create_platform_h264_backend(id, nullptr);
+        return create_vaapi_backend(id, nullptr);
     }
-    std::shared_ptr<EncoderBackend> create_platform_h264_backend(const std::string& id,
-                                                                 std::shared_ptr<const FfmpegApi> api) {
+
+    std::shared_ptr<EncoderBackend> create_vaapi_backend(const std::string& id, std::shared_ptr<const FfmpegApi> api) {
         return std::make_shared<VaapiBackend>(id, std::move(api));
     }
+
     std::vector<VideoEncoderInfo> platform_h264_encoders() {
         std::vector<VideoEncoderInfo> result;
         auto api = load_ffmpeg_api();
@@ -202,8 +221,21 @@ namespace driscord::media::detail {
                 continue;
             VaapiBackend backend("vaapi:" + entry.path().string(), api);
             if (backend.open({VideoCodec::H264, false, 128, 128, 1000000, 30, {}, false}))
-                result.push_back({"vaapi:" + entry.path().string(), backend.name()});
+                result.push_back({"vaapi:" + entry.path().string(), backend.name(), true, {}});
         }
         return result;
     }
-} // namespace driscord::media::detail
+
+} // namespace hwvideo
+
+#else
+
+namespace hwvideo {
+    std::shared_ptr<EncoderBackend> create_platform_h264_backend(const std::string&) { return nullptr; }
+    std::shared_ptr<EncoderBackend> create_vaapi_backend(const std::string&, std::shared_ptr<const FfmpegApi>) {
+        return nullptr;
+    }
+    std::vector<VideoEncoderInfo> platform_h264_encoders() { return {}; }
+} // namespace hwvideo
+
+#endif
