@@ -25,6 +25,45 @@ namespace {
 
 #if defined(__linux__) && !defined(__ANDROID__)
 #if HWVIDEO_HAVE_NVENC
+    void test_nvenc_presets() {
+        static unsigned attempts;
+        auto api = std::make_shared<NvencApi>();
+        api->device_get = [](CUdevice* device, int ordinal) {
+            *device = ordinal;
+            return CUDA_SUCCESS;
+        };
+        api->primary_set_flags = [](CUdevice, unsigned) { return CUDA_SUCCESS; };
+        api->primary_retain = [](CUcontext* context, CUdevice) {
+            *context = reinterpret_cast<CUcontext>(&attempts);
+            return CUDA_SUCCESS;
+        };
+        api->primary_release = [](CUdevice) { return CUDA_SUCCESS; };
+        api->context_push = [](CUcontext) { return CUDA_SUCCESS; };
+        api->context_pop = [](CUcontext*) { return CUDA_SUCCESS; };
+        api->functions.nvEncOpenEncodeSessionEx = [](NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS* params, void** encoder) {
+            *encoder = params->device;
+            return NV_ENC_SUCCESS;
+        };
+        api->functions.nvEncDestroyEncoder = [](void*) { return NV_ENC_SUCCESS; };
+        api->functions.nvEncGetEncodePresetConfigEx =
+            [](void*, GUID, GUID id, NV_ENC_TUNING_INFO tuning, NV_ENC_PRESET_CONFIG*) {
+                const GUID presets[] = {NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P3_GUID, NV_ENC_PRESET_P4_GUID};
+                HWVIDEO_CHECK(attempts < 3 && !std::memcmp(&id, &presets[attempts], sizeof(id)));
+                HWVIDEO_CHECK(tuning == (attempts == 1 ? NV_ENC_TUNING_INFO_LOW_LATENCY : NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY));
+                ++attempts;
+                return NV_ENC_ERR_UNSUPPORTED_PARAM;
+            };
+        const auto check = [](const std::shared_ptr<EncoderBackend>& encoder, VideoCodec codec, bool native, unsigned start) {
+            attempts = start;
+            HWVIDEO_CHECK(!encoder->open({codec, false, 1920, 1080, 20'000'000, 144.0, {}, native}));
+            HWVIDEO_CHECK(attempts == 3);
+        };
+        check(create_nvenc_host_encoder(api, 0), VideoCodec::Av1, false, 0);
+        check(create_nvenc_host_encoder(api, 0), VideoCodec::H264, false, 1);
+        check(create_nvenc_backend(api, 0), VideoCodec::Av1, true, 1);
+        check(create_nvenc_backend(api, 0), VideoCodec::Av1, false, 1);
+    }
+
     void test_cuda_readback() {
         static unsigned copies = 0;
         CudaFunctions cu{};
@@ -227,6 +266,7 @@ int main() {
     HWVIDEO_CHECK(GpuFrameReader::create(nullptr, nullptr) == nullptr);
     HWVIDEO_CHECK(gl_render_adapter(nullptr, nullptr) == 0);
 #if HWVIDEO_HAVE_NVENC
+    test_nvenc_presets();
     test_cuda_readback();
     HWVIDEO_CHECK(!create_nvenc_host_encoder(nullptr, 0));
     const auto host_encoder = create_nvenc_host_encoder(std::make_shared<NvencApi>(), 0);

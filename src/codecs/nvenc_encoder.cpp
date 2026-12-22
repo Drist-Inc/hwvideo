@@ -133,7 +133,7 @@ namespace hwvideo {
 
         class NvencBackend final : public NvencHostEncoder {
         public:
-            NvencBackend(std::shared_ptr<NvencApi> api, int ordinal, std::shared_ptr<D3dDevice> d3d);
+            NvencBackend(std::shared_ptr<NvencApi> api, int ordinal, std::shared_ptr<D3dDevice> d3d, bool host_writer = false);
             ~NvencBackend() override;
             NvencBackend(const NvencBackend&) = delete;
             NvencBackend& operator=(const NvencBackend&) = delete;
@@ -174,6 +174,7 @@ namespace hwvideo {
 
             std::shared_ptr<NvencApi> api_;
             const int ordinal_;
+            const bool host_writer_;
             std::shared_ptr<D3dDevice> d3d_;
             NvencSession session_;
             VideoCodec codec_{VideoCodec::Av1};
@@ -186,9 +187,10 @@ namespace hwvideo {
             uint64_t shared_pool_revision_ = 0;
         };
 
-        NvencBackend::NvencBackend(std::shared_ptr<NvencApi> api, int ordinal, std::shared_ptr<D3dDevice> d3d)
+        NvencBackend::NvencBackend(std::shared_ptr<NvencApi> api, int ordinal, std::shared_ptr<D3dDevice> d3d, bool host_writer)
             : api_(std::move(api))
             , ordinal_(ordinal)
+            , host_writer_(host_writer)
             , d3d_(std::move(d3d))
             , session_(api_) {}
         NvencBackend::~NvencBackend() { close(); }
@@ -268,20 +270,28 @@ namespace hwvideo {
             }
             const auto& f = session_.functions();
             const GUID& guid = codec_guid(codec_);
-            GUID preset_guid = NV_ENC_PRESET_P3_GUID;
-            NV_ENC_TUNING_INFO tuning_info = NV_ENC_TUNING_INFO_LOW_LATENCY;
+            GUID preset_guid{};
+            NV_ENC_TUNING_INFO tuning_info{};
             NV_ENC_PRESET_CONFIG preset{};
-            preset.version = NV_ENC_PRESET_CONFIG_VER;
-            preset.presetCfg.version = NV_ENC_CONFIG_VER;
-            auto status = f.nvEncGetEncodePresetConfigEx(session_.handle(), guid, preset_guid, tuning_info, &preset);
-            if (status == NV_ENC_ERR_UNSUPPORTED_PARAM || status == NV_ENC_ERR_INVALID_PARAM) {
-                preset_guid = NV_ENC_PRESET_P4_GUID;
-                tuning_info = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+            const auto select_preset = [&](GUID id, NV_ENC_TUNING_INFO tuning) {
+                preset_guid = id;
+                tuning_info = tuning;
                 preset = {};
                 preset.version = NV_ENC_PRESET_CONFIG_VER;
                 preset.presetCfg.version = NV_ENC_CONFIG_VER;
-                status = f.nvEncGetEncodePresetConfigEx(session_.handle(), guid, preset_guid, tuning_info, &preset);
-            }
+                return f.nvEncGetEncodePresetConfigEx(session_.handle(), guid, id, tuning, &preset);
+            };
+            const auto unsupported = [](NVENCSTATUS status) {
+                return status == NV_ENC_ERR_UNSUPPORTED_PARAM || status == NV_ENC_ERR_INVALID_PARAM;
+            };
+            // Only the synchronous Linux writer opts into P1. Native WebRTC sessions retain P3.
+            auto status = NV_ENC_ERR_UNSUPPORTED_PARAM;
+            if (host_writer_ && !native_ && codec_ == VideoCodec::Av1)
+                status = select_preset(NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY);
+            if (unsupported(status))
+                status = select_preset(NV_ENC_PRESET_P3_GUID, NV_ENC_TUNING_INFO_LOW_LATENCY);
+            if (unsupported(status))
+                status = select_preset(NV_ENC_PRESET_P4_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY);
             if (status != NV_ENC_SUCCESS)
                 return std::unexpected(driver_error("nvEncGetEncodePresetConfigEx", status));
             config_ = preset.presetCfg;
@@ -532,7 +542,7 @@ namespace hwvideo {
     std::shared_ptr<NvencHostEncoder> create_nvenc_host_encoder(std::shared_ptr<NvencApi> api, int device_ordinal) {
         if (!api || device_ordinal < 0)
             return nullptr;
-        return std::make_shared<NvencBackend>(std::move(api), device_ordinal, nullptr);
+        return std::make_shared<NvencBackend>(std::move(api), device_ordinal, nullptr, true);
     }
 #endif
 

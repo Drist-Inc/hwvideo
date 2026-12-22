@@ -92,7 +92,9 @@ directly into the encoder's input buffer. The nonthrowing writer receives
 the source, Y and UV pointers, their byte pitch, width and height. Fill
 `width` bytes in each of `height` Y rows and `height / 2` interleaved UV
 rows. The pointers expire when the writer returns. Return false to cancel
-the frame. The existing I420 and CUDA interfaces remain available.
+the frame. The host writer requests the P1 ultra-low-latency preset for AV1.
+If the driver rejects this preset, the encoder retries its regular P3 and P4
+choices. Existing I420 and CUDA factories keep their preset order.
 
 ## NVDEC on hybrid Linux systems
 
