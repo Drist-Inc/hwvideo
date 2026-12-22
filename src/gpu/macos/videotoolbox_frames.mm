@@ -1,6 +1,7 @@
 #include "hwvideo/decoder.hpp"
 #include "hwvideo/frame_reader.hpp"
 #include "hwvideo/log.hpp"
+#include "hwvideo/platform/macos_videotoolbox.hpp"
 
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
@@ -134,6 +135,10 @@ namespace hwvideo {
             }
 #endif
         } // namespace
+
+        std::shared_ptr<const GpuFrame> pixel_buffer_frame(CVPixelBufferRef buffer) {
+            return buffer ? std::make_shared<VtFrame>(buffer) : nullptr;
+        }
     } // namespace detail
 
 #if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
