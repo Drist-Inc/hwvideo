@@ -2,6 +2,7 @@
 #include "hwvideo/resilient_encoder.hpp"
 #include "test_check.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
