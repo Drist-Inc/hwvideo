@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(hwvideo VERSION 0.3.3 LANGUAGES CXX)
+project(hwvideo VERSION 0.3.4 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -173,6 +173,9 @@ elseif(APPLE)
 endif()
 
 function(hwvideo_apply_flags target)
+    if(WIN32)
+        target_compile_definitions(${target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif()
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4)
         if(NOT HWVIDEO_ENABLE_RTTI)
