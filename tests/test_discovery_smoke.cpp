@@ -1,6 +1,10 @@
 #include "hwvideo/hwvideo.hpp"
 #include "test_check.hpp"
 
+#if defined(__linux__) && !defined(__ANDROID__) && HWVIDEO_HAVE_NVENC
+#include "hwvideo/platform/linux_gpu.hpp"
+#endif
+
 #include <atomic>
 #include <cstring>
 #include <iostream>
@@ -20,6 +24,44 @@ namespace {
     };
 
 #if defined(__linux__) && !defined(__ANDROID__)
+#if HWVIDEO_HAVE_NVENC
+    void test_cuda_readback() {
+        static unsigned copies = 0;
+        CudaFunctions cu{};
+        cu.cuCtxPushCurrent = [](CUcontext) { return CUDA_SUCCESS; };
+        cu.cuCtxPopCurrent = [](CUcontext*) { return CUDA_SUCCESS; };
+        cu.cuMemcpy2D = [](const CUDA_MEMCPY2D* copy) {
+            ++copies;
+            HWVIDEO_CHECK(copy->WidthInBytes == 4 && copy->dstPitch == 4);
+            for (size_t i = 0; i < copy->Height; ++i)
+                std::memcpy(static_cast<uint8_t*>(copy->dstHost) + i * copy->dstPitch,
+                            reinterpret_cast<const uint8_t*>(copy->srcDevice) + i * copy->srcPitch,
+                            copy->WidthInBytes);
+            return CUDA_SUCCESS;
+        };
+        auto driver = std::make_shared<detail::CudaDriver>();
+        driver->cu = &cu;
+        const auto check = [&](size_t uv_offset, size_t uv_pitch, unsigned expected) {
+            std::array<uint8_t, 64> data{};
+            for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i);
+            const auto y = reinterpret_cast<CUdeviceptr>(data.data());
+            const std::array<detail::CudaPlane, 2> planes{{{y, 8}, {y + uv_offset, uv_pitch}}};
+            detail::CudaFrame frame(driver, reinterpret_cast<CUcontext>(&cu), planes, {}, {});
+            copies = 0;
+            const auto host = frame.read_back({.width = 4, .height = 4});
+            HWVIDEO_CHECK(host && copies == expected);
+            for (size_t row = 0; row < 4; ++row)
+                HWVIDEO_CHECK(std::memcmp(host->y + row * 4, data.data() + row * 8, 4) == 0);
+            for (size_t row = 0; row < 2; ++row)
+                HWVIDEO_CHECK(std::memcmp(host->u + row * 4, data.data() + uv_offset + row * uv_pitch, 4) == 0);
+        };
+        check(32, 8, 1);
+        check(33, 8, 2);
+        check(32, 12, 2);
+        driver->cu = nullptr;
+    }
+#endif
+
     // Minimal mock GL/EGL dispatch table to verify GpuFrameReader::read() safely rejects
     // spoofed GpuFrame subclasses via dynamic_cast (zero type confusion).
     void mock_gl_gen_textures(int n, unsigned int* ids) {
@@ -184,6 +226,9 @@ int main() {
 #if defined(__linux__) && !defined(__ANDROID__)
     HWVIDEO_CHECK(GpuFrameReader::create(nullptr, nullptr) == nullptr);
     HWVIDEO_CHECK(gl_render_adapter(nullptr, nullptr) == 0);
+#if HWVIDEO_HAVE_NVENC
+    test_cuda_readback();
+#endif
     int fake_display = 1;
     if (auto reader = GpuFrameReader::create(&fake_display, mock_gl_proc)) {
         GpuVideoFrameView view{};

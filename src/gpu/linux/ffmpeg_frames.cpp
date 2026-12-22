@@ -378,7 +378,12 @@ namespace hwvideo {
                 CudaContextScope scope(cu, context_);
                 if (!scope.pushed())
                     return std::nullopt;
-                for (size_t plane = 0; plane < planes_.size(); ++plane) {
+                const auto& [y, uv] = planes_;
+                const auto rows = static_cast<size_t>(height);
+                // NVDEC normally returns one pitched NV12 allocation. Crops may leave a gap before UV.
+                const bool contiguous = y.pitch == uv.pitch && uv.data > y.data &&
+                                        (uv.data - y.data) / y.pitch == rows && (uv.data - y.data) % y.pitch == 0;
+                for (size_t plane = 0; plane < (contiguous ? 1u : planes_.size()); ++plane) {
                     CUDA_MEMCPY2D copy{};
                     copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
                     copy.srcDevice = planes_[plane].data;
@@ -387,7 +392,7 @@ namespace hwvideo {
                     copy.dstHost = pixels.get() + (plane == 0 ? 0 : luma);
                     copy.dstPitch = static_cast<size_t>(width);
                     copy.WidthInBytes = static_cast<size_t>(width);
-                    copy.Height = static_cast<size_t>(plane == 0 ? height : height / 2);
+                    copy.Height = contiguous ? rows + rows / 2 : (plane == 0 ? rows : rows / 2);
                     if (cu.cuMemcpy2D(&copy) != CUDA_SUCCESS)
                         return std::nullopt;
                 }
