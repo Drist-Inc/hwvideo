@@ -131,7 +131,7 @@ namespace hwvideo {
             HWVIDEO_LOG_ERROR() << "configure_codec: no codec " << static_cast<int>(params.codec);
         }
 
-        class NvencBackend final : public EncoderBackend {
+        class NvencBackend final : public NvencHostEncoder {
         public:
             NvencBackend(std::shared_ptr<NvencApi> api, int ordinal, std::shared_ptr<D3dDevice> d3d);
             ~NvencBackend() override;
@@ -142,6 +142,8 @@ namespace hwvideo {
             std::expected<void, EncoderFault> open(const EncoderSettings& settings) override;
             std::expected<EncodedPacket, EncoderFault>
             encode(const FrameInput& frame, uint32_t rtp_timestamp, bool key) override;
+            std::expected<EncodedPacket, EncoderFault>
+            encode_nv12(const void* source, Writer write, uint32_t timestamp, bool force_key) override;
             std::expected<RateChange, EncoderFault> set_rates(uint32_t bitrate, double fps) override;
             void close() override;
             std::string name() const override;
@@ -159,8 +161,6 @@ namespace hwvideo {
             };
 
             std::expected<void, EncoderFault> release_shared_registrations();
-            std::expected<EncodedPacket, EncoderFault>
-            encode_i420(const I420FrameView& i420, uint32_t rtp_timestamp, bool force_key);
             std::expected<EncodedPacket, EncoderFault>
             encode_native(const FrameInput& frame, uint32_t rtp_timestamp, bool force_key);
             std::expected<EncodedPacket, EncoderFault>
@@ -356,23 +356,35 @@ namespace hwvideo {
 
         std::expected<EncodedPacket, EncoderFault>
         NvencBackend::encode(const FrameInput& frame, uint32_t rtp_timestamp, bool key) {
-            const NvencSession::Current current(session_);
-            if (!current.entered())
-                return std::unexpected(driver_error("cuCtxPushCurrent", NV_ENC_ERR_GENERIC));
-            if (native_)
+            if (native_) {
+                const NvencSession::Current current(session_);
+                if (!current.entered())
+                    return std::unexpected(driver_error("cuCtxPushCurrent", NV_ENC_ERR_GENERIC));
                 return encode_native(frame, rtp_timestamp, key);
+            }
             if (!frame.i420)
                 return std::unexpected(driver_error("Not an I420 frame", NV_ENC_ERR_INVALID_PARAM));
-            return encode_i420(*frame.i420, rtp_timestamp, key);
-        }
-
-        std::expected<EncodedPacket, EncoderFault>
-        NvencBackend::encode_i420(const I420FrameView& i420, uint32_t rtp_timestamp, bool force_key) {
+            const auto& i420 = *frame.i420;
             if (i420.width != static_cast<int>(params_.encodeWidth) ||
                 i420.height != static_cast<int>(params_.encodeHeight))
                 return std::unexpected(driver_error("I420 dimensions do not match NVENC session", NV_ENC_ERR_INVALID_PARAM));
+            const auto write = [](const void* source, uint8_t* y, uint8_t* uv, int pitch, int, int) noexcept {
+                return i420_to_nv12(*static_cast<const I420FrameView*>(source), y, pitch, uv, pitch);
+            };
+            return encode_nv12(&i420, write, rtp_timestamp, key);
+        }
+
+        std::expected<EncodedPacket, EncoderFault>
+        NvencBackend::encode_nv12(const void* source, Writer write, uint32_t rtp_timestamp, bool force_key) {
+            if (!source || !write || native_ || !session_.handle())
+                return std::unexpected(EncoderFault::config("Invalid NVENC host input"));
+            const NvencSession::Current current(session_);
+            if (!current.entered())
+                return std::unexpected(driver_error("cuCtxPushCurrent", NV_ENC_ERR_GENERIC));
             const auto& f = session_.functions();
             const auto& buffer = buffers_[frame_index_ % buffers_.size()];
+            if (!buffer.input || !buffer.output)
+                return std::unexpected(EncoderFault::config("NVENC host buffers unavailable"));
             NV_ENC_LOCK_INPUT_BUFFER input{};
             input.version = NV_ENC_LOCK_INPUT_BUFFER_VER;
             input.inputBuffer = buffer.input;
@@ -385,17 +397,14 @@ namespace hwvideo {
                 return std::unexpected(driver_error("Invalid NV12 input buffer", NV_ENC_ERR_INVALID_PARAM));
             }
             auto* y = static_cast<uint8_t*>(input.bufferDataPtr);
-            const bool converted = i420_to_nv12(
-                i420,
-                y,
-                static_cast<int>(input.pitch),
-                y + static_cast<size_t>(input.pitch) * static_cast<size_t>(i420.height),
-                static_cast<int>(input.pitch));
+            auto* uv = y + static_cast<size_t>(input.pitch) * params_.encodeHeight;
+            const bool converted = write(source, y, uv, static_cast<int>(input.pitch),
+                                         static_cast<int>(params_.encodeWidth), static_cast<int>(params_.encodeHeight));
             status = f.nvEncUnlockInputBuffer(session_.handle(), buffer.input);
             if (status != NV_ENC_SUCCESS)
                 return std::unexpected(driver_error("nvEncUnlockInputBuffer", status));
             if (!converted)
-                return std::unexpected(driver_error("i420_to_nv12", NV_ENC_ERR_INVALID_PARAM));
+                return std::unexpected(driver_error("NV12 input conversion", NV_ENC_ERR_INVALID_PARAM));
             return submit(buffer.input, NV_ENC_BUFFER_FORMAT_NV12, input.pitch, rtp_timestamp, force_key);
         }
 
@@ -518,6 +527,14 @@ namespace hwvideo {
             return encoded;
         }
     } // namespace
+
+#ifdef HWVIDEO_HAS_NVENC_HOST_ENCODER
+    std::shared_ptr<NvencHostEncoder> create_nvenc_host_encoder(std::shared_ptr<NvencApi> api, int device_ordinal) {
+        if (!api || device_ordinal < 0)
+            return nullptr;
+        return std::make_shared<NvencBackend>(std::move(api), device_ordinal, nullptr);
+    }
+#endif
 
     std::shared_ptr<EncoderBackend>
     create_nvenc_backend(std::shared_ptr<NvencApi> api, int device_ordinal, std::shared_ptr<D3dDevice> d3d) {

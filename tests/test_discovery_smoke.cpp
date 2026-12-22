@@ -228,6 +228,14 @@ int main() {
     HWVIDEO_CHECK(gl_render_adapter(nullptr, nullptr) == 0);
 #if HWVIDEO_HAVE_NVENC
     test_cuda_readback();
+    HWVIDEO_CHECK(!create_nvenc_host_encoder(nullptr, 0));
+    const auto host_encoder = create_nvenc_host_encoder(std::make_shared<NvencApi>(), 0);
+    HWVIDEO_CHECK(host_encoder);
+    const auto unreachable = [](const void*, uint8_t*, uint8_t*, int, int, int) noexcept {
+        HWVIDEO_CHECK(false);
+        return false;
+    };
+    HWVIDEO_CHECK(!host_encoder->encode_nv12(&host_encoder, unreachable, 1, true));
 #endif
     int fake_display = 1;
     if (auto reader = GpuFrameReader::create(&fake_display, mock_gl_proc)) {

@@ -83,6 +83,17 @@ int main() {
 }
 ```
 
+## Writing NVENC input on Linux
+
+With `HWVIDEO_HAS_NVENC_HOST_ENCODER`, `create_nvenc_host_encoder(api, ordinal)`
+returns a synchronous NVENC backend. Open it with `native = false` and call
+`encode_nv12(source, write, timestamp, force_key)` to convert a CPU image
+directly into the encoder's input buffer. The nonthrowing writer receives
+the source, Y and UV pointers, their byte pitch, width and height. Fill
+`width` bytes in each of `height` Y rows and `height / 2` interleaved UV
+rows. The pointers expire when the writer returns. Return false to cancel
+the frame. The existing I420 and CUDA interfaces remain available.
+
 ## NVDEC on hybrid Linux systems
 
 When the NVIDIA GPU has no DRM render node, use

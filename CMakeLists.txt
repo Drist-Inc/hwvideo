@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(hwvideo VERSION 0.3.6 LANGUAGES CXX)
+project(hwvideo VERSION 0.3.7 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
