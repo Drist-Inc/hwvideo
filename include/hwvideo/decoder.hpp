@@ -57,6 +57,11 @@ namespace hwvideo {
     };
 
     [[nodiscard]] const AVCodec* find_hardware_decoder(const FfmpegApi& api, VideoCodec codec, AVPixelFormat format);
+#if defined(__linux__) && !defined(__ANDROID__)
+#define HWVIDEO_HAS_NVDEC_ORDINAL 1
+    // CUDA-only GPUs on hybrid laptops may have no DRM render node.
+    [[nodiscard]] std::unique_ptr<FfmpegFrames> create_nvdec_frames(std::shared_ptr<const FfmpegApi> api, int ordinal);
+#endif
     [[nodiscard]] std::unique_ptr<FfmpegFrames> create_decode_frames(std::shared_ptr<const FfmpegApi> api,
                                                                      int64_t render_adapter);
     [[nodiscard]] std::unique_ptr<VideoDecoder> create_ffmpeg_decoder(std::shared_ptr<const FfmpegApi> api,

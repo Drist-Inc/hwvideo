@@ -80,6 +80,16 @@ int main() {
 }
 ```
 
+## NVDEC on hybrid Linux systems
+
+When the NVIDIA GPU has no DRM render node, use
+`hwvideo::create_nvdec_frames(api, ordinal)` with a zero-based CUDA device
+ordinal. Pass the result to `create_ffmpeg_decoder`. A missing driver,
+unsupported build or invalid ordinal returns a null frame provider.
+Decoder configuration and the first packet still determine codec support.
+The header defines `HWVIDEO_HAS_NVDEC_ORDINAL` when this API is declared.
+Existing callers can continue selecting a DRM device with `create_decode_frames`.
+
 ## Reference WebRTC Adapter
 
 Original WebRTC adapter extraction references are kept under [`extras/webrtc/`](extras/webrtc/README.md) and are excluded from the core `hwvideo::hwvideo` build.

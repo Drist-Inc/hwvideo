@@ -154,6 +154,11 @@ int main() {
     HWVIDEO_CHECK(!probe_device(no_nvenc, "nvenc:0").has_value());
     HWVIDEO_CHECK(!probe_auto_for(no_nvenc, VideoCodec::Av1).has_value());
 
+#if defined(HWVIDEO_HAS_NVDEC_ORDINAL)
+    HWVIDEO_CHECK(!create_nvdec_frames({}, 0));
+    HWVIDEO_CHECK(!create_nvdec_frames(std::make_shared<FfmpegApi>(), -1));
+#endif
+
     // 6. Runtime probing APIs must never crash even without hardware drivers
     (void) load_nvenc_api();
     const auto ffmpeg = load_ffmpeg_api();

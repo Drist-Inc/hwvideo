@@ -607,6 +607,22 @@ namespace hwvideo {
     } // namespace detail
 
 #if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
+    std::unique_ptr<FfmpegFrames> create_nvdec_frames(std::shared_ptr<const FfmpegApi> api, int ordinal) {
+#if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
+        if (!api || ordinal < 0)
+            return nullptr;
+        auto driver = detail::load_cuda_driver();
+        int count = 0;
+        if (!driver || driver->cu->cuDeviceGetCount(&count) != CUDA_SUCCESS || ordinal >= count)
+            return nullptr;
+        return detail::create_cuda_frames(std::move(api), std::move(driver), ordinal);
+#else
+        (void) api;
+        (void) ordinal;
+        return nullptr;
+#endif
+    }
+
     std::unique_ptr<FfmpegFrames> create_decode_frames(std::shared_ptr<const FfmpegApi> api, int64_t render_adapter) {
         const auto backend = api ? detail::decode_backend(render_adapter) : detail::LinuxDecodeBackend::None;
         switch (backend) {
