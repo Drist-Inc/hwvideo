@@ -95,6 +95,28 @@ namespace hwvideo {
 
     [[nodiscard]] const AVCodec* find_hardware_decoder(const FfmpegApi& api, VideoCodec codec, AVPixelFormat format);
 #if defined(__linux__) && !defined(__ANDROID__)
+#define HWVIDEO_HAS_NVDEC_HOST_READER 1
+    // Serialize calls per reader. Do not reenter or change the current CUDA context in the callback.
+    // The tightly packed planes are valid only until the callback returns.
+    class NvdecHostReader final {
+    public:
+        using Consumer = bool (*)(void* destination, const uint8_t* y, const uint8_t* uv,
+                                  int width, int first_row, int rows) noexcept;
+
+        NvdecHostReader() = default;
+        NvdecHostReader(const NvdecHostReader&) = delete;
+        NvdecHostReader& operator=(const NvdecHostReader&) = delete;
+        NvdecHostReader(NvdecHostReader&&) noexcept = default;
+        NvdecHostReader& operator=(NvdecHostReader&&) noexcept = default;
+
+        // On false discard any partial output. The original view is still available for read_back().
+        [[nodiscard]] bool read_nv12(const GpuVideoFrameView& view, void* destination, Consumer consume);
+
+    private:
+        struct Staging;
+        std::shared_ptr<Staging> staging_;
+    };
+
 #define HWVIDEO_HAS_NVDEC_ORDINAL 1
     // CUDA-only GPUs on hybrid laptops may have no DRM render node.
     [[nodiscard]] std::unique_ptr<FfmpegFrames> create_nvdec_frames(std::shared_ptr<const FfmpegApi> api, int ordinal);

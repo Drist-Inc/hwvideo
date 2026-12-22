@@ -591,6 +591,116 @@ namespace hwvideo {
     } // namespace detail
 
 #if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
+#if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC && defined(__cpp_rtti)
+    struct NvdecHostReader::Staging {
+        static constexpr int kRows = 180;
+        std::shared_ptr<const detail::CudaDriver> driver;
+        CUcontext context;
+        CUdevice device{};
+        int width;
+        void* data = nullptr;
+        bool failed = false;
+
+        Staging(std::shared_ptr<const detail::CudaDriver> api, CUcontext ctx, int w)
+            : driver(std::move(api)), context(ctx), width(w) {
+            const auto& cu = *driver->cu;
+            if (!cu.cuMemHostAlloc || !cu.cuMemFreeHost || !cu.cuCtxGetDevice || !cu.cuDevicePrimaryCtxRetain ||
+                !cu.cuDevicePrimaryCtxRelease || !cu.cuMemcpy2DAsync || !cu.cuStreamSynchronize)
+                return;
+            CUcontext primary = nullptr;
+            if (cu.cuCtxGetDevice(&device) != CUDA_SUCCESS || cu.cuDevicePrimaryCtxRetain(&primary, device) != CUDA_SUCCESS)
+                return;
+            // Keep the allocation valid across frame releases, decoder resets and thread changes.
+            const auto bytes = static_cast<size_t>(width) * kRows * 3;
+            if (primary != context || cu.cuMemHostAlloc(&data, bytes, 0) != CUDA_SUCCESS || !data) {
+                data = nullptr;
+                cu.cuDevicePrimaryCtxRelease(device);
+            }
+        }
+
+        ~Staging() {
+            if (!data)
+                return;
+            const auto& cu = *driver->cu;
+            {
+                detail::CudaContextScope current(cu, context);
+                if (cu.cuMemFreeHost(data) != CUDA_SUCCESS)
+                    HWVIDEO_LOG_WARNING() << "NVDEC failed to release host memory";
+            }
+            cu.cuDevicePrimaryCtxRelease(device);
+        }
+    };
+#endif
+
+    bool NvdecHostReader::read_nv12(const GpuVideoFrameView& view, void* destination, Consumer consume) {
+#if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC && defined(__cpp_rtti)
+        const auto source = view.frame;
+        const auto* frame = dynamic_cast<const detail::CudaFrame*>(source.get());
+        const int width = view.width;
+        const int height = view.height;
+        if (!frame || !consume || !destination || !valid_frame_dimensions(width, height) ||
+            !frame->driver_ || !frame->driver_->cu)
+            return false;
+        const auto& planes = frame->planes();
+        for (const auto& plane : planes)
+            if (!plane.data || plane.pitch < static_cast<size_t>(width))
+                return false;
+        const auto& cu = *frame->driver_->cu;
+        detail::CudaContextScope current(cu, frame->context());
+        if (!current.pushed())
+            return false;
+        if (!staging_ || staging_->driver != frame->driver_ || staging_->context != frame->context() || staging_->width != width) {
+            staging_.reset();
+            staging_ = std::make_shared<Staging>(frame->driver_, frame->context(), width);
+        }
+        const auto staging = staging_;
+        if (!staging->data || staging->failed)
+            return false;
+
+        // While DMA fills one strip, the consumer reads the previous, already synchronized one.
+        constexpr int rows = Staging::kRows;
+        const size_t area = static_cast<size_t>(width) * rows;
+        auto* next = static_cast<uint8_t*>(staging->data);
+        auto* previous = next + area + area / 2;
+        for (int row = 0; row < height; row += rows) {
+            bool ok = true;
+            for (int p = 0; p < 2; ++p) {
+                CUDA_MEMCPY2D copy{};
+                copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+                copy.srcDevice = planes[p].data;
+                copy.srcPitch = planes[p].pitch;
+                copy.srcY = row >> p;
+                copy.dstMemoryType = CU_MEMORYTYPE_HOST;
+                copy.dstHost = next + (p ? area : 0);
+                copy.dstPitch = copy.WidthInBytes = static_cast<size_t>(width);
+                copy.Height = std::min(rows, height - row) >> p;
+                if (cu.cuMemcpy2DAsync(&copy, nullptr) != CUDA_SUCCESS) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && row)
+                ok = consume(destination, previous, previous + area, width, row - rows, rows);
+            // Drain the first plane even on a failed second copy or a rejected strip.
+            if (cu.cuStreamSynchronize(nullptr) != CUDA_SUCCESS) {
+                staging->failed = true;
+                HWVIDEO_LOG_WARNING() << "NVDEC host transfer failed to synchronize";
+                return false;
+            }
+            if (!ok)
+                return false;
+            std::swap(previous, next);
+        }
+        const int last = (height - 1) / rows * rows;
+        return consume(destination, previous, previous + area, width, last, height - last);
+#else
+        (void)view;
+        (void)destination;
+        (void)consume;
+        return false;
+#endif
+    }
+
     std::unique_ptr<FfmpegFrames> create_nvdec_frames(std::shared_ptr<const FfmpegApi> api, int ordinal) {
 #if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
         if (!api || ordinal < 0)

@@ -90,6 +90,9 @@ namespace hwvideo::detail {
     private:
         friend struct ::hwvideo::GpuFrameReader::Impl;
         [[nodiscard]] static const void* type_token() noexcept;
+#if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
+        friend class ::hwvideo::NvdecHostReader;
+#endif
         const std::shared_ptr<const CudaDriver> driver_;
         const CUcontext context_;
         const std::array<CudaPlane, 2> planes_;

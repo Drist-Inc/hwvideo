@@ -10,6 +10,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 
 using namespace hwvideo;
 
@@ -89,6 +90,138 @@ namespace {
         }
     }
 
+#if defined(HWVIDEO_HAS_NVDEC_HOST_READER)
+    void test_host_reader() {
+        static constexpr int width = 8, height = 542;
+        static std::array<uint8_t, height * 13> luma;
+        static std::array<uint8_t, height / 2 * 15> chroma;
+        for (size_t i = 0; i < luma.size(); ++i)
+            luma[i] = static_cast<uint8_t>(i);
+        for (size_t i = 0; i < chroma.size(); ++i)
+            chroma[i] = static_cast<uint8_t>(i * 3);
+        CudaFunctions cu{};
+        const auto context = reinterpret_cast<CUcontext>(&cu);
+        cu.cuCtxPushCurrent = [](CUcontext) { return CUDA_SUCCESS; };
+        cu.cuCtxPopCurrent = [](CUcontext*) { return CUDA_SUCCESS; };
+        auto driver = std::make_shared<detail::CudaDriver>();
+        driver->cu = &cu;
+        const std::array<detail::CudaPlane, 2> planes{{
+            {reinterpret_cast<CUdeviceptr>(luma.data()), 13}, {reinterpret_cast<CUdeviceptr>(chroma.data()), 15}}};
+        GpuVideoFrameView view{.frame = std::make_shared<detail::CudaFrame>(
+                                   driver, context, planes, nullptr, ReadbackBuffers{}),
+                               .width = width, .height = height};
+        static int expected = height;
+        static unsigned queued, copies, fail_at;
+        static bool reject, fail_sync;
+        int seen = 0;
+        const auto consume = [](void* dst, const uint8_t* y, const uint8_t* uv, int w, int first, int rows) noexcept {
+            auto& count = *static_cast<int*>(dst);
+            HWVIDEO_CHECK(first == count && rows > 0 && rows % 2 == 0 && first + rows <= expected);
+            HWVIDEO_CHECK(queued == (first + rows < expected ? 2u : 0u));
+            for (int row = 0; row < rows; ++row)
+                HWVIDEO_CHECK(!std::memcmp(y + row * w, luma.data() + (first + row) * 13, w));
+            for (int row = 0; row < rows / 2; ++row)
+                HWVIDEO_CHECK(!std::memcmp(uv + row * w, chroma.data() + (first / 2 + row) * 15, w));
+            count += rows;
+            return !reject;
+        };
+        NvdecHostReader reader;
+        HWVIDEO_CHECK(!reader.read_nv12(view, &seen, consume));
+        HWVIDEO_CHECK(!reader.read_nv12({}, &seen, consume));
+        HWVIDEO_CHECK(!reader.read_nv12(view, nullptr, consume));
+        HWVIDEO_CHECK(!reader.read_nv12(view, &seen, nullptr));
+        static CUcontext primary;
+        static unsigned active, attempts, frees;
+        static bool fail_alloc;
+        cu.cuCtxGetDevice = [](CUdevice* id) { *id = 3; return CUDA_SUCCESS; };
+        cu.cuDevicePrimaryCtxRetain = [](CUcontext* ctx, CUdevice id) {
+            HWVIDEO_CHECK(id == 3 && !active);
+            ++active;
+            *ctx = primary;
+            return CUDA_SUCCESS;
+        };
+        cu.cuDevicePrimaryCtxRelease = [](CUdevice id) {
+            HWVIDEO_CHECK(id == 3 && active);
+            --active;
+            return CUDA_SUCCESS;
+        };
+        cu.cuMemHostAlloc = [](void** ptr, size_t bytes, unsigned int flags) {
+            HWVIDEO_CHECK(active && bytes && flags == 0);
+            ++attempts;
+            if (fail_alloc)
+                return CUDA_ERROR_UNKNOWN;
+            *ptr = new uint8_t[bytes];
+            return CUDA_SUCCESS;
+        };
+        cu.cuMemFreeHost = [](void* ptr) {
+            HWVIDEO_CHECK(active && !queued);
+            ++frees;
+            delete[] static_cast<uint8_t*>(ptr);
+            return CUDA_SUCCESS;
+        };
+        static CUDA_MEMCPY2D pending[2];
+        cu.cuMemcpy2DAsync = [](const CUDA_MEMCPY2D* copy, CUstream) {
+            HWVIDEO_CHECK(active && queued < 2 && copy->srcMemoryType == CU_MEMORYTYPE_DEVICE &&
+                          copy->dstMemoryType == CU_MEMORYTYPE_HOST);
+            if (++copies == fail_at)
+                return CUDA_ERROR_INVALID_VALUE;
+            pending[queued++] = *copy;
+            return CUDA_SUCCESS;
+        };
+        cu.cuStreamSynchronize = [](CUstream) {
+            for (unsigned i = 0; i < queued; ++i) {
+                const auto& c = pending[i];
+                for (size_t row = 0; row < c.Height; ++row)
+                    std::memcpy(static_cast<uint8_t*>(c.dstHost) + (row + c.dstY) * c.dstPitch,
+                                reinterpret_cast<const uint8_t*>(c.srcDevice) + (row + c.srcY) * c.srcPitch,
+                                c.WidthInBytes);
+            }
+            queued = 0;
+            return fail_sync ? CUDA_ERROR_UNKNOWN : CUDA_SUCCESS;
+        };
+        HWVIDEO_CHECK(!NvdecHostReader{}.read_nv12(view, &seen, consume) && !active && !attempts);
+        primary = context;
+#if defined(__cpp_rtti)
+        reader = {};
+        fail_alloc = true;
+        HWVIDEO_CHECK(!reader.read_nv12(view, &seen, consume));
+        HWVIDEO_CHECK(!reader.read_nv12(view, &seen, consume) && attempts == 1 && !active);
+        fail_alloc = false;
+        reader = {};
+        for (int h : {2, 180, 182, 360, 362, height}) {
+            view.height = expected = h;
+            seen = 0;
+            HWVIDEO_CHECK(reader.read_nv12(view, &seen, consume) && seen == expected && attempts == 2);
+        }
+        seen = 0;
+        fail_at = copies + 6;
+        HWVIDEO_CHECK(!reader.read_nv12(view, &seen, consume) && !queued && seen > 0 && seen < height);
+        seen = 0;
+        reject = true;
+        HWVIDEO_CHECK(!reader.read_nv12(view, &seen, consume) && !queued);
+        reject = false;
+        seen = 0;
+        fail_sync = true;
+        HWVIDEO_CHECK(!reader.read_nv12(view, &seen, consume) && !seen && !queued);
+        fail_sync = false;
+        const unsigned before = copies;
+        HWVIDEO_CHECK(!reader.read_nv12(view, &seen, consume) && !seen && copies == before);
+        view.width = 7;
+        HWVIDEO_CHECK(!reader.read_nv12(view, &seen, consume));
+        view.width = 14;
+        HWVIDEO_CHECK(!reader.read_nv12(view, &seen, consume));
+        view.width = 4;
+        HWVIDEO_CHECK(reader.read_nv12(view, &seen, consume) && seen == height && frees == 1);
+        view.frame.reset();
+        std::thread([held = std::move(reader)]() mutable { held = {}; }).join();
+        HWVIDEO_CHECK(!active && frees == 2);
+#else
+        HWVIDEO_CHECK(!reader.read_nv12(view, &seen, consume) && !attempts && !frees);
+#endif
+        driver->cu = nullptr;
+    }
+#endif
+
     void test_cuda_readback() {
         static unsigned copies = 0;
         CudaFunctions cu{};
@@ -112,7 +245,7 @@ namespace {
             const std::array<detail::CudaPlane, 2> planes{{{y, 8}, {y + uv_offset, uv_pitch}}};
             detail::CudaFrame frame(driver, reinterpret_cast<CUcontext>(&cu), planes, {}, {});
             copies = 0;
-            const auto host = frame.read_back({.width = 4, .height = 4});
+            const auto host = frame.read_back({.frame = {}, .width = 4, .height = 4});
             HWVIDEO_CHECK(host && copies == expected);
             for (size_t row = 0; row < 4; ++row)
                 HWVIDEO_CHECK(std::memcmp(host->y + row * 4, data.data() + row * 8, 4) == 0);
@@ -293,6 +426,9 @@ int main() {
 #if HWVIDEO_HAVE_NVENC
     test_nvenc_presets();
     test_cuda_readback();
+#if defined(HWVIDEO_HAS_NVDEC_HOST_READER)
+    test_host_reader();
+#endif
     HWVIDEO_CHECK(!create_nvenc_host_encoder(nullptr, 0));
     const auto host_encoder = create_nvenc_host_encoder(std::make_shared<NvencApi>(), 0);
     HWVIDEO_CHECK(host_encoder);

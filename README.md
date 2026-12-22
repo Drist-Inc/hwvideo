@@ -109,6 +109,20 @@ Decoder configuration and the first packet still determine codec support.
 The header defines `HWVIDEO_HAS_NVDEC_ORDINAL` when this API is declared.
 Existing callers can continue selecting a DRM device with `create_decode_frames`.
 
+For synchronous CPU conversion, Linux clients can opt in to
+`hwvideo::NvdecHostReader::read_nv12(view, destination, consume)`.
+Keep one reader per decoder and serialize calls. Each callback receives
+the destination, tightly packed Y and UV pointers, the frame width, the
+first luma row and the number of luma rows. Both planes expire on return.
+Do not reenter the reader or change the current CUDA context in a callback.
+
+The reader overlaps transfer and conversion using two page-locked strips
+(1,382,400 bytes in total at 2560 pixels wide). Check
+`HWVIDEO_HAS_NVDEC_HOST_READER` for the API. A false result can indicate
+a rejected strip, an unsupported frame, a driver failure or a build without
+NVENC or RTTI. Discard partial output and retry the whole frame with
+`hwvideo::read_back(view)`. Ordinary readback retains its allocation policy.
+
 ## Reference WebRTC Adapter
 
 Original WebRTC adapter extraction references are kept under [`extras/webrtc/`](extras/webrtc/README.md) and are excluded from the core `hwvideo::hwvideo` build.
