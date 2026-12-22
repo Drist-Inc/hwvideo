@@ -75,6 +75,21 @@ int main() {
     HWVIDEO_CHECK(padded_nalus[0].payload_size == 2);
     HWVIDEO_CHECK(h264_has_idr(padded));
 
+    // PPS before SPS, two empty units, and an escaped start code inside the SPS.
+    const std::vector<uint8_t> reordered{1, 0, 0, 1, 0x68, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0x67, 0, 0, 3, 1, 0x65};
+    const std::vector<NaluSpan> expected{{1, 4, 1}, {5, 8, 0}, {8, 12, 0}, {12, 15, 6}};
+    HWVIDEO_CHECK(find_annex_b_nalus(reordered) == expected);
+    HWVIDEO_CHECK(h264_has_sps(reordered));
+    HWVIDEO_CHECK(h264_has_sps_pps(reordered));
+    HWVIDEO_CHECK(!h264_has_idr(reordered));
+
+    std::vector<uint8_t> runs(4096, 1);
+    runs.insert(runs.end(), 4096, 0);
+    runs.insert(runs.end(), {1, 0x65});
+    HWVIDEO_CHECK((find_annex_b_nalus(runs) == std::vector<NaluSpan>{{8192 - 3, 8192 + 1, 1}}));
+    HWVIDEO_CHECK(h264_has_idr(runs));
+    HWVIDEO_CHECK(!h264_has_sps(runs));
+
     // Deterministic fuzz corpus over malformed/adversarial byte streams (0..128 bytes)
     uint32_t rng = 0xC0FFEE42u;
     const auto next_byte = [&rng]() -> uint8_t {
@@ -113,9 +128,23 @@ int main() {
                 HWVIDEO_CHECK(buf[n.payload_offset + n.payload_size - 1] != 0x00);
             prev_end = n.payload_offset + n.payload_size;
         }
-        (void) h264_has_idr(buf);
-        (void) h264_has_sps(buf);
-        (void) h264_has_sps_pps(buf);
+
+        // Both start-code lengths end in 00 00 01. Check every suffix independently of the scanner.
+        size_t count = 0;
+        std::array<bool, 32> types{};
+        for (size_t i = 2; i < buf.size(); ++i) {
+            if (buf[i - 2] != 0 || buf[i - 1] != 0 || buf[i] != 1)
+                continue;
+            HWVIDEO_CHECK(count < found.size());
+            HWVIDEO_CHECK(found[count].payload_offset == i + 1);
+            ++count;
+            if (i + 1 < buf.size())
+                types[h264_nalu_type(buf[i + 1])] = true;
+        }
+        HWVIDEO_CHECK(found.size() == count);
+        HWVIDEO_CHECK(h264_has_idr(buf) == types[kH264NaluIdr]);
+        HWVIDEO_CHECK(h264_has_sps(buf) == types[kH264NaluSps]);
+        HWVIDEO_CHECK(h264_has_sps_pps(buf) == (types[kH264NaluSps] && types[kH264NaluPps]));
     }
 
     std::cout << "test_bitstream: PASS\n";

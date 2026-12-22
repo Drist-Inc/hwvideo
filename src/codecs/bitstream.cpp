@@ -11,19 +11,44 @@ namespace hwvideo {
         };
 
         std::optional<StartCode> find_start_code(std::span<const uint8_t> data, size_t from) {
-            const size_t size = data.size();
-            if (size < 3 || from > size - 3)
+            if (data.size() < 3 || from > data.size() - 3)
                 return std::nullopt;
 
-            for (size_t i = from; i + 2 < size; ++i) {
-                if (data[i] != 0 || data[i + 1] != 0)
+            for (size_t i = from + 2; i < data.size();) {
+                if (data[i] == 0) {
+                    ++i;
                     continue;
-                if (data[i + 2] == 1)
-                    return StartCode{i, 3};
-                if (data[i + 2] == 0 && i + 3 < size && data[i + 3] == 1)
-                    return StartCode{i, 4};
+                }
+                if (data[i] != 1) {
+                    const auto zero =
+                        std::ranges::find(data.begin() + static_cast<std::ptrdiff_t>(i), data.end(), uint8_t{0});
+                    const auto one = std::ranges::find(zero, data.end(), uint8_t{1});
+                    if (one == data.end())
+                        break;
+                    i = one - data.begin();
+                }
+                if (data[i - 1] == 0 && data[i - 2] == 0) {
+                    if (i - from >= 3 && data[i - 3] == 0)
+                        return StartCode{i - 3, 4};
+                    return StartCode{i - 2, 3};
+                }
+                // A new 00 00 01 suffix needs at least two zeros after this 01.
+                i += 3;
             }
             return std::nullopt;
+        }
+
+        bool has_nalu_types(std::span<const uint8_t> data, uint32_t missing) {
+            size_t from = 0;
+            while (const auto code = find_start_code(data, from)) {
+                from = code->offset + code->length;
+                if (from == data.size())
+                    break;
+                missing &= ~(uint32_t{1} << h264_nalu_type(data[from]));
+                if (missing == 0)
+                    return true;
+            }
+            return false;
         }
     } // namespace
 
@@ -47,35 +72,12 @@ namespace hwvideo {
         return nalus;
     }
 
-    bool h264_has_idr(std::span<const uint8_t> annex_b) {
-        const auto nalus = find_annex_b_nalus(annex_b);
-        return std::ranges::any_of(nalus, [annex_b](const NaluSpan& nalu) {
-            return nalu.payload_size > 0 && h264_nalu_type(annex_b[nalu.payload_offset]) == kH264NaluIdr;
-        });
-    }
+    bool h264_has_idr(std::span<const uint8_t> annex_b) { return has_nalu_types(annex_b, 1u << kH264NaluIdr); }
 
-    bool h264_has_sps(std::span<const uint8_t> annex_b) {
-        const auto nalus = find_annex_b_nalus(annex_b);
-        return std::ranges::any_of(nalus, [annex_b](const NaluSpan& nalu) {
-            return nalu.payload_size > 0 && h264_nalu_type(annex_b[nalu.payload_offset]) == kH264NaluSps;
-        });
-    }
+    bool h264_has_sps(std::span<const uint8_t> annex_b) { return has_nalu_types(annex_b, 1u << kH264NaluSps); }
 
     bool h264_has_sps_pps(std::span<const uint8_t> annex_b) {
-        bool has_sps = false;
-        bool has_pps = false;
-        for (const auto& nalu : find_annex_b_nalus(annex_b)) {
-            if (nalu.payload_size == 0)
-                continue;
-            const uint8_t type = h264_nalu_type(annex_b[nalu.payload_offset]);
-            if (type == kH264NaluSps)
-                has_sps = true;
-            else if (type == kH264NaluPps)
-                has_pps = true;
-            if (has_sps && has_pps)
-                return true;
-        }
-        return false;
+        return has_nalu_types(annex_b, (1u << kH264NaluSps) | (1u << kH264NaluPps));
     }
 
 } // namespace hwvideo

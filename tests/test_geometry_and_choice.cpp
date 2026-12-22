@@ -167,18 +167,16 @@ int main() {
                                    w,
                                    h));
 
+        // Check the whole planes, including untouched row padding in both formats.
+        HWVIDEO_CHECK(out_y == src_y);
+        HWVIDEO_CHECK(out_u == src_u);
+        HWVIDEO_CHECK(out_v == src_v);
         for (int r = 0; r < h; ++r)
-            for (int c = 0; c < w; ++c)
-                HWVIDEO_CHECK(out_y[static_cast<size_t>(r * src_y_stride + c)] ==
-                              src_y[static_cast<size_t>(r * src_y_stride + c)]);
-        for (int r = 0; r < uv_h; ++r) {
-            for (int c = 0; c < uv_w; ++c) {
-                HWVIDEO_CHECK(out_u[static_cast<size_t>(r * src_u_stride + c)] ==
-                              src_u[static_cast<size_t>(r * src_u_stride + c)]);
-                HWVIDEO_CHECK(out_v[static_cast<size_t>(r * src_v_stride + c)] ==
-                              src_v[static_cast<size_t>(r * src_v_stride + c)]);
-            }
-        }
+            for (int c = w; c < nv12_y_stride; ++c)
+                HWVIDEO_CHECK(nv12_y[static_cast<size_t>(r * nv12_y_stride + c)] == 0xCC);
+        for (int r = 0; r < uv_h; ++r)
+            for (int c = uv_w * 2; c < nv12_uv_stride; ++c)
+                HWVIDEO_CHECK(nv12_uv[static_cast<size_t>(r * nv12_uv_stride + c)] == 0xCC);
     }
 
     // Reject bad strides, null pointers, and oversized dimensions (overflow defense)
@@ -223,8 +221,14 @@ int main() {
         HWVIDEO_CHECK(b2.get() == first_ptr);
     }
     {
-        auto b3 = pool.acquire(2048);
-        HWVIDEO_CHECK(b3 != nullptr);
+        auto stale = pool.acquire(1024);
+        auto current = pool.acquire(2048);
+        HWVIDEO_CHECK(stale && current);
+        const auto* current_ptr = current.get();
+        current.reset();
+        stale.reset();
+        // A late return after a resolution change must not serve a smaller allocation.
+        HWVIDEO_CHECK(pool.acquire(2048).get() == current_ptr);
     }
     pool.clear();
 
