@@ -1,13 +1,17 @@
 #pragma once
 
 #include "hwvideo/ffmpeg_api.hpp"
+#include "hwvideo/health.hpp"
 #include "hwvideo/types.hpp"
 
+#include <chrono>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 
 namespace hwvideo {
 
@@ -21,7 +25,7 @@ namespace hwvideo {
         // Optional encoded picture dimensions (falls back to decoded AVFrame dimensions if 0).
         uint32_t encoded_width = 0;
         uint32_t encoded_height = 0;
-        std::optional<VideoColor> color;
+        std::optional<VideoColor> color = std::nullopt;
     };
 
     enum class DecodeStatus : uint8_t
@@ -44,6 +48,39 @@ namespace hwvideo {
         [[nodiscard]] virtual DecodeStatus decode(const EncodedInput& input) = 0;
         virtual void release() = 0;
         [[nodiscard]] virtual const char* name() const = 0;
+        [[nodiscard]] virtual std::optional<DecoderFault> last_fault() const { return std::nullopt; }
+    };
+
+    using VideoDecoderFactory = std::function<std::unique_ptr<VideoDecoder>()>;
+
+    struct ResilientDecoderConfig {
+        std::chrono::milliseconds init_deadline = kHardwareInitDeadline;
+        std::chrono::milliseconds frame_deadline = kHardwareFrameDeadline;
+    };
+
+    // Deadline-guarded, HardwareHealth-aware wrapper around synchronous VideoDecoder backends
+    // (where decode() delivers any resulting frames via callback before returning, as FfmpegDecoder does).
+    // Brings hardware decoding to the same unified fallback/circuit-breaker model as ResilientEncoder.
+    class ResilientDecoder final {
+    public:
+        ResilientDecoder(VideoDecoderFactory factory, std::shared_ptr<HardwareHealth> health = nullptr);
+        ~ResilientDecoder();
+        ResilientDecoder(const ResilientDecoder&) = delete;
+        ResilientDecoder& operator=(const ResilientDecoder&) = delete;
+
+        [[nodiscard]] std::expected<void, DecoderFault> configure(const ResilientDecoderConfig& config = {});
+        void set_callback(DecodedCallback callback);
+        [[nodiscard]] DecodeStatus decode(const EncodedInput& input);
+        void release();
+
+        [[nodiscard]] std::string name() const;
+        [[nodiscard]] bool failed() const;
+        [[nodiscard]] std::optional<DecoderFault> last_fault() const;
+        [[nodiscard]] const std::shared_ptr<HardwareHealth>& health() const;
+
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
     };
 
 #if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG

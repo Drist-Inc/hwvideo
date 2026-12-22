@@ -7,7 +7,7 @@
 #if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
 
 #if defined(_WIN32)
-#include "gpu/windows/d3d11_device.hpp"
+#include "hwvideo/platform/windows_d3d11.hpp"
 #include <format>
 #endif
 
@@ -35,7 +35,9 @@ namespace hwvideo {
         }
 
         EncoderFault driver_error(std::string operation, int status) {
-            return {std::move(operation) + " (" + std::to_string(status) + ")", status == NV_ENC_ERR_DEVICE_NOT_EXIST};
+            auto msg = std::move(operation) + " (" + std::to_string(status) + ")";
+            return status == NV_ENC_ERR_DEVICE_NOT_EXIST ? EncoderFault::device(std::move(msg))
+                                                         : EncoderFault::config(std::move(msg));
         }
 
         void* native_device(const std::shared_ptr<D3dDevice>& d3d) {
@@ -233,8 +235,8 @@ namespace hwvideo {
         }
 
         void NvencBackend::set_rate_config(uint32_t bitrate, double fps) {
-            const double safe_fps = std::clamp(std::isfinite(fps) ? fps : kMinEncoderFps, kMinEncoderFps, kMaxEncoderFps);
-            params_.frameRateNum = static_cast<uint32_t>(std::llround(safe_fps * 1000.0));
+            const double safe_fps = clamp_encoder_fps(fps);
+            params_.frameRateNum = fps_to_millihz(safe_fps);
             params_.frameRateDen = 1000;
             auto& rc = config_.rcParams;
             rc.averageBitRate = bitrate;
@@ -247,7 +249,7 @@ namespace hwvideo {
         std::expected<void, EncoderFault> NvencBackend::open(const EncoderSettings& open_params) {
             close();
             if (!valid_encoder_settings(open_params))
-                return std::unexpected(EncoderFault{"Invalid NVENC encoder settings", false});
+                return std::unexpected(EncoderFault::config("Invalid NVENC encoder settings"));
             codec_ = open_params.codec;
             native_ = open_params.native;
             if (auto opened = session_.open(ordinal_, native_device(d3d_)); !opened) {
@@ -256,9 +258,9 @@ namespace hwvideo {
                 if (d3d_) {
                     const HRESULT removed = d3d_->device->GetDeviceRemovedReason();
                     if (FAILED(removed)) {
-                        fault.device_lost = true;
-                        fault.message +=
-                            std::format("; Direct3D 11 device removed (0x{:08X})", static_cast<uint32_t>(removed));
+                        fault = EncoderFault::device(
+                            fault.message +
+                            std::format("; Direct3D 11 device removed (0x{:08X})", static_cast<uint32_t>(removed)));
                     }
                 }
 #endif
@@ -383,18 +385,12 @@ namespace hwvideo {
                 return std::unexpected(driver_error("Invalid NV12 input buffer", NV_ENC_ERR_INVALID_PARAM));
             }
             auto* y = static_cast<uint8_t*>(input.bufferDataPtr);
-            const bool converted = i420_to_nv12(i420.y,
-                                                i420.y_stride,
-                                                i420.u,
-                                                i420.u_stride,
-                                                i420.v,
-                                                i420.v_stride,
-                                                y,
-                                                static_cast<int>(input.pitch),
-                                                y + static_cast<size_t>(input.pitch) * static_cast<size_t>(i420.height),
-                                                static_cast<int>(input.pitch),
-                                                i420.width,
-                                                i420.height);
+            const bool converted = i420_to_nv12(
+                i420,
+                y,
+                static_cast<int>(input.pitch),
+                y + static_cast<size_t>(input.pitch) * static_cast<size_t>(i420.height),
+                static_cast<int>(input.pitch));
             status = f.nvEncUnlockInputBuffer(session_.handle(), buffer.input);
             if (status != NV_ENC_SUCCESS)
                 return std::unexpected(driver_error("nvEncUnlockInputBuffer", status));

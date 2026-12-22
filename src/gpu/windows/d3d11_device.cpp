@@ -1,12 +1,12 @@
-#include "gpu/windows/d3d11_device.hpp"
+#include "hwvideo/platform/windows_d3d11.hpp"
 #include "hwvideo/log.hpp"
+#include "internal/dynamic_library.hpp"
 
 #include <d3d10.h>
 #include <dxgi.h>
 #include <mfapi.h>
 #include <objbase.h>
 
-#include <bit>
 #include <format>
 #include <iterator>
 #include <map>
@@ -26,10 +26,8 @@ namespace hwvideo {
         using SetSchedulingClass = LONG(WINAPI*)(HANDLE, int);
 
         SetSchedulingClass scheduling_class_setter() {
-            const HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
-            return gdi ? std::bit_cast<SetSchedulingClass>(
-                             GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass"))
-                       : nullptr;
+            return internal::resolve_loaded_symbol<SetSchedulingClass>(L"gdi32.dll",
+                                                                       "D3DKMTSetProcessSchedulingPriorityClass");
         }
 
         struct ComGuard {

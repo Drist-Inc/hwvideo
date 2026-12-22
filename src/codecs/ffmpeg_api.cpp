@@ -2,52 +2,23 @@
 
 #if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
 
-#include <bit>
+#include "internal/dynamic_library.hpp"
+
 #include <mutex>
 #include <string>
 #include <vector>
 
-#if defined(_WIN32)
-#include <windows.h>
-#elif defined(__APPLE__)
-#include <dlfcn.h>
-#include <mach-o/dyld.h>
+#if defined(__APPLE__)
 #include <filesystem>
-#elif defined(__linux__)
-#include <dlfcn.h>
+#include <mach-o/dyld.h>
 #endif
 
 namespace hwvideo {
     namespace {
-        std::shared_ptr<void> open_library(const char* name) {
-            void* handle = nullptr;
-#if defined(_WIN32)
-            handle = LoadLibraryExA(name, nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-#elif defined(__linux__) || defined(__APPLE__)
-            handle = dlopen(name, RTLD_NOW | RTLD_LOCAL);
-#else
-            (void) name;
-#endif
-            return {handle, [](void* library) {
-#if defined(_WIN32)
-                        if (library)
-                            FreeLibrary(static_cast<HMODULE>(library));
-#elif defined(__linux__) || defined(__APPLE__)
-                        if (library)
-                            dlclose(library);
-#else
-                        (void) library;
-#endif
-                    }};
-        }
-
-        std::shared_ptr<void> open_any(const std::vector<std::string>& names) {
-            for (const auto& name : names) {
-                if (auto library = open_library(name.c_str()))
-                    return library;
-            }
-            return nullptr;
-        }
+        using internal::LibrarySearch;
+        using internal::open_any_library;
+        using internal::open_library;
+        using internal::resolve_symbol;
 
 #if defined(__APPLE__)
         std::shared_ptr<void> open_bundled(const std::string& name) {
@@ -64,7 +35,7 @@ namespace hwvideo {
                 directory / name,
             };
             for (const auto& candidate : candidates) {
-                if (auto library = open_library(candidate.c_str()))
+                if (auto library = open_library(candidate.c_str(), LibrarySearch::Default))
                     return library;
             }
             return nullptr;
@@ -73,16 +44,7 @@ namespace hwvideo {
 
         template<typename T>
         T symbol(const std::shared_ptr<void>& library, const char* name) {
-            if (!library)
-                return nullptr;
-#if defined(_WIN32)
-            return std::bit_cast<T>(GetProcAddress(static_cast<HMODULE>(library.get()), name));
-#elif defined(__linux__) || defined(__APPLE__)
-            return reinterpret_cast<T>(dlsym(library.get(), name));
-#else
-            (void) name;
-            return nullptr;
-#endif
+            return resolve_symbol<T>(library, name);
         }
 
         bool load_symbols(FfmpegApi& api) {
@@ -153,8 +115,8 @@ namespace hwvideo {
         std::shared_ptr<const FfmpegApi> load_pair(const std::vector<std::string>& avutil_names,
                                                    const std::vector<std::string>& avcodec_names) {
             auto api = std::make_shared<FfmpegApi>();
-            api->avutil = open_any(avutil_names);
-            api->avcodec = open_any(avcodec_names);
+            api->avutil = open_any_library(avutil_names, LibrarySearch::Default);
+            api->avcodec = open_any_library(avcodec_names, LibrarySearch::Default);
             if (!api->avutil || !api->avcodec || !load_symbols(*api) || !matches_abi(*api))
                 return nullptr;
             return api;

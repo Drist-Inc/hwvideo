@@ -9,8 +9,8 @@ Standalone, cross-platform C++23 library for hardware video encoding, hardware v
   - **Linux VA-API** (H.264): runtime-loaded FFmpeg `h264_vaapi` with persistent DRM render-node device reuse across rate changes, colour metadata propagation, and Intel Xe → `iHD` fallback.
   - **Windows Media Foundation** (H.264): Direct3D 11 DXGI device manager MFT with hardware adapter fallback, colour propagation, and sequence-header injection.
   - **macOS VideoToolbox** (H.264): asynchronous hardware `VTCompressionSession` with live rate control, low-latency fallback, full/video-range selection, and `CVPixelBuffer` zero-copy input.
-  - **Resilient watchdog wrapper (`ResilientEncoder`)**: executes driver operations behind bounded deadlines on a dedicated worker thread so a wedged GPU driver detaches cleanly and fails over instead of deadlocking the caller; handles rate hysteresis, `RateChange::NeedsReopen`, `device_lost` tracking, re-entrant callback safety, and keyframe enforcement.
-- **Hardware video decoding & zero-copy GPU display (`hwvideo::VideoDecoder` + `hwvideo::GpuFrameReader`)**
+  - **Resilient watchdog wrappers (`ResilientEncoder`, `ResilientDecoder`, `HardwareHealth`)**: execute driver operations behind bounded deadlines on a dedicated worker thread so a wedged GPU driver detaches cleanly and fails over instead of deadlocking the caller; share unified `HardwareFault` (`Config` / `DeviceLost` / `Timeout`) circuit-breaker state across encoder and decoder sessions, handle rate hysteresis, `RateChange::NeedsReopen`, re-entrant callback safety, and keyframe enforcement.
+- **Hardware video decoding & zero-copy GPU display (`hwvideo::VideoDecoder` + `hwvideo::ResilientDecoder` + `hwvideo::GpuFrameReader`)**
   - Runtime-loaded FFmpeg hardware decoding matching the compiled `LIBAVCODEC_VERSION_MAJOR` / `LIBAVUTIL_VERSION_MAJOR` ABI (`D3D11VA` on Windows, `VA-API` & `NVDEC` on Linux, `VideoToolbox` on macOS).
   - Zero-copy texture import into **OpenGL / EGL DMA-BUF & CUDA-GL** (Linux, optional headless fallback when EGL/GL headers are absent), **Direct3D 11 shared fences/textures** (Windows), and **Metal `CVMetalTextureCache`** (macOS), plus pooled CPU readback (`ReadbackBuffers`).
 - **Self-contained utilities**
@@ -49,6 +49,9 @@ target_link_libraries(my_app PRIVATE hwvideo::hwvideo)
 | --- | --- | --- |
 | `HWVIDEO_BUILD_TESTS` | `ON` | Build unit tests and register Z3 formal checks |
 | `HWVIDEO_INSTALL` | `ON` | Generate CMake install and `find_package(hwvideo)` config rules |
+| `HWVIDEO_ENABLE_FFMPEG` | `ON` | Enable runtime-loaded FFmpeg backends when headers are available |
+| `HWVIDEO_ENABLE_NVENC` | `ON` | Enable runtime-loaded NVENC/CUDA backends when headers are available |
+| `HWVIDEO_ENABLE_RTTI` | `ON` | Build with C++ RTTI (`OFF` compiles cleanly with `-fno-rtti` / `/GR-`) |
 | `HWVIDEO_ENABLE_SANITIZERS` | `OFF` | Build with AddressSanitizer + UndefinedBehaviorSanitizer |
 | `HWVIDEO_ENABLE_TSAN` | `OFF` | Build with ThreadSanitizer (mutually exclusive with ASan/UBSan) |
 | `HWVIDEO_REQUIRE_Z3` | `OFF` | Fail configure if `python3` + `z3` are unavailable (requires `HWVIDEO_BUILD_TESTS=ON`) |

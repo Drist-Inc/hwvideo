@@ -1,9 +1,9 @@
-#include "codecs/windows/hardware_adapter.hpp"
-#include "gpu/windows/d3d11_device.hpp"
 #include "hwvideo/backends.hpp"
 #include "hwvideo/bitstream.hpp"
 #include "hwvideo/frame_geometry.hpp"
 #include "hwvideo/log.hpp"
+#include "hwvideo/platform/windows_d3d11.hpp"
+#include "hwvideo/platform/windows_mf.hpp"
 
 #include <codecapi.h>
 #include <d3d11.h>
@@ -37,18 +37,6 @@ namespace hwvideo {
         constexpr DWORD kMinimumOutputBuffer = 1 << 20;
         constexpr int kMaxEventsPerFrame = 256;
 
-        std::string activate_friendly_name(IMFActivate* activate, const std::string& fallback) {
-            if (!activate)
-                return fallback;
-            wchar_t* name = nullptr;
-            UINT32 length = 0;
-            if (FAILED(activate->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &name, &length)) || !name)
-                return fallback;
-            auto text = detail::wide_to_utf8(name);
-            CoTaskMemFree(name);
-            return text.empty() ? fallback : text;
-        }
-
         UINT32 mf_max_bitrate(uint32_t bitrate) {
             return static_cast<UINT32>(
                 std::min<uint64_t>(static_cast<uint64_t>(bitrate) * 5 / 4, std::numeric_limits<UINT32>::max()));
@@ -57,20 +45,31 @@ namespace hwvideo {
         UINT32 mf_buffer_size(uint32_t bitrate) { return std::max<UINT32>(1U, bitrate / 16); }
 
         int64_t mf_frame_duration(double fps) {
-            const double safe_fps = std::clamp(std::isfinite(fps) ? fps : kMinEncoderFps, kMinEncoderFps, kMaxEncoderFps);
-            return static_cast<int64_t>(std::llround(kHundredNanosecondsPerSecond / safe_fps));
+            return static_cast<int64_t>(std::llround(kHundredNanosecondsPerSecond / clamp_encoder_fps(fps)));
         }
 
-        bool device_fault(HRESULT status) {
-            return status != E_OUTOFMEMORY && status != E_INVALIDARG && status != MF_E_INVALIDMEDIATYPE &&
-                   status != MF_E_UNSUPPORTED_FORMAT && status != MF_E_UNSUPPORTED_RATE &&
-                   status != MF_E_UNSUPPORTED_D3D_TYPE;
+        // Strict whitelist for true GPU/device loss (consistent with NVENC and VA-API).
+        bool is_mf_device_lost(HRESULT status, ID3D11Device* device = nullptr) {
+            if (device && FAILED(device->GetDeviceRemovedReason()))
+                return true;
+            switch (status) {
+                case DXGI_ERROR_DEVICE_REMOVED:
+                case DXGI_ERROR_DEVICE_RESET:
+                case DXGI_ERROR_DEVICE_HUNG:
+                case DXGI_ERROR_DRIVER_INTERNAL_ERROR:
+                case MF_E_DXGI_DEVICE_NOT_INITIALIZED:
+                case MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED:
+                    return true;
+                default:
+                    return false;
+            }
         }
 
-        std::unexpected<EncoderFault> failure(const char* operation, HRESULT status) {
+        std::unexpected<EncoderFault> failure(const char* operation, HRESULT status, ID3D11Device* device = nullptr) {
             std::ostringstream message;
             message << operation << " (0x" << std::hex << static_cast<uint32_t>(status) << ")";
-            return std::unexpected(EncoderFault{message.str(), device_fault(status)});
+            return std::unexpected(is_mf_device_lost(status, device) ? EncoderFault::device(message.str())
+                                                                     : EncoderFault::config(message.str()));
         }
 
         HRESULT set_uint32(ICodecAPI& api, const GUID& key, UINT32 value) {
@@ -142,15 +141,13 @@ namespace hwvideo {
         }
 
         HRESULT describe_video(IMFMediaType& type, const GUID& subtype, const EncoderSettings& params) {
-            const double safe_fps =
-                std::clamp(std::isfinite(params.fps) ? params.fps : kMinEncoderFps, kMinEncoderFps, kMaxEncoderFps);
             HRESULT hr = type.SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
             if (SUCCEEDED(hr))
                 hr = type.SetGUID(MF_MT_SUBTYPE, subtype);
             if (SUCCEEDED(hr))
                 hr = MFSetAttributeSize(&type, MF_MT_FRAME_SIZE, params.width, params.height);
             if (SUCCEEDED(hr))
-                hr = MFSetAttributeRatio(&type, MF_MT_FRAME_RATE, static_cast<UINT32>(std::llround(safe_fps * 1000.0)), 1000);
+                hr = MFSetAttributeRatio(&type, MF_MT_FRAME_RATE, fps_to_millihz(params.fps), 1000);
             if (SUCCEEDED(hr))
                 hr = MFSetAttributeRatio(&type, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
             if (SUCCEEDED(hr))
@@ -256,33 +253,28 @@ namespace hwvideo {
 
         std::expected<void, EncoderFault> MfBackend::create_textures(int width, int height) {
             d3d_->device->GetImmediateContext(&context_);
-            D3D11_TEXTURE2D_DESC desc{};
-            desc.Width = static_cast<UINT>(width);
-            desc.Height = static_cast<UINT>(height);
-            desc.MipLevels = 1;
-            desc.ArraySize = 1;
-            desc.Format = DXGI_FORMAT_NV12;
-            desc.SampleDesc.Count = 1;
-            desc.Usage = D3D11_USAGE_STAGING;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-            HRESULT status = d3d_->device->CreateTexture2D(&desc, nullptr, &staging_);
-            if (FAILED(status))
-                return failure("CreateTexture2D(staging)", status);
-            desc.Usage = D3D11_USAGE_DEFAULT;
-            desc.CPUAccessFlags = 0;
+            auto staging = detail::create_nv12_texture(
+                *d3d_->device.Get(), width, height, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_WRITE);
+            if (!staging)
+                return failure("CreateTexture2D(staging)", staging.error(), d3d_->device.Get());
+            staging_ = std::move(*staging);
             constexpr std::array<UINT, 3> binds{D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
                                                 D3D11_BIND_SHADER_RESOURCE,
                                                 0};
             for (auto& texture : ring_) {
-                status = E_FAIL;
+                HRESULT status = E_FAIL;
                 for (const UINT bind : binds) {
-                    desc.BindFlags = bind;
-                    status = d3d_->device->CreateTexture2D(&desc, nullptr, &texture);
-                    if (SUCCEEDED(status))
+                    auto created =
+                        detail::create_nv12_texture(*d3d_->device.Get(), width, height, D3D11_USAGE_DEFAULT, bind, 0);
+                    if (created) {
+                        texture = std::move(*created);
+                        status = S_OK;
                         break;
+                    }
+                    status = created.error();
                 }
                 if (FAILED(status))
-                    return failure("CreateTexture2D(input)", status);
+                    return failure("CreateTexture2D(input)", status, d3d_->device.Get());
             }
             return {};
         }
@@ -318,15 +310,14 @@ namespace hwvideo {
             detail::ensure_com_mta();
             close();
             if (!valid_encoder_settings(params))
-                return std::unexpected(EncoderFault{"Invalid Media Foundation encoder settings", false});
+                return std::unexpected(EncoderFault::config("Invalid Media Foundation encoder settings"));
             if (params.codec != VideoCodec::H264)
                 return failure("hardware H.264 MFT", MF_E_INVALIDMEDIATYPE);
             native_ = params.native;
             bitrate_ = params.bitrate;
             width_ = params.width;
             height_ = params.height;
-            negotiated_fps_millihz_ = static_cast<uint32_t>(
-                std::llround(std::clamp(params.fps, kMinEncoderFps, kMaxEncoderFps) * 1000.0));
+            negotiated_fps_millihz_ = fps_to_millihz(params.fps);
             frame_duration_ = mf_frame_duration(params.fps);
             next_sample_time_ = 0;
             frame_index_ = 0;
@@ -337,7 +328,7 @@ namespace hwvideo {
             for (auto& candidate : candidates) {
                 status = candidate->ActivateObject(IID_PPV_ARGS(&transform_));
                 if (SUCCEEDED(status)) {
-                    mft_name_ = activate_friendly_name(candidate.Get(), mft_name_);
+                    mft_name_ = detail::activate_friendly_name(candidate.Get(), mft_name_);
                     activate_ = std::move(candidate);
                     break;
                 }
@@ -345,7 +336,7 @@ namespace hwvideo {
                 transform_.Reset();
             }
             if (FAILED(status))
-                return failure("ActivateObject", status);
+                return failure("ActivateObject", status, d3d_->device.Get());
             ComPtr<IMFAttributes> attributes;
             if (SUCCEEDED(transform_->GetAttributes(&attributes))) {
                 attributes->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
@@ -426,10 +417,7 @@ namespace hwvideo {
 
         std::expected<RateChange, EncoderFault> MfBackend::set_rates(uint32_t bitrate, double fps) {
             detail::ensure_com_mta();
-            const uint32_t fps_millihz = static_cast<uint32_t>(
-                std::llround(std::clamp(std::isfinite(fps) ? fps : kMinEncoderFps, kMinEncoderFps, kMaxEncoderFps) *
-                             1000.0));
-            if (fps_millihz != negotiated_fps_millihz_)
+            if (fps_to_millihz(fps) != negotiated_fps_millihz_)
                 return RateChange::NeedsReopen;
             frame_duration_ = mf_frame_duration(fps);
             if (bitrate == bitrate_)
@@ -438,7 +426,7 @@ namespace hwvideo {
                 return RateChange::NeedsReopen;
             const HRESULT status = set_uint32(*codec_api_.Get(), CODECAPI_AVEncCommonMeanBitRate, bitrate);
             if (FAILED(status))
-                return failure("SetValue(MeanBitRate)", status);
+                return failure("SetValue(MeanBitRate)", status, d3d_->device.Get());
             set_optional("max bitrate",
                          set_uint32(*codec_api_.Get(), CODECAPI_AVEncCommonMaxBitRate, mf_max_bitrate(bitrate)));
             set_optional("buffer size",
@@ -460,18 +448,12 @@ namespace hwvideo {
                 return failure("Invalid staging pitch", E_INVALIDARG);
             }
             auto* y = static_cast<uint8_t*>(mapped.pData);
-            const bool converted = i420_to_nv12(i420.y,
-                                                i420.y_stride,
-                                                i420.u,
-                                                i420.u_stride,
-                                                i420.v,
-                                                i420.v_stride,
-                                                y,
-                                                static_cast<int>(mapped.RowPitch),
-                                                y + static_cast<size_t>(mapped.RowPitch) * static_cast<size_t>(height_),
-                                                static_cast<int>(mapped.RowPitch),
-                                                width_,
-                                                height_);
+            const bool converted = i420_to_nv12(
+                i420,
+                y,
+                static_cast<int>(mapped.RowPitch),
+                y + static_cast<size_t>(mapped.RowPitch) * static_cast<size_t>(height_),
+                static_cast<int>(mapped.RowPitch));
             context_->Unmap(staging_.Get(), 0);
             if (!converted)
                 return failure("i420_to_nv12", E_INVALIDARG);
@@ -522,7 +504,7 @@ namespace hwvideo {
             if (status == MF_E_TRANSFORM_NEED_MORE_INPUT)
                 return std::optional<EncodedPacket>{};
             if (FAILED(status))
-                return failure("ProcessOutput", status);
+                return failure("ProcessOutput", status, d3d_->device.Get());
             if (!produced)
                 return std::optional<EncodedPacket>{};
             ComPtr<IMFMediaBuffer> contiguous;
@@ -589,7 +571,7 @@ namespace hwvideo {
                 if (!fed && credits_ > 0) {
                     const HRESULT status = transform_->ProcessInput(0, &sample, 0);
                     if (FAILED(status))
-                        return failure("ProcessInput", status);
+                        return failure("ProcessInput", status, d3d_->device.Get());
                     fed = true;
                     --credits_;
                     ++frame_index_;
@@ -598,13 +580,13 @@ namespace hwvideo {
                 ComPtr<IMFMediaEvent> event;
                 HRESULT status = events_->GetEvent(0, &event);
                 if (FAILED(status))
-                    return failure("GetEvent", status);
+                    return failure("GetEvent", status, d3d_->device.Get());
                 MediaEventType type = MEUnknown;
                 event->GetType(&type);
                 HRESULT event_status = S_OK;
                 event->GetStatus(&event_status);
                 if (FAILED(event_status))
-                    return failure("media event", event_status);
+                    return failure("media event", event_status, d3d_->device.Get());
                 if (type == METransformNeedInput) {
                     ++credits_;
                 } else if (type == METransformHaveOutput) {

@@ -1,11 +1,11 @@
 #include "hwvideo/resilient_encoder.hpp"
 #include "hwvideo/log.hpp"
+#include "internal/deadline_worker.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
-#include <future>
 #include <limits>
 #include <thread>
 #include <utility>
@@ -13,98 +13,6 @@
 
 namespace hwvideo {
     namespace {
-        struct Timeout {};
-
-        class DeadlineWorker final {
-        public:
-            DeadlineWorker() = default;
-            ~DeadlineWorker() { stop_current(true); }
-            DeadlineWorker(const DeadlineWorker&) = delete;
-            DeadlineWorker& operator=(const DeadlineWorker&) = delete;
-
-            template<class Function>
-            auto run(std::chrono::milliseconds deadline, Function function)
-                -> std::expected<std::invoke_result_t<Function&>, Timeout> {
-                using Result = std::invoke_result_t<Function&>;
-                ensure_worker();
-                auto state = worker_;
-                auto promise = std::make_shared<std::promise<Result>>();
-                auto future = promise->get_future();
-                {
-                    std::scoped_lock lock(state->mutex);
-                    state->task = [promise, fn = std::move(function)]() mutable {
-                        promise->set_value(fn());
-                    };
-                    state->has_task = true;
-                }
-                state->cv.notify_one();
-                if (future.wait_for(deadline) != std::future_status::ready) {
-                    // Detach the hung worker so the caller never blocks on a wedged GPU driver.
-                    {
-                        std::scoped_lock lock(state->mutex);
-                        state->stop = true;
-                    }
-                    state->cv.notify_one();
-                    if (thread_.joinable())
-                        thread_.detach();
-                    worker_.reset();
-                    return std::unexpected(Timeout{});
-                }
-                return future.get();
-            }
-
-        private:
-            struct State {
-                std::mutex mutex;
-                std::condition_variable cv;
-                std::function<void()> task;
-                bool has_task = false;
-                bool stop = false;
-            };
-
-            void ensure_worker() {
-                if (worker_)
-                    return;
-                auto state = std::make_shared<State>();
-                worker_ = state;
-                thread_ = std::thread([state] {
-                    for (;;) {
-                        std::function<void()> task;
-                        {
-                            std::unique_lock lock(state->mutex);
-                            state->cv.wait(lock, [&state] { return state->has_task || state->stop; });
-                            if (state->stop && !state->has_task)
-                                return;
-                            task = std::move(state->task);
-                            state->has_task = false;
-                        }
-                        if (task)
-                            task();
-                    }
-                });
-            }
-
-            void stop_current(bool join) {
-                if (!worker_)
-                    return;
-                {
-                    std::scoped_lock lock(worker_->mutex);
-                    worker_->stop = true;
-                }
-                worker_->cv.notify_one();
-                if (thread_.joinable()) {
-                    if (join)
-                        thread_.join();
-                    else
-                        thread_.detach();
-                }
-                worker_.reset();
-            }
-
-            std::shared_ptr<State> worker_;
-            std::thread thread_;
-        };
-
         struct FrameMeta {
             uint32_t timestamp = 0;
             int width = 0;
@@ -225,17 +133,27 @@ namespace hwvideo {
     } // namespace
 
     void HardwareHealth::mark_broken(std::string reason, bool device_lost) {
+        mark_broken(std::move(reason), device_lost ? FaultKind::DeviceLost : FaultKind::Config);
+    }
+
+    void HardwareHealth::mark_broken(std::string reason, FaultKind kind) {
+        const bool is_lost = kind == FaultKind::DeviceLost;
         broken_.store(true, std::memory_order_release);
-        if (device_lost)
+        if (is_lost) {
             device_lost_.store(true, std::memory_order_release);
+            fault_kind_.store(FaultKind::DeviceLost, std::memory_order_release);
+        } else if (!device_lost_.load(std::memory_order_acquire)) {
+            fault_kind_.store(kind, std::memory_order_release);
+        }
         std::scoped_lock lock(error_mutex_);
-        if (last_error_.empty() || device_lost)
+        if (last_error_.empty() || is_lost)
             last_error_ = std::move(reason);
     }
 
     void HardwareHealth::reset() {
         broken_.store(false, std::memory_order_release);
         device_lost_.store(false, std::memory_order_release);
+        fault_kind_.store(FaultKind::Config, std::memory_order_release);
         std::scoped_lock lock(error_mutex_);
         last_error_.clear();
     }
@@ -243,6 +161,10 @@ namespace hwvideo {
     bool HardwareHealth::broken() const noexcept { return broken_.load(std::memory_order_acquire); }
 
     bool HardwareHealth::device_lost() const noexcept { return device_lost_.load(std::memory_order_acquire); }
+
+    FaultKind HardwareHealth::last_fault_kind() const noexcept {
+        return fault_kind_.load(std::memory_order_acquire);
+    }
 
     std::string HardwareHealth::last_error() const {
         std::scoped_lock lock(error_mutex_);
@@ -344,7 +266,7 @@ namespace hwvideo {
 
         template<class Fn>
         auto run(std::chrono::milliseconds deadline, Fn fn, bool destroy_backend = false)
-            -> std::expected<std::invoke_result_t<Fn&, EncoderBackend&>, Timeout> {
+            -> std::expected<std::invoke_result_t<Fn&, EncoderBackend&>, internal::Timeout> {
             struct Op {
                 std::shared_ptr<void> op_guard;
                 std::mutex cleanup_mutex;
@@ -372,7 +294,7 @@ namespace hwvideo {
                 std::scoped_lock lock(op->cleanup_mutex);
                 if (!op->finished)
                     op->cleanup_guard = health_->track_pending_cleanup();
-                return std::unexpected(Timeout{});
+                return std::unexpected(internal::Timeout{});
             }
             if (result->first && !destroy_backend)
                 backend_ = std::move(result->first->backend);
@@ -380,7 +302,7 @@ namespace hwvideo {
         }
 
         void abandon(const char* operation) {
-            health_->mark_broken(std::string(operation) + " timed out", false);
+            health_->mark_broken(std::string(operation) + " timed out", FaultKind::Timeout);
             backend_ = make_backend();
             if (async_) {
                 async_->clear();
@@ -411,11 +333,12 @@ namespace hwvideo {
         }
 
         EncodeStatus fail(const EncoderFault& fault) {
-            HWVIDEO_LOG_WARNING() << name_ << ": " << fault.message << " (device_lost=" << fault.device_lost << ")";
+            const bool lost = fault.is_device_lost();
+            HWVIDEO_LOG_WARNING() << name_ << ": " << fault.message << " (device_lost=" << lost << ")";
             // Only device-level faults invalidate shared hardware health across sessions;
             // ordinary configuration/input errors fail only this encoder instance.
-            if (fault.device_lost)
-                health_->mark_broken(fault.message, true);
+            if (lost)
+                health_->mark_broken(fault.message, FaultKind::DeviceLost);
             close_backend(false);
             state_ = State::Failed;
             return EncodeStatus::FallbackSoftware;
@@ -467,16 +390,17 @@ namespace hwvideo {
                 state_ = State::Failed;
                 return std::unexpected(EncoderFault{"Encoder backend factory returned null", false});
             }
-            if (config.width < 2 || config.height < 2 || config.width > kMaxFrameDimension ||
-                config.height > kMaxFrameDimension || config.width % 2 != 0 || config.height % 2 != 0 ||
-                !std::isfinite(config.max_fps) || config.max_fps < kMinEncoderFps || config.max_fps > kMaxEncoderFps ||
+            if (!valid_frame_dimensions(config.width, config.height) || !std::isfinite(config.max_fps) ||
+                config.max_fps < kMinEncoderFps || config.max_fps > kMaxEncoderFps ||
                 config.init_deadline <= std::chrono::milliseconds::zero() ||
                 config.frame_deadline <= std::chrono::milliseconds::zero()) {
-                return std::unexpected(EncoderFault{"Invalid encoder configuration", false});
+                return std::unexpected(EncoderFault::config("Invalid encoder configuration"));
             }
             if (health_->broken()) {
                 state_ = State::Failed;
-                return std::unexpected(EncoderFault{"Hardware encoder marked broken", health_->device_lost()});
+                const auto kind = health_->last_fault_kind();
+                return std::unexpected(
+                    EncoderFault{"Hardware encoder marked broken", kind == FaultKind::DeviceLost, kind});
             }
             config_ = config;
             init_deadline_ = config.init_deadline;
@@ -575,8 +499,7 @@ namespace hwvideo {
                     if (auto fault = async_->take_fault())
                         return fail(*fault);
                 }
-                if (frame.width < 2 || frame.height < 2 || frame.width > kMaxFrameDimension ||
-                    frame.height > kMaxFrameDimension || frame.width % 2 != 0 || frame.height % 2 != 0)
+                if (!valid_frame_dimensions(frame.width, frame.height))
                     return EncodeStatus::InvalidInput;
 
                 const bool native = backend_->native_input(frame);
@@ -658,7 +581,7 @@ namespace hwvideo {
         mutable std::mutex api_mutex_;
         EncoderBackendFactory factory_;
         std::shared_ptr<HardwareHealth> health_;
-        DeadlineWorker worker_;
+        internal::DeadlineWorker worker_;
         std::shared_ptr<EncoderBackend> backend_;
         std::shared_ptr<AsyncQueue> async_;
         PacketCallback on_packet_;

@@ -15,6 +15,10 @@ namespace hwvideo {
     struct PlaneTextures {
         uint64_t luma = 0;
         uint64_t chroma = 0;
+
+        [[nodiscard]] constexpr uint64_t operator[](size_t index) const noexcept {
+            return index == 0 ? luma : (index == 1 ? chroma : 0);
+        }
     };
 
     class GpuFrameRead {

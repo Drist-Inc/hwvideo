@@ -3,55 +3,23 @@
 
 #if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
 
+#include "internal/dynamic_library.hpp"
+
 #include <algorithm>
-#include <bit>
 #include <cstring>
 #include <optional>
 #include <utility>
 #include <vector>
 
-#if defined(_WIN32)
-#include <windows.h>
-#elif defined(__linux__)
-#include <dlfcn.h>
-#endif
-
 namespace hwvideo {
     namespace {
-        std::shared_ptr<void> open_library(const char* name) {
-            void* handle = nullptr;
-#if defined(_WIN32)
-            handle = LoadLibraryExA(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-#elif defined(__linux__)
-            handle = dlopen(name, RTLD_NOW | RTLD_LOCAL);
-#else
-            (void) name;
-#endif
-            return {handle, [](void* library) {
-#if defined(_WIN32)
-                        if (library)
-                            FreeLibrary(static_cast<HMODULE>(library));
-#elif defined(__linux__)
-                        if (library)
-                            dlclose(library);
-#else
-                        (void) library;
-#endif
-                    }};
+        std::shared_ptr<void> open_driver_library(const char* name) {
+            return internal::open_library(name, internal::LibrarySearch::SystemOnly);
         }
 
         template<typename T>
         T symbol(const std::shared_ptr<void>& library, const char* name) {
-            if (!library)
-                return nullptr;
-#if defined(_WIN32)
-            return std::bit_cast<T>(GetProcAddress(static_cast<HMODULE>(library.get()), name));
-#elif defined(__linux__)
-            return reinterpret_cast<T>(dlsym(library.get(), name));
-#else
-            (void) name;
-            return nullptr;
-#endif
+            return internal::resolve_symbol<T>(library, name);
         }
 
         bool complete_functions(const NV_ENCODE_API_FUNCTION_LIST& f) {
@@ -67,10 +35,10 @@ namespace hwvideo {
     std::expected<std::shared_ptr<NvencApi>, std::string> load_nvenc_api(const char* encode_library) {
         auto api = std::make_shared<NvencApi>();
 #if defined(_WIN32)
-        api->encode_library = open_library(encode_library ? encode_library : "nvEncodeAPI64.dll");
+        api->encode_library = open_driver_library(encode_library ? encode_library : "nvEncodeAPI64.dll");
 #else
-        api->encode_library = open_library(encode_library ? encode_library : "libnvidia-encode.so.1");
-        api->cuda_library = open_library("libcuda.so.1");
+        api->encode_library = open_driver_library(encode_library ? encode_library : "libnvidia-encode.so.1");
+        api->cuda_library = open_driver_library("libcuda.so.1");
 #endif
         if (!api->encode_library)
             return std::unexpected("NVENC library unavailable");

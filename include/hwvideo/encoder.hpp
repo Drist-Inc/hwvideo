@@ -1,5 +1,6 @@
 #pragma once
 
+#include "hwvideo/health.hpp"
 #include "hwvideo/types.hpp"
 
 #include <cmath>
@@ -35,20 +36,13 @@ namespace hwvideo {
     };
 
     [[nodiscard]] inline bool valid_encoder_settings(const EncoderSettings& settings) noexcept {
-        return settings.width >= 2 && settings.height >= 2 && settings.width <= kMaxFrameDimension &&
-               settings.height <= kMaxFrameDimension && (settings.width % 2) == 0 && (settings.height % 2) == 0 &&
-               settings.bitrate > 0 && std::isfinite(settings.fps) && settings.fps >= kMinEncoderFps &&
-               settings.fps <= kMaxEncoderFps;
+        return valid_frame_dimensions(settings.width, settings.height) && settings.bitrate > 0 &&
+               std::isfinite(settings.fps) && settings.fps >= kMinEncoderFps && settings.fps <= kMaxEncoderFps;
     }
 
     struct EncodedPacket {
         std::vector<uint8_t> data;
         bool key = false;
-    };
-
-    struct EncoderFault {
-        std::string message;
-        bool device_lost = false;
     };
 
     enum class RateChange : uint8_t

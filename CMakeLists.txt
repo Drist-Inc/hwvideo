@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(hwvideo VERSION 0.2.0 LANGUAGES CXX)
+project(hwvideo VERSION 0.3.0 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -12,6 +12,7 @@ option(HWVIDEO_BUILD_TESTS "Build hwvideo unit tests and Z3 verification" ON)
 option(HWVIDEO_INSTALL "Generate CMake install and package config rules" ON)
 option(HWVIDEO_ENABLE_FFMPEG "Enable runtime-loaded FFmpeg backends when headers are found" ON)
 option(HWVIDEO_ENABLE_NVENC "Enable runtime-loaded NVENC/CUDA backends when headers are found" ON)
+option(HWVIDEO_ENABLE_RTTI "Build hwvideo with C++ RTTI enabled (OFF uses -fno-rtti / /GR-)" ON)
 option(HWVIDEO_ENABLE_SANITIZERS "Enable ASan + UBSan" OFF)
 option(HWVIDEO_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 option(HWVIDEO_REQUIRE_Z3 "Fail configure if python3+z3 are unavailable for formal checks" OFF)
@@ -39,6 +40,7 @@ set(HWVIDEO_SOURCES
     src/codecs/ffmpeg_decoder.cpp
     src/codecs/nvenc_api.cpp
     src/codecs/nvenc_encoder.cpp
+    src/codecs/resilient_decoder.cpp
     src/codecs/resilient_encoder.cpp
     src/gpu/frame_geometry.cpp
 )
@@ -91,10 +93,17 @@ target_include_directories(hwvideo
 # Disabled on Android where desktop FFmpeg hardware decode is unsupported.
 set(HWVIDEO_HAVE_FFMPEG_VALUE 0)
 if(HWVIDEO_ENABLE_FFMPEG AND NOT ANDROID)
-    find_path(HWVIDEO_DETECTED_FFMPEG_INC
-        NAMES libavcodec/avcodec.h
-        HINTS "${HWVIDEO_FFMPEG_HEADERS_DIR}"
-    )
+    if(HWVIDEO_FFMPEG_HEADERS_DIR)
+        find_path(HWVIDEO_DETECTED_FFMPEG_INC
+            NAMES libavcodec/avcodec.h
+            PATHS "${HWVIDEO_FFMPEG_HEADERS_DIR}"
+            NO_DEFAULT_PATH
+        )
+    else()
+        find_path(HWVIDEO_DETECTED_FFMPEG_INC
+            NAMES libavcodec/avcodec.h
+        )
+    endif()
     if(HWVIDEO_DETECTED_FFMPEG_INC)
         target_include_directories(hwvideo SYSTEM PUBLIC $<BUILD_INTERFACE:${HWVIDEO_DETECTED_FFMPEG_INC}>)
         set(HWVIDEO_HAVE_FFMPEG_VALUE 1)
@@ -108,10 +117,17 @@ target_compile_definitions(hwvideo PUBLIC HWVIDEO_HAVE_FFMPEG=${HWVIDEO_HAVE_FFM
 # Optional header-only detection for runtime-loaded NVENC / CUDA (dlopen / LoadLibrary, zero link dependency).
 set(HWVIDEO_HAVE_NVENC_VALUE 0)
 if(HWVIDEO_ENABLE_NVENC AND NOT ANDROID AND NOT APPLE)
-    find_path(HWVIDEO_DETECTED_NVENC_INC
-        NAMES ffnvcodec/nvEncodeAPI.h
-        HINTS "${HWVIDEO_NV_CODEC_HEADERS_DIR}"
-    )
+    if(HWVIDEO_NV_CODEC_HEADERS_DIR)
+        find_path(HWVIDEO_DETECTED_NVENC_INC
+            NAMES ffnvcodec/nvEncodeAPI.h
+            PATHS "${HWVIDEO_NV_CODEC_HEADERS_DIR}"
+            NO_DEFAULT_PATH
+        )
+    else()
+        find_path(HWVIDEO_DETECTED_NVENC_INC
+            NAMES ffnvcodec/nvEncodeAPI.h
+        )
+    endif()
     if(HWVIDEO_DETECTED_NVENC_INC)
         target_include_directories(hwvideo SYSTEM PUBLIC $<BUILD_INTERFACE:${HWVIDEO_DETECTED_NVENC_INC}>)
         set(HWVIDEO_HAVE_NVENC_VALUE 1)
@@ -157,8 +173,14 @@ endif()
 function(hwvideo_apply_flags target)
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4)
+        if(NOT HWVIDEO_ENABLE_RTTI)
+            target_compile_options(${target} PRIVATE /GR-)
+        endif()
     else()
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+        if(NOT HWVIDEO_ENABLE_RTTI)
+            target_compile_options(${target} PRIVATE -fno-rtti)
+        endif()
         if(HWVIDEO_ENABLE_SANITIZERS)
             target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -g)
             target_link_options(${target} PRIVATE -fsanitize=address,undefined)

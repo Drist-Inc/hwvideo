@@ -1,10 +1,25 @@
-#include "gpu/linux/ffmpeg_frames.hpp"
 #include "hwvideo/frame_reader.hpp"
 #include "hwvideo/log.hpp"
+#include "hwvideo/platform/linux_gpu.hpp"
+
+#include <algorithm>
+#include <string_view>
 
 #if !defined(HWVIDEO_HAVE_GL_READER)
 #define HWVIDEO_HAVE_GL_READER 1
 #endif
+
+namespace hwvideo::detail {
+    bool has_extension(const char* list, std::string_view name) {
+        for (std::string_view rest = list ? list : ""; !rest.empty();) {
+            const auto end = std::min(rest.find(' '), rest.size());
+            if (rest.substr(0, end) == name)
+                return true;
+            rest.remove_prefix(std::min(end + 1, rest.size()));
+        }
+        return false;
+    }
+} // namespace hwvideo::detail
 
 #if HWVIDEO_HAVE_GL_READER
 #define EGL_NO_X11
@@ -112,16 +127,6 @@ namespace hwvideo::detail {
         return attributes;
     }
 #endif
-
-    bool has_extension(const char* list, std::string_view name) {
-        for (std::string_view rest = list ? list : ""; !rest.empty();) {
-            const auto end = std::min(rest.find(' '), rest.size());
-            if (rest.substr(0, end) == name)
-                return true;
-            rest.remove_prefix(std::min(end + 1, rest.size()));
-        }
-        return false;
-    }
 
 } // namespace hwvideo::detail
 
@@ -459,13 +464,14 @@ namespace hwvideo {
     void GpuFrameReader::Impl::reset(Pair& pair) {
 #if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
         if (pair.context) {
-            if (cuda->cu->cuCtxPushCurrent(pair.context) == CUDA_SUCCESS) {
-                for (auto* resource : pair.resources) {
-                    if (resource)
-                        cuda->cu->cuGraphicsUnregisterResource(resource);
+            {
+                detail::CudaContextScope scope(*cuda->cu, pair.context);
+                if (scope.pushed()) {
+                    for (auto* resource : pair.resources) {
+                        if (resource)
+                            cuda->cu->cuGraphicsUnregisterResource(resource);
+                    }
                 }
-                CUcontext popped = nullptr;
-                cuda->cu->cuCtxPopCurrent(&popped);
             }
             cuda->cu->cuDevicePrimaryCtxRelease(pair.device);
         }
@@ -533,9 +539,9 @@ namespace hwvideo {
 #if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
         if (import != DmaBufImport::Available)
             return std::nullopt;
-        const auto* frame = dynamic_cast<const detail::VaapiFrame*>(view.frame.get());
-        if (!frame)
+        if (view.frame->backend_token() != detail::VaapiFrame::type_token())
             return std::nullopt;
+        const auto* frame = static_cast<const detail::VaapiFrame*>(view.frame.get());
         const auto* descriptor = frame->descriptor();
         if (!descriptor)
             return std::nullopt;
@@ -602,15 +608,20 @@ namespace hwvideo {
 #if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
         if (!cuda_ready())
             return std::nullopt;
-        const auto* frame = dynamic_cast<const detail::CudaFrame*>(view.frame.get());
+        if (view.frame->backend_token() != detail::CudaFrame::type_token())
+            return std::nullopt;
+        const auto* frame = static_cast<const detail::CudaFrame*>(view.frame.get());
         const int width = view.texture_width();
         const int height = view.texture_height();
-        if (!frame || width < 2 || height < 2 || !frame->context() ||
-            cuda->cu->cuCtxPushCurrent(frame->context()) != CUDA_SUCCESS)
+        if (width < 2 || height < 2 || !frame->context())
             return std::nullopt;
-        const auto index = cuda_pair(*frame, width, height);
-        CUcontext popped = nullptr;
-        cuda->cu->cuCtxPopCurrent(&popped);
+        std::optional<size_t> index;
+        {
+            detail::CudaContextScope scope(*cuda->cu, frame->context());
+            if (!scope.pushed())
+                return std::nullopt;
+            index = cuda_pair(*frame, width, height);
+        }
         if (!index)
             return std::nullopt;
         return begin(*index, view.frame);
@@ -796,6 +807,12 @@ namespace hwvideo {
 #else
 
 namespace hwvideo {
+#if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
+    namespace detail {
+        void append_dma_buf_plane(std::vector<int32_t>&, size_t, int, uint32_t, uint32_t, uint64_t) {}
+        std::vector<int32_t> dma_buf_image_attributes(const AVDRMFrameDescriptor&, int, int, int) { return {}; }
+    } // namespace detail
+#endif
     struct GpuFrameReader::Impl {};
     GpuFrameReader::GpuFrameReader(std::shared_ptr<Impl> impl)
         : impl_(std::move(impl)) {}

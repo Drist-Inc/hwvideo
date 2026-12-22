@@ -1,3 +1,4 @@
+#include "hwvideo/decoder.hpp"
 #include "hwvideo/resilient_encoder.hpp"
 #include "test_check.hpp"
 
@@ -373,6 +374,183 @@ int main() {
         done = true;
         rater.join();
         HWVIDEO_CHECK(count.load() == 40);
+    }
+
+    // 7. ResilientDecoder unified fallback, HardwareHealth sharing, timeout safety, re-entrant callback
+    {
+        struct MockDecoder final : public VideoDecoder {
+            bool fail_configure = false;
+            bool fail_device_lost = false;
+            bool hang_decode = false;
+            std::atomic<bool> release_hang{false};
+            std::mutex hang_mutex;
+            std::condition_variable hang_cv;
+            bool hang_done = false;
+            DecodedCallback cb;
+            std::optional<DecoderFault> fault;
+
+            bool configure() override {
+                if (fail_configure) {
+                    fault = fail_device_lost ? DecoderFault::device("gpu lost in configure")
+                                             : DecoderFault::config("bad decode profile");
+                    return false;
+                }
+                return true;
+            }
+            void set_callback(DecodedCallback callback) override { cb = std::move(callback); }
+            DecodeStatus decode(const EncodedInput& input) override {
+                if (hang_decode) {
+                    std::unique_lock lk(hang_mutex);
+                    hang_cv.wait(lk, [&] { return release_hang.load(); });
+                    hang_done = true;
+                    hang_cv.notify_all();
+                    return DecodeStatus::Ok;
+                }
+                if (fail_device_lost) {
+                    fault = DecoderFault::device("gpu lost during decode");
+                    return DecodeStatus::FallbackSoftware;
+                }
+                if (cb) {
+                    GpuVideoFrameView view{};
+                    view.width = 16;
+                    view.height = 16;
+                    view.timestamp = input.timestamp;
+                    cb(view, 1);
+                }
+                return DecodeStatus::Ok;
+            }
+            void release() override {}
+            const char* name() const override { return "MockDecoder"; }
+            std::optional<DecoderFault> last_fault() const override { return fault; }
+        };
+
+        // Null factory fails cleanly without crashing
+        {
+            ResilientDecoder dec([]() -> std::unique_ptr<VideoDecoder> { return nullptr; });
+            HWVIDEO_CHECK(dec.failed());
+            HWVIDEO_CHECK(!dec.configure().has_value());
+            const std::array<uint8_t, 4> pkt{0, 0, 0, 1};
+            HWVIDEO_CHECK(dec.decode({.data = pkt, .timestamp = 1}) == DecodeStatus::Uninitialized);
+        }
+
+        // Config fault does NOT poison shared HardwareHealth; device_lost DOES
+        {
+            auto health = std::make_shared<HardwareHealth>();
+            ResilientDecoder bad_cfg(
+                [] {
+                    auto d = std::make_unique<MockDecoder>();
+                    d->fail_configure = true;
+                    return d;
+                },
+                health);
+            auto cfg_res = bad_cfg.configure();
+            HWVIDEO_CHECK(!cfg_res.has_value());
+            HWVIDEO_CHECK(cfg_res.error().kind == FaultKind::Config);
+            HWVIDEO_CHECK(!health->broken());
+
+            ResilientDecoder dev_lost(
+                [] {
+                    auto d = std::make_unique<MockDecoder>();
+                    d->fail_device_lost = true;
+                    return d;
+                },
+                health);
+            HWVIDEO_CHECK(dev_lost.configure().has_value());
+            dev_lost.set_callback([](const GpuVideoFrameView&, int32_t) {});
+            const std::array<uint8_t, 4> pkt{0, 0, 0, 1};
+            HWVIDEO_CHECK(dev_lost.decode({.data = pkt, .timestamp = 7}) == DecodeStatus::FallbackSoftware);
+            HWVIDEO_CHECK(dev_lost.failed());
+            HWVIDEO_CHECK(health->broken());
+            HWVIDEO_CHECK(health->device_lost());
+        }
+
+        // Re-entrant release() inside DecodedCallback does not deadlock and cancels remaining batch frames
+        {
+            struct MultiFrameDecoder final : public VideoDecoder {
+                DecodedCallback cb;
+                bool configure() override { return true; }
+                void set_callback(DecodedCallback callback) override { cb = std::move(callback); }
+                DecodeStatus decode(const EncodedInput& input) override {
+                    if (cb) {
+                        GpuVideoFrameView v{};
+                        v.width = 16;
+                        v.height = 16;
+                        v.timestamp = input.timestamp;
+                        cb(v, 1);
+                        v.timestamp = input.timestamp + 1;
+                        cb(v, 1);
+                    }
+                    return DecodeStatus::Ok;
+                }
+                void release() override {}
+                const char* name() const override { return "MultiFrameDecoder"; }
+            };
+            ResilientDecoder dec([] { return std::make_unique<MultiFrameDecoder>(); });
+            HWVIDEO_CHECK(dec.configure().has_value());
+            int delivered_count = 0;
+            uint32_t seen_ts = 0;
+            dec.set_callback([&](const GpuVideoFrameView& frame, int32_t) {
+                ++delivered_count;
+                seen_ts = frame.timestamp;
+                dec.release();
+            });
+            const std::array<uint8_t, 4> pkt{0, 0, 0, 1};
+            HWVIDEO_CHECK(dec.decode({.data = pkt, .timestamp = 42}) == DecodeStatus::Ok);
+            HWVIDEO_CHECK(delivered_count == 1);
+            HWVIDEO_CHECK(seen_ts == 42);
+        }
+
+        // Aggregate initialization backwards compatibility + Timeout propagation in shared HardwareHealth
+        {
+            const EncoderFault legacy_one{"legacy"};
+            const EncoderFault legacy_two{"lost", true};
+            HWVIDEO_CHECK(legacy_one.message == "legacy" && !legacy_one.is_device_lost());
+            HWVIDEO_CHECK(legacy_two.is_device_lost() && legacy_two.effective_kind() == FaultKind::DeviceLost);
+        }
+
+        // Timeout detaches hung worker safely even after caller destroys input buffer (ASan check)
+        {
+            MockDecoder* raw = nullptr;
+            auto health = std::make_shared<HardwareHealth>();
+            ResilientDecoder dec(
+                [&] {
+                    auto d = std::make_unique<MockDecoder>();
+                    d->hang_decode = true;
+                    if (!raw)
+                        raw = d.get();
+                    return d;
+                },
+                health);
+            HWVIDEO_CHECK(dec.configure({.init_deadline = std::chrono::milliseconds(500),
+                                         .frame_deadline = std::chrono::milliseconds(40)})
+                              .has_value());
+            dec.set_callback([](const GpuVideoFrameView&, int32_t) {});
+            {
+                auto heap_pkt = std::make_unique<std::vector<uint8_t>>(64, 0xAB);
+                HWVIDEO_CHECK(dec.decode({.data = *heap_pkt, .timestamp = 99}) == DecodeStatus::FallbackSoftware);
+                // Destroy caller buffer before releasing the hung worker
+            }
+            HWVIDEO_CHECK(dec.failed());
+            HWVIDEO_CHECK(dec.last_fault().has_value());
+            HWVIDEO_CHECK(dec.last_fault()->kind == FaultKind::Timeout);
+            HWVIDEO_CHECK(health->broken());
+            HWVIDEO_CHECK(health->last_fault_kind() == FaultKind::Timeout);
+            // Subsequent session on the same broken health preserves FaultKind::Timeout
+            ResilientDecoder second([] { return std::make_unique<MockDecoder>(); }, health);
+            auto second_cfg = second.configure();
+            HWVIDEO_CHECK(!second_cfg.has_value());
+            HWVIDEO_CHECK(second_cfg.error().kind == FaultKind::Timeout);
+            HWVIDEO_CHECK(raw != nullptr);
+            {
+                std::scoped_lock lk(raw->hang_mutex);
+                raw->release_hang = true;
+            }
+            raw->hang_cv.notify_all();
+            {
+                std::unique_lock lk(raw->hang_mutex);
+                raw->hang_cv.wait(lk, [&] { return raw->hang_done; });
+            }
+        }
     }
 
     std::cout << "test_resilient_encoder: PASS\n";

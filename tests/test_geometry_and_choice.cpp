@@ -1,6 +1,7 @@
 #include "hwvideo/adapter_choice.hpp"
 #include "hwvideo/encoder.hpp"
 #include "hwvideo/frame_geometry.hpp"
+#include "hwvideo/frame_reader.hpp"
 #include "hwvideo/readback_buffers.hpp"
 #include "hwvideo/types.hpp"
 #include "test_check.hpp"
@@ -234,6 +235,51 @@ int main() {
         });
     }
     for (auto& th : threads) th.join();
+
+    // 9. Unified helper invariants (FaultKind, FPS clamping, from_nv12, I420FrameView overload, PlaneTextures)
+    {
+        const auto cfg = HardwareFault::config("cfg");
+        const auto dev = HardwareFault::device("dev");
+        const auto to = HardwareFault::timeout("to");
+        HWVIDEO_CHECK(cfg.kind == FaultKind::Config && !cfg.device_lost);
+        HWVIDEO_CHECK(dev.kind == FaultKind::DeviceLost && dev.device_lost);
+        HWVIDEO_CHECK(to.kind == FaultKind::Timeout && !to.device_lost);
+
+        HWVIDEO_CHECK(even_dimension(-1) == 0);
+        HWVIDEO_CHECK(even_dimension(17) == 18);
+        HWVIDEO_CHECK(even_dimension(std::numeric_limits<int>::max()) == kMaxFrameDimension);
+        HWVIDEO_CHECK(clamp_encoder_fps(std::numeric_limits<double>::quiet_NaN()) == kMinEncoderFps);
+        HWVIDEO_CHECK(clamp_encoder_fps(0.1) == kMinEncoderFps);
+        HWVIDEO_CHECK(clamp_encoder_fps(9999.0) == kMaxEncoderFps);
+        HWVIDEO_CHECK(fps_to_millihz(29.97) == 29970);
+
+        GpuVideoFrameView gpu_view{};
+        gpu_view.width = 16;
+        gpu_view.height = 12;
+        gpu_view.encoded_width = 16;
+        gpu_view.encoded_height = 12;
+        gpu_view.timestamp = 12345;
+        gpu_view.timestamp_us = 67890;
+        gpu_view.color = VideoColor::Bt2020Full;
+        const auto decoded =
+            DecodedVideoFrameView::from_nv12(gpu_view, dummy.data(), dummy.data() + 16, 16, 16, 16, 12, nullptr);
+        HWVIDEO_CHECK(decoded.format == DecodedVideoFormat::Nv12);
+        HWVIDEO_CHECK(decoded.timestamp == 12345 && decoded.timestamp_us == 67890);
+        HWVIDEO_CHECK(decoded.color == VideoColor::Bt2020Full);
+        HWVIDEO_CHECK(decoded.chroma_width() == 8 && decoded.chroma_height() == 6);
+
+        const PlaneTextures pt{111, 222};
+        HWVIDEO_CHECK(pt[0] == 111 && pt[1] == 222 && pt[2] == 0);
+
+        std::array<uint8_t, 16> y_in{};
+        std::array<uint8_t, 4> u_in{1, 2, 3, 4};
+        std::array<uint8_t, 4> v_in{5, 6, 7, 8};
+        std::array<uint8_t, 16> y_out{};
+        std::array<uint8_t, 8> uv_out{};
+        I420FrameView i420{y_in.data(), u_in.data(), v_in.data(), 4, 2, 2, 4, 4, nullptr};
+        HWVIDEO_CHECK(i420_to_nv12(i420, y_out.data(), 4, uv_out.data(), 4));
+        HWVIDEO_CHECK(uv_out[0] == 1 && uv_out[1] == 5 && uv_out[6] == 4 && uv_out[7] == 8);
+    }
 
     std::cout << "test_geometry_and_choice: PASS\n";
     return 0;

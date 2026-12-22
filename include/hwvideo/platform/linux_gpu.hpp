@@ -2,12 +2,17 @@
 
 #include "hwvideo/decoder.hpp"
 #include "hwvideo/ffmpeg_api.hpp"
+#include "hwvideo/frame_reader.hpp"
 #include "hwvideo/readback_buffers.hpp"
 #include "hwvideo/types.hpp"
 
 #if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
+#ifndef FFNV_LOG_FUNC
 #define FFNV_LOG_FUNC(logctx, msg, ...) static_cast<void>(logctx)
+#endif
+#ifndef FFNV_DEBUG_LOG_FUNC
 #define FFNV_DEBUG_LOG_FUNC(logctx, msg, ...) static_cast<void>(logctx)
+#endif
 #include <ffnvcodec/dynlink_loader.h>
 #endif
 
@@ -77,11 +82,14 @@ namespace hwvideo::detail {
                   std::shared_ptr<const void> owner,
                   const ReadbackBuffers& readback);
 
+        [[nodiscard]] const void* backend_token() const noexcept override;
         [[nodiscard]] std::optional<DecodedVideoFrameView> read_back(const GpuVideoFrameView& view) const override;
         [[nodiscard]] CUcontext context() const;
         [[nodiscard]] const std::array<CudaPlane, 2>& planes() const;
 
     private:
+        friend struct ::hwvideo::GpuFrameReader::Impl;
+        [[nodiscard]] static const void* type_token() noexcept;
         const std::shared_ptr<const CudaDriver> driver_;
         const CUcontext context_;
         const std::array<CudaPlane, 2> planes_;
@@ -98,11 +106,14 @@ namespace hwvideo::detail {
         VaapiFrame(std::shared_ptr<const FfmpegApi> api, AVFrame* source, AVFrame* drm);
         ~VaapiFrame() override;
 
+        [[nodiscard]] const void* backend_token() const noexcept override;
         [[nodiscard]] std::optional<DecodedVideoFrameView> read_back(const GpuVideoFrameView& view) const override;
         [[nodiscard]] const AVDRMFrameDescriptor* descriptor() const;
         [[nodiscard]] const DmaBufIdentity& identity() const;
 
     private:
+        friend struct ::hwvideo::GpuFrameReader::Impl;
+        [[nodiscard]] static const void* type_token() noexcept;
         const std::shared_ptr<const FfmpegApi> api_;
         AVFrame* source_;
         AVFrame* drm_;

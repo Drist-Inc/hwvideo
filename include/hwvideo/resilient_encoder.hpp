@@ -1,47 +1,16 @@
 #pragma once
 
 #include "hwvideo/encoder.hpp"
+#include "hwvideo/health.hpp"
 
-#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <expected>
 #include <functional>
 #include <memory>
-#include <mutex>
-#include <optional>
 #include <string>
 
 namespace hwvideo {
-
-    class HardwareHealth final : public std::enable_shared_from_this<HardwareHealth> {
-    public:
-        struct Resources {
-            size_t active_backends = 0;
-            size_t outstanding_operations = 0;
-            size_t pending_cleanup = 0;
-        };
-
-        void mark_broken(std::string reason, bool device_lost = false);
-        void reset();
-        [[nodiscard]] bool broken() const noexcept;
-        [[nodiscard]] bool device_lost() const noexcept;
-        [[nodiscard]] std::string last_error() const;
-        [[nodiscard]] Resources resources() const noexcept;
-
-        [[nodiscard]] std::shared_ptr<void> track_backend();
-        [[nodiscard]] std::shared_ptr<void> track_operation();
-        [[nodiscard]] std::shared_ptr<void> track_pending_cleanup();
-
-    private:
-        std::atomic<bool> broken_{false};
-        std::atomic<bool> device_lost_{false};
-        std::atomic<size_t> active_backends_{0};
-        std::atomic<size_t> outstanding_operations_{0};
-        std::atomic<size_t> pending_cleanup_{0};
-        mutable std::mutex error_mutex_;
-        std::string last_error_;
-    };
 
     struct ResilientEncoderConfig {
         VideoCodec codec = VideoCodec::H264;

@@ -1,11 +1,11 @@
-#include "codecs/windows/hardware_adapter.hpp"
+#include "hwvideo/platform/windows_mf.hpp"
 #include "hwvideo/log.hpp"
+#include "internal/dynamic_library.hpp"
 
 #include <mfapi.h>
 #include <mftransform.h>
 #include <objbase.h>
 
-#include <bit>
 #include <sstream>
 #include <utility>
 #include <vector>
@@ -28,8 +28,7 @@ namespace hwvideo::detail {
                                                     UINT32*);
 
         MftEnum2Fn resolve_mft_enum2() {
-            const HMODULE mfplat = GetModuleHandleW(L"mfplat.dll");
-            return mfplat ? std::bit_cast<MftEnum2Fn>(GetProcAddress(mfplat, "MFTEnum2")) : nullptr;
+            return internal::resolve_loaded_symbol<MftEnum2Fn>(L"mfplat.dll", "MFTEnum2");
         }
 
         struct MediaFoundationGuard {
@@ -39,17 +38,19 @@ namespace hwvideo::detail {
             }
             bool started = false;
         };
-
-        std::string friendly_name(IMFActivate* activate) {
-            wchar_t* name = nullptr;
-            UINT32 length = 0;
-            if (FAILED(activate->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &name, &length)))
-                return "hardware H.264 encoder";
-            auto text = wide_to_utf8(name);
-            CoTaskMemFree(name);
-            return text;
-        }
     } // namespace
+
+    std::string activate_friendly_name(IMFActivate* activate, std::string fallback) {
+        if (!activate)
+            return fallback;
+        wchar_t* name = nullptr;
+        UINT32 length = 0;
+        if (FAILED(activate->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &name, &length)) || !name)
+            return fallback;
+        auto text = wide_to_utf8(name);
+        CoTaskMemFree(name);
+        return text.empty() ? fallback : text;
+    }
 
     std::vector<ComPtr<IMFActivate>> hardware_h264_activates(const LUID& luid) {
         const auto mft_enum2 = resolve_mft_enum2();
@@ -123,7 +124,8 @@ namespace hwvideo::detail {
                 if (const auto activate = hardware_h264_activate(d3d->luid)) {
                     d3d->media_foundation_started = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
                     if (d3d->media_foundation_started)
-                        probed.push_back({d3d, HardwareBackend::MediaFoundation, {}, friendly_name(activate.Get())});
+                        probed.push_back(
+                            {d3d, HardwareBackend::MediaFoundation, {}, activate_friendly_name(activate.Get())});
                 }
             }
         }

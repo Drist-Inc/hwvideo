@@ -27,6 +27,11 @@ namespace hwvideo {
                 VtFrame(const VtFrame&) = delete;
                 VtFrame& operator=(const VtFrame&) = delete;
 
+                [[nodiscard]] static const void* type_token() noexcept {
+                    static constexpr uint8_t kToken = 0;
+                    return &kToken;
+                }
+                [[nodiscard]] const void* backend_token() const noexcept override { return type_token(); }
                 [[nodiscard]] CVPixelBufferRef buffer() const noexcept;
                 [[nodiscard]] std::optional<DecodedVideoFrameView>
                 read_back(const GpuVideoFrameView& view) const override;
@@ -93,21 +98,8 @@ namespace hwvideo {
                     u_stride = width;
                     locked = std::move(padded);
                 }
-                return DecodedVideoFrameView{
-                    .y = y,
-                    .u = u,
-                    .y_stride = y_stride,
-                    .u_stride = u_stride,
-                    .width = width,
-                    .height = height,
-                    .encoded_width = view.encoded_width,
-                    .encoded_height = view.encoded_height,
-                    .timestamp = view.timestamp,
-                    .timestamp_us = view.timestamp_us,
-                    .color = view.color,
-                    .format = DecodedVideoFormat::Nv12,
-                    .keep_alive = std::move(locked),
-                };
+                return DecodedVideoFrameView::from_nv12(
+                    view, y, u, y_stride, u_stride, width, height, std::move(locked));
             }
 
 #if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
@@ -181,6 +173,7 @@ namespace hwvideo {
 
         CVMetalTextureCacheRef const cache;
         const id<MTLCommandQueue> queue;
+        bool reported = false;
     };
 
     namespace {
@@ -287,12 +280,14 @@ namespace hwvideo {
     }
 
     std::unique_ptr<GpuFrameRead> GpuFrameReader::read(const GpuVideoFrameView& frame) {
-        if (!frame.frame || frame.frame->backend() != GpuFrameBackend::VideoToolbox)
+        if (!frame.frame || frame.frame->backend() != GpuFrameBackend::VideoToolbox ||
+            frame.frame->backend_token() != detail::VtFrame::type_token())
             return nullptr;
-        const auto* vt = dynamic_cast<const detail::VtFrame*>(frame.frame.get());
-        if (!vt)
-            return nullptr;
-        return read_buffer(impl_, *vt, frame);
+        const auto* vt = static_cast<const detail::VtFrame*>(frame.frame.get());
+        auto result = read_buffer(impl_, *vt, frame);
+        if (!result && !std::exchange(impl_->reported, true))
+            HWVIDEO_LOG_WARNING() << "Metal frame reader: CVMetalTexture import failed; frames are read back";
+        return result;
     }
 
 } // namespace hwvideo

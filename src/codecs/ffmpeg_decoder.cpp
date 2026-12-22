@@ -4,11 +4,13 @@
 #if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <limits>
 #include <map>
 #include <optional>
+#include <string>
 #include <utility>
 
 namespace hwvideo {
@@ -30,10 +32,16 @@ namespace hwvideo {
 
         VideoColor frame_colour(const AVFrame& frame) {
             const bool full = frame.color_range == AVCOL_RANGE_JPEG;
+            if (frame.colorspace == AVCOL_SPC_BT2020_NCL || frame.colorspace == AVCOL_SPC_BT2020_CL)
+                return full ? VideoColor::Bt2020Full : VideoColor::Bt2020Limited;
             const bool bt601 = frame.colorspace == AVCOL_SPC_BT470BG || frame.colorspace == AVCOL_SPC_SMPTE170M;
             if (bt601)
                 return full ? VideoColor::Bt601Full : VideoColor::Bt601Limited;
             return full ? VideoColor::Bt709Full : VideoColor::Bt709Limited;
+        }
+
+        bool is_ffmpeg_device_lost(int status) noexcept {
+            return status == AVERROR(EIO) || status == AVERROR(ENODEV) || status == AVERROR(ENXIO);
         }
 
         int64_t safe_ms_to_us(int64_t ms) noexcept {
@@ -55,6 +63,7 @@ namespace hwvideo {
             DecodeStatus decode(const EncodedInput& input) override;
             void release() override;
             const char* name() const override;
+            std::optional<DecoderFault> last_fault() const override;
 
         private:
             enum class State
@@ -91,6 +100,7 @@ namespace hwvideo {
             uint64_t generation_ = 0;
             int64_t next_pts_ = 0;
             std::map<int64_t, Metadata> pending_;
+            std::optional<DecoderFault> last_fault_;
         };
 
         FfmpegDecoder::FfmpegDecoder(std::shared_ptr<const FfmpegApi> api,
@@ -116,6 +126,7 @@ namespace hwvideo {
             ++generation_;
             const auto* codec = find_hardware_decoder(*api_, codec_, frames_->format());
             if (!codec) {
+                last_fault_ = DecoderFault::config("No FFmpeg hardware decoder available");
                 HWVIDEO_LOG_WARNING() << frames_->name() << " " << decoder_name(codec_)
                                       << ": no FFmpeg hardware decoder";
                 return false;
@@ -128,6 +139,9 @@ namespace hwvideo {
             if (context_)
                 context_->hw_device_ctx = api_->av_buffer_ref(device_);
             if (!context_ || !packet_ || !frame_ || !context_->hw_device_ctx) {
+                last_fault_ =
+                    device_ ? DecoderFault::config("FFmpeg decoder context allocation failed")
+                            : DecoderFault::device("Hardware decode device unavailable");
                 HWVIDEO_LOG_WARNING() << frames_->name() << " " << decoder_name(codec_) << ": device unavailable";
                 release();
                 return false;
@@ -141,10 +155,17 @@ namespace hwvideo {
                 context_->hwaccel_flags |= AV_HWACCEL_FLAG_ALLOW_PROFILE_MISMATCH;
             context_->extra_hw_frames = 0;
             if (const int opened = api_->avcodec_open2(context_, codec, nullptr); opened < 0) {
+                const auto open_fault = DecoderFault{
+                    std::string("avcodec_open2 failed (") + std::to_string(opened) + ")",
+                    is_ffmpeg_device_lost(opened),
+                    is_ffmpeg_device_lost(opened) ? FaultKind::DeviceLost : FaultKind::Config};
+                last_fault_ = open_fault;
                 HWVIDEO_LOG_WARNING() << frames_->name() << " " << decoder_name(codec_) << ": open failed: " << opened;
                 release();
+                last_fault_ = open_fault;
                 return false;
             }
+            last_fault_.reset();
             state_ = State::AwaitingKeyframe;
             return true;
         }
@@ -162,6 +183,8 @@ namespace hwvideo {
         }
 
         const char* FfmpegDecoder::name() const { return frames_->name(); }
+
+        std::optional<DecoderFault> FfmpegDecoder::last_fault() const { return last_fault_; }
 
         AVPixelFormat FfmpegDecoder::select_format(AVCodecContext* context, const AVPixelFormat* formats) {
             auto& decoder = *static_cast<FfmpegDecoder*>(context->opaque);
@@ -205,6 +228,9 @@ namespace hwvideo {
             if (state_ != State::Failed)
                 HWVIDEO_LOG_WARNING() << frames_->name() << " " << decoder_name(codec_) << " " << operation
                                       << " failed: " << status << "; using software decoding";
+            last_fault_ = is_ffmpeg_device_lost(status)
+                              ? DecoderFault::device(std::string(operation) + " failed (" + std::to_string(status) + ")")
+                              : DecoderFault::config(std::string(operation) + " failed (" + std::to_string(status) + ")");
             state_ = State::Failed;
             pending_.clear();
             if (frame_)
@@ -229,8 +255,14 @@ namespace hwvideo {
                 // FFmpeg 7.1 keeps AV1 hardware surfaces at the previous sequence size.
                 HWVIDEO_LOG_INFO() << frames_->name() << " av1 resolution changed: " << context_->width << "x"
                                    << context_->height << " -> " << input.encoded_width << "x" << input.encoded_height;
-                if (!open_codec())
-                    return fail("resolution change", AVERROR(EIO));
+                if (!open_codec()) {
+                    if (last_fault_) {
+                        state_ = State::Failed;
+                        pending_.clear();
+                        return DecodeStatus::FallbackSoftware;
+                    }
+                    return fail("resolution change", AVERROR(EINVAL));
+                }
             }
             state_ = State::Decoding;
             const auto decode_generation = generation_;

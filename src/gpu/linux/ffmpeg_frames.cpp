@@ -1,6 +1,7 @@
-#include "gpu/linux/ffmpeg_frames.hpp"
+#include "hwvideo/platform/linux_gpu.hpp"
 #include "hwvideo/adapter_choice.hpp"
 #include "hwvideo/log.hpp"
+#include "internal/dynamic_library.hpp"
 
 #if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG && defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
 extern "C" {
@@ -8,7 +9,6 @@ extern "C" {
 }
 #endif
 
-#include <dlfcn.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 
@@ -92,19 +92,15 @@ namespace hwvideo {
 
             std::optional<LibVa> load_libva() {
                 LibVa va;
-                va.library = std::shared_ptr<void>(dlopen("libva.so.2", RTLD_LAZY | RTLD_LOCAL), [](void* library) {
-                    if (library)
-                        dlclose(library);
-                });
+                va.library = internal::open_library("libva.so.2", internal::LibrarySearch::Default);
                 if (!va.library)
                     return std::nullopt;
-                va.max_profiles = reinterpret_cast<LibVa::MaxNumber>(dlsym(va.library.get(), "vaMaxNumProfiles"));
-                va.query_profiles =
-                    reinterpret_cast<LibVa::QueryProfiles>(dlsym(va.library.get(), "vaQueryConfigProfiles"));
-                va.max_entrypoints = reinterpret_cast<LibVa::MaxNumber>(dlsym(va.library.get(), "vaMaxNumEntrypoints"));
+                va.max_profiles = internal::resolve_symbol<LibVa::MaxNumber>(va.library, "vaMaxNumProfiles");
+                va.query_profiles = internal::resolve_symbol<LibVa::QueryProfiles>(va.library, "vaQueryConfigProfiles");
+                va.max_entrypoints = internal::resolve_symbol<LibVa::MaxNumber>(va.library, "vaMaxNumEntrypoints");
                 va.query_entrypoints =
-                    reinterpret_cast<LibVa::QueryEntrypoints>(dlsym(va.library.get(), "vaQueryConfigEntrypoints"));
-                va.vendor = reinterpret_cast<LibVa::VendorString>(dlsym(va.library.get(), "vaQueryVendorString"));
+                    internal::resolve_symbol<LibVa::QueryEntrypoints>(va.library, "vaQueryConfigEntrypoints");
+                va.vendor = internal::resolve_symbol<LibVa::VendorString>(va.library, "vaQueryVendorString");
                 if (!va.max_profiles || !va.query_profiles || !va.max_entrypoints || !va.query_entrypoints ||
                     !va.vendor)
                     return std::nullopt;
@@ -127,20 +123,6 @@ namespace hwvideo {
                         return true;
                 }
                 return false;
-            }
-
-            DecodedVideoFrameView nv12_frame(const GpuVideoFrameView& view) {
-                return {
-                    .width = view.texture_width(),
-                    .height = view.texture_height(),
-                    .encoded_width = view.encoded_width,
-                    .encoded_height = view.encoded_height,
-                    .timestamp = view.timestamp,
-                    .timestamp_us = view.timestamp_us,
-                    .color = view.color,
-                    .format = DecodedVideoFormat::Nv12,
-                    .keep_alive = nullptr,
-                };
             }
 
             DecodeSupport vaapi_decode_support(const FfmpegApi& api, int64_t node) {
@@ -264,13 +246,14 @@ namespace hwvideo {
                     return {};
                 }
                 DecodeSupport support;
-                if (driver->cu->cuCtxPushCurrent(context) == CUDA_SUCCESS) {
-                    support.av1 = find_hardware_decoder(api, VideoCodec::Av1, AV_PIX_FMT_CUDA) &&
-                                  nvdec_decodes(*driver, cudaVideoCodec_AV1);
-                    support.h264 = find_hardware_decoder(api, VideoCodec::H264, AV_PIX_FMT_CUDA) &&
-                                   nvdec_decodes(*driver, cudaVideoCodec_H264);
-                    CUcontext popped = nullptr;
-                    driver->cu->cuCtxPopCurrent(&popped);
+                {
+                    CudaContextScope scope(*driver->cu, context);
+                    if (scope.pushed()) {
+                        support.av1 = find_hardware_decoder(api, VideoCodec::Av1, AV_PIX_FMT_CUDA) &&
+                                      nvdec_decodes(*driver, cudaVideoCodec_AV1);
+                        support.h264 = find_hardware_decoder(api, VideoCodec::H264, AV_PIX_FMT_CUDA) &&
+                                       nvdec_decodes(*driver, cudaVideoCodec_H264);
+                    }
                 }
                 driver->cu->cuDevicePrimaryCtxRelease(device);
                 HWVIDEO_LOG_INFO() << "NVDEC decoding on CUDA device " << *ordinal << ": AV1=" << support.av1
@@ -375,6 +358,13 @@ namespace hwvideo {
             , owner_(std::move(owner))
             , readback_(readback) {}
 
+        const void* CudaFrame::type_token() noexcept {
+            static constexpr uint8_t kToken = 0;
+            return &kToken;
+        }
+
+        const void* CudaFrame::backend_token() const noexcept { return type_token(); }
+
         std::optional<DecodedVideoFrameView> CudaFrame::read_back(const GpuVideoFrameView& view) const {
             const int width = view.texture_width();
             const int height = view.texture_height();
@@ -402,22 +392,9 @@ namespace hwvideo {
                         return std::nullopt;
                 }
             }
-            auto result = DecodedVideoFrameView{
-                .y = pixels.get(),
-                .u = pixels.get() + luma,
-                .y_stride = width,
-                .u_stride = width,
-                .width = width,
-                .height = height,
-                .encoded_width = view.encoded_width,
-                .encoded_height = view.encoded_height,
-                .timestamp = view.timestamp,
-                .timestamp_us = view.timestamp_us,
-                .color = view.color,
-                .format = DecodedVideoFormat::Nv12,
-                .keep_alive = std::move(pixels),
-            };
-            return result;
+            const auto* base = pixels.get();
+            return DecodedVideoFrameView::from_nv12(
+                view, base, base + luma, width, width, width, height, std::move(pixels));
         }
 
         CUcontext CudaFrame::context() const { return context_; }
@@ -447,6 +424,13 @@ namespace hwvideo {
             api_->av_frame_free(&source_);
         }
 
+        const void* VaapiFrame::type_token() noexcept {
+            static constexpr uint8_t kToken = 0;
+            return &kToken;
+        }
+
+        const void* VaapiFrame::backend_token() const noexcept { return type_token(); }
+
         std::optional<DecodedVideoFrameView> VaapiFrame::read_back(const GpuVideoFrameView& view) const {
             const int width = view.texture_width();
             const int height = view.texture_height();
@@ -461,13 +445,8 @@ namespace hwvideo {
             frame->height = height;
             if (api_->av_frame_get_buffer(frame, 0) < 0 || api_->av_hwframe_transfer_data(frame, source_, 0) < 0)
                 return std::nullopt;
-            auto result = nv12_frame(view);
-            result.y = frame->data[0];
-            result.u = frame->data[1];
-            result.y_stride = frame->linesize[0];
-            result.u_stride = frame->linesize[1];
-            result.keep_alive = std::move(pixels);
-            return result;
+            return DecodedVideoFrameView::from_nv12(
+                view, frame->data[0], frame->data[1], frame->linesize[0], frame->linesize[1], width, height, std::move(pixels));
         }
 
         const AVDRMFrameDescriptor* VaapiFrame::descriptor() const {

@@ -1,8 +1,7 @@
-#include "gpu/windows/d3d11_shared_frames.hpp"
-#include "gpu/windows/d3d11_device.hpp"
 #include "hwvideo/decoder.hpp"
 #include "hwvideo/frame_reader.hpp"
 #include "hwvideo/log.hpp"
+#include "hwvideo/platform/windows_d3d11.hpp"
 #include "hwvideo/readback_buffers.hpp"
 
 #if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
@@ -37,8 +36,6 @@ namespace hwvideo {
             constexpr GUID kH264NoFilmGrain{0x1b81be68, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
             constexpr GUID kH264FilmGrain{0x1b81be69, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
             constexpr UINT kSharedMisc = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
-
-            int even(int value) { return (value + 1) & ~1; }
 
             uint64_t next_reader_id() {
                 static std::atomic<uint64_t> id{0};
@@ -158,6 +155,11 @@ namespace hwvideo {
                 D3d11Frame(const D3d11Frame&) = delete;
                 D3d11Frame& operator=(const D3d11Frame&) = delete;
 
+                [[nodiscard]] static const void* type_token() noexcept {
+                    static constexpr uint8_t kToken = 0;
+                    return &kToken;
+                }
+                [[nodiscard]] const void* backend_token() const noexcept override { return type_token(); }
                 [[nodiscard]] std::optional<DecodedVideoFrameView>
                 read_back(const GpuVideoFrameView& view) const override;
 
@@ -338,8 +340,8 @@ namespace hwvideo {
         }
 
         std::optional<D3d11SharedFrames::Target> D3d11SharedFrames::acquire(int width, int height) {
-            const int texture_width = even(width);
-            const int texture_height = even(height);
+            const int texture_width = even_dimension(width);
+            const int texture_height = even_dimension(height);
             size_t index = 0;
             std::vector<Mark> marks;
             std::vector<Opened<ID3D11Texture2D>> stale;
@@ -388,7 +390,7 @@ namespace hwvideo {
         D3d11SharedFrames::write(ID3D11Texture2D& source, UINT slice, int width, int height) {
             std::scoped_lock device(device_lock_);
             if (const auto target = acquire(width, height)) {
-                const D3D11_BOX box{0, 0, 0, static_cast<UINT>(even(width)), static_cast<UINT>(even(height)), 1};
+                const D3D11_BOX box{0, 0, 0, static_cast<UINT>(even_dimension(width)), static_cast<UINT>(even_dimension(height)), 1};
                 context_->CopySubresourceRegion(target->texture, 0, 0, 0, 0, &source, slice, &box);
                 return publish(*target);
             }
@@ -486,21 +488,9 @@ namespace hwvideo {
                             static_cast<const uint8_t*>(mapped.pData) + row * mapped.RowPitch,
                             stride);
             context_->Unmap(staging.Get(), 0);
-            return DecodedVideoFrameView{
-                .y = pixels.get(),
-                .u = pixels.get() + stride * desc.Height,
-                .y_stride = width,
-                .u_stride = width,
-                .width = width,
-                .height = height,
-                .encoded_width = view.encoded_width,
-                .encoded_height = view.encoded_height,
-                .timestamp = view.timestamp,
-                .timestamp_us = view.timestamp_us,
-                .color = view.color,
-                .format = DecodedVideoFormat::Nv12,
-                .keep_alive = std::move(pixels),
-            };
+            const auto* base = pixels.get();
+            return DecodedVideoFrameView::from_nv12(
+                view, base, base + stride * desc.Height, width, width, width, height, std::move(pixels));
         }
 
 #if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
@@ -612,6 +602,7 @@ namespace hwvideo {
         std::shared_ptr<detail::ReaderFence> shared;
         int64_t luid = 0;
         uint64_t value = 0;
+        bool reported = false;
     };
 
     namespace {
@@ -660,14 +651,21 @@ namespace hwvideo {
     }
 
     std::unique_ptr<GpuFrameRead> GpuFrameReader::read(const GpuVideoFrameView& frame) {
-        if (!frame.frame || frame.frame->backend() != GpuFrameBackend::D3d11)
+        if (!frame.frame || frame.frame->backend() != GpuFrameBackend::D3d11 ||
+            frame.frame->backend_token() != detail::D3d11Frame::type_token())
             return nullptr;
-        auto decoded = std::dynamic_pointer_cast<const detail::D3d11Frame>(frame.frame);
-        if (!decoded || decoded->frames->luid() != impl_->luid)
+        auto decoded = std::static_pointer_cast<const detail::D3d11Frame>(frame.frame);
+        if (decoded->frames->luid() != impl_->luid) {
+            if (!std::exchange(impl_->reported, true))
+                HWVIDEO_LOG_WARNING() << "D3D11 frame reader: adapter LUID mismatch; frames are read back";
             return nullptr;
+        }
         const auto opened = decoded->frames->open(*decoded, *impl_->device.Get(), *impl_->device5.Get(), impl_->shared);
-        if (!opened)
+        if (!opened) {
+            if (!std::exchange(impl_->reported, true))
+                HWVIDEO_LOG_WARNING() << "D3D11 frame reader: shared resource import failed; frames are read back";
             return nullptr;
+        }
         impl_->context->Wait(opened->fence, decoded->value);
         return std::make_unique<D3d11Read>(impl_, std::move(decoded), opened->texture);
     }

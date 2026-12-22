@@ -9,6 +9,7 @@
 #include "hwvideo/ffmpeg_api.hpp"
 #include "hwvideo/frame_geometry.hpp"
 #include "hwvideo/frame_reader.hpp"
+#include "hwvideo/health.hpp"
 #include "hwvideo/log.hpp"
 #include "hwvideo/nvenc_api.hpp"
 #include "hwvideo/readback_buffers.hpp"
