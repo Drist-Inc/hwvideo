@@ -62,6 +62,31 @@ namespace {
         check(create_nvenc_host_encoder(api, 0), VideoCodec::H264, false, 1);
         check(create_nvenc_backend(api, 0), VideoCodec::Av1, true, 1);
         check(create_nvenc_backend(api, 0), VideoCodec::Av1, false, 1);
+
+        // Reject the optional layout and verify a single retry with driver defaults.
+        static int engines;
+        api->functions.nvEncGetEncodePresetConfigEx =
+            [](void*, GUID, GUID, NV_ENC_TUNING_INFO, NV_ENC_PRESET_CONFIG*) { return NV_ENC_SUCCESS; };
+        api->functions.nvEncGetEncodeCaps = [](void*, GUID, NV_ENC_CAPS_PARAM* caps, int* value) {
+            *value = caps->capsToQuery == NV_ENC_CAPS_NUM_ENCODER_ENGINES ? engines : 0;
+            return NV_ENC_SUCCESS;
+        };
+        api->functions.nvEncInitializeEncoder = [](void*, NV_ENC_INITIALIZE_PARAMS* params) {
+            const auto& av1 = params->encodeConfig->encodeCodecConfig.av1Config;
+            if (++attempts == 1) {
+                HWVIDEO_CHECK(av1.numTileColumns == 4 && av1.numTileRows == 2);
+                HWVIDEO_CHECK((params->splitEncodeMode == NV_ENC_SPLIT_TWO_FORCED_MODE) == (engines >= 2));
+                return NV_ENC_ERR_UNSUPPORTED_PARAM;
+            }
+            HWVIDEO_CHECK(!av1.numTileColumns && !av1.numTileRows && !params->splitEncodeMode);
+            return NV_ENC_ERR_GENERIC;
+        };
+        for (engines = 1; engines <= 2; ++engines) {
+            attempts = 0;
+            auto host = create_nvenc_host_encoder(api, 0);
+            HWVIDEO_CHECK(!host->open({VideoCodec::Av1, false, 2560, 1440, 20'000'000, 144.0, {}, false}));
+            HWVIDEO_CHECK(attempts == 2);
+        }
     }
 
     void test_cuda_readback() {

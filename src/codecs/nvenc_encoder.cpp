@@ -286,7 +286,8 @@ namespace hwvideo {
             };
             // Only the synchronous Linux writer opts into P1. Native WebRTC sessions retain P3.
             auto status = NV_ENC_ERR_UNSUPPORTED_PARAM;
-            if (host_writer_ && !native_ && codec_ == VideoCodec::Av1)
+            const bool host_av1 = host_writer_ && !native_ && codec_ == VideoCodec::Av1;
+            if (host_av1)
                 status = select_preset(NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY);
             if (unsupported(status))
                 status = select_preset(NV_ENC_PRESET_P3_GUID, NV_ENC_TUNING_INFO_LOW_LATENCY);
@@ -306,16 +307,16 @@ namespace hwvideo {
             rc.zeroReorderDelay = 1;
             rc.disableIadapt = 1;
             rc.disableBadapt = 1;
-            bool multiple_refs = false;
-            if (f.nvEncGetEncodeCaps) {
+            const auto capability = [&](NV_ENC_CAPS query) {
+                if (!f.nvEncGetEncodeCaps)
+                    return 0;
                 NV_ENC_CAPS_PARAM caps{};
                 caps.version = NV_ENC_CAPS_PARAM_VER;
-                caps.capsToQuery = NV_ENC_CAPS_SUPPORT_MULTIPLE_REF_FRAMES;
-                int supported = 0;
-                multiple_refs =
-                    f.nvEncGetEncodeCaps(session_.handle(), guid, &caps, &supported) == NV_ENC_SUCCESS && supported > 0;
-            }
-            configure_codec(config_, open_params, multiple_refs);
+                caps.capsToQuery = query;
+                int value = 0;
+                return f.nvEncGetEncodeCaps(session_.handle(), guid, &caps, &value) == NV_ENC_SUCCESS ? value : 0;
+            };
+            configure_codec(config_, open_params, capability(NV_ENC_CAPS_SUPPORT_MULTIPLE_REF_FRAMES) > 0);
             params_ = {};
             params_.version = NV_ENC_INITIALIZE_PARAMS_VER;
             params_.encodeGUID = guid;
@@ -327,7 +328,22 @@ namespace hwvideo {
             params_.enablePTD = 1;
             params_.encodeConfig = &config_;
             set_rate_config(open_params.bitrate, open_params.fps);
+            const bool tiled = host_av1 && open_params.width >= 1920 && open_params.height >= 1080;
+            if (tiled) {
+                // Independent tiles let software receivers decode in parallel while the GPU wakes.
+                auto& av1 = config_.encodeCodecConfig.av1Config;
+                av1.numTileColumns = 4;
+                av1.numTileRows = 2;
+                if (capability(NV_ENC_CAPS_NUM_ENCODER_ENGINES) >= 2)
+                    params_.splitEncodeMode = NV_ENC_SPLIT_TWO_FORCED_MODE;
+            }
             status = f.nvEncInitializeEncoder(session_.handle(), &params_);
+            if (tiled && unsupported(status)) {
+                params_.splitEncodeMode = NV_ENC_SPLIT_AUTO_MODE;
+                config_.encodeCodecConfig.av1Config.numTileColumns = 0;
+                config_.encodeCodecConfig.av1Config.numTileRows = 0;
+                status = f.nvEncInitializeEncoder(session_.handle(), &params_);
+            }
             if (status != NV_ENC_SUCCESS)
                 return std::unexpected(driver_error("nvEncInitializeEncoder", status));
             for (auto& buffer : buffers_) {

@@ -94,7 +94,10 @@ the source, Y and UV pointers, their byte pitch, width and height. Fill
 rows. The pointers expire when the writer returns. Return false to cancel
 the frame. The host writer requests the P1 ultra-low-latency preset for AV1.
 If the driver rejects this preset, the encoder retries its regular P3 and P4
-choices. Existing I420 and CUDA factories keep their preset order.
+choices. At 1920×1080 and above, the AV1 writer requests a 4×2 tile grid
+for parallel decoding and uses two encoder engines when available. It
+retries with the default layout if the driver rejects these settings.
+Existing I420 and CUDA factories keep their preset order and frame layout.
 
 ## NVDEC on hybrid Linux systems
 
