@@ -378,16 +378,29 @@ int main() {
 
     // 7. ResilientDecoder unified fallback, HardwareHealth sharing, timeout safety, re-entrant callback
     {
+        struct HangGate {
+            std::mutex mutex;
+            std::condition_variable cv;
+            bool release = false;
+            bool destroyed = false;
+        };
+
         struct MockDecoder final : public VideoDecoder {
             bool fail_configure = false;
             bool fail_device_lost = false;
-            bool hang_decode = false;
-            std::atomic<bool> release_hang{false};
-            std::mutex hang_mutex;
-            std::condition_variable hang_cv;
-            bool hang_done = false;
+            std::shared_ptr<HangGate> hang_gate;
             DecodedCallback cb;
             std::optional<DecoderFault> fault;
+
+            ~MockDecoder() override {
+                if (hang_gate) {
+                    {
+                        std::scoped_lock lk(hang_gate->mutex);
+                        hang_gate->destroyed = true;
+                    }
+                    hang_gate->cv.notify_all();
+                }
+            }
 
             bool configure() override {
                 if (fail_configure) {
@@ -399,11 +412,9 @@ int main() {
             }
             void set_callback(DecodedCallback callback) override { cb = std::move(callback); }
             DecodeStatus decode(const EncodedInput& input) override {
-                if (hang_decode) {
-                    std::unique_lock lk(hang_mutex);
-                    hang_cv.wait(lk, [&] { return release_hang.load(); });
-                    hang_done = true;
-                    hang_cv.notify_all();
+                if (hang_gate) {
+                    std::unique_lock lk(hang_gate->mutex);
+                    hang_gate->cv.wait(lk, [&] { return hang_gate->release; });
                     return DecodeStatus::Ok;
                 }
                 if (fail_device_lost) {
@@ -508,16 +519,18 @@ int main() {
             HWVIDEO_CHECK(legacy_two.is_device_lost() && legacy_two.effective_kind() == FaultKind::DeviceLost);
         }
 
-        // Timeout detaches hung worker safely even after caller destroys input buffer (ASan check)
+        // Timeout detaches hung worker safely even after caller destroys input buffer (ASan/TSan check)
         {
-            MockDecoder* raw = nullptr;
+            auto gate = std::make_shared<HangGate>();
+            bool armed = false;
             auto health = std::make_shared<HardwareHealth>();
             ResilientDecoder dec(
                 [&] {
                     auto d = std::make_unique<MockDecoder>();
-                    d->hang_decode = true;
-                    if (!raw)
-                        raw = d.get();
+                    if (!armed) {
+                        d->hang_gate = gate;
+                        armed = true;
+                    }
                     return d;
                 },
                 health);
@@ -540,15 +553,14 @@ int main() {
             auto second_cfg = second.configure();
             HWVIDEO_CHECK(!second_cfg.has_value());
             HWVIDEO_CHECK(second_cfg.error().kind == FaultKind::Timeout);
-            HWVIDEO_CHECK(raw != nullptr);
             {
-                std::scoped_lock lk(raw->hang_mutex);
-                raw->release_hang = true;
+                std::scoped_lock lk(gate->mutex);
+                gate->release = true;
             }
-            raw->hang_cv.notify_all();
+            gate->cv.notify_all();
             {
-                std::unique_lock lk(raw->hang_mutex);
-                raw->hang_cv.wait(lk, [&] { return raw->hang_done; });
+                std::unique_lock lk(gate->mutex);
+                gate->cv.wait(lk, [&] { return gate->destroyed; });
             }
         }
     }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(hwvideo VERSION 0.3.2 LANGUAGES CXX)
+project(hwvideo VERSION 0.3.3 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -98,6 +98,7 @@ if(HWVIDEO_ENABLE_FFMPEG AND NOT ANDROID)
             NAMES libavcodec/avcodec.h
             PATHS "${HWVIDEO_FFMPEG_HEADERS_DIR}"
             NO_DEFAULT_PATH
+            NO_CMAKE_FIND_ROOT_PATH
         )
     else()
         find_path(HWVIDEO_DETECTED_FFMPEG_INC
@@ -122,6 +123,7 @@ if(HWVIDEO_ENABLE_NVENC AND NOT ANDROID AND NOT APPLE)
             NAMES ffnvcodec/nvEncodeAPI.h
             PATHS "${HWVIDEO_NV_CODEC_HEADERS_DIR}"
             NO_DEFAULT_PATH
+            NO_CMAKE_FIND_ROOT_PATH
         )
     else()
         find_path(HWVIDEO_DETECTED_NVENC_INC
