@@ -31,6 +31,11 @@ int main() {
     HWVIDEO_CHECK((fit_nv12_within(100, 100, 1, 100) == FrameSize{0, 0}));
     const auto nv12_small = fit_nv12_within(3, 3, 2, 2);
     HWVIDEO_CHECK((nv12_small == FrameSize{2, 2}));
+    HWVIDEO_CHECK((fit_nv12_within(1365, 767, 0, 0) == FrameSize{1364, 766}));
+    HWVIDEO_CHECK((fit_nv12_within(1, 1, 0, 0) == FrameSize{2, 2}));
+    HWVIDEO_CHECK((fit_nv12_within(0, 100, 0, 0) == FrameSize{0, 0}));
+    HWVIDEO_CHECK(kCaptureTextureSlots >= 9);
+    HWVIDEO_CHECK(kGpuReadTextures >= 32);
 
     // 2. GpuVideoFrameView::texture_width/height overflow & edge safety
     GpuVideoFrameView edge_view{};

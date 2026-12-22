@@ -12,9 +12,9 @@
 
 namespace hwvideo {
 
-    constexpr size_t kCaptureTextureSlots = 8;
+    constexpr size_t kCaptureTextureSlots = 16;
     constexpr size_t kEncoderTextureRing = 4;
-    constexpr size_t kGpuReadTextures = 8;
+    constexpr size_t kGpuReadTextures = 32;
     constexpr int kH264DecodeSurfaceMargin = 4;
 
     // Defensive upper bounds against malformed bitstreams or integer overflows.

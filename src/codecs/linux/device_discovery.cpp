@@ -9,8 +9,6 @@ namespace hwvideo {
             if (load) {
                 if (auto api = load()) {
                     for (const auto& device : find_nvenc_devices(*api)) {
-                        if (!h264 && !device.av1.supported)
-                            continue;
                         result.push_back({"nvenc:" + std::to_string(device.ordinal),
                                           nvenc_device_name(*api, device.ordinal) + nvenc_label(device),
                                           true,

@@ -24,8 +24,6 @@ namespace hwvideo {
             for (const auto& adapter : enumerate_hardware_adapters(api ? *api : nullptr)) {
                 const auto& id = adapter.d3d->id;
                 if (adapter.backend == HardwareBackend::Nvenc) {
-                    if (!h264 && !adapter.nvenc.av1.supported)
-                        continue;
                     result.push_back({"nvenc:" + id, adapter.d3d->name + nvenc_label(adapter.nvenc), true, {}});
                 } else if (h264) {
                     const auto usable = probe_hardware_h264(adapter.d3d->luid);

@@ -28,6 +28,10 @@ namespace hwvideo {
     }
 
     FrameSize fit_nv12_within(int width, int height, int max_width, int max_height) {
+        if (width <= 0 || height <= 0)
+            return {};
+        if (max_width == 0 && max_height == 0)
+            return {round_even_down(width, 2), round_even_down(height, 2)};
         const auto fitted = fit_within(width, height, max_width, max_height);
         if (fitted.width <= 0 || fitted.height <= 0 || max_width < 2 || max_height < 2)
             return {};
