@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 
 using namespace hwvideo;
 
@@ -145,7 +146,7 @@ namespace {
             --active;
             return CUDA_SUCCESS;
         };
-        cu.cuMemHostAlloc = [](void** ptr, size_t bytes, unsigned int flags) {
+        driver->mem_host_alloc = [](void** ptr, size_t bytes, unsigned int flags) {
             HWVIDEO_CHECK(active && bytes && flags == 0);
             ++attempts;
             if (fail_alloc)
@@ -153,7 +154,7 @@ namespace {
             *ptr = new uint8_t[bytes];
             return CUDA_SUCCESS;
         };
-        cu.cuMemFreeHost = [](void* ptr) {
+        driver->mem_free_host = [](void* ptr) {
             HWVIDEO_CHECK(active && !queued);
             ++frees;
             delete[] static_cast<uint8_t*>(ptr);
@@ -164,7 +165,7 @@ namespace {
             HWVIDEO_CHECK(active && queued < 2 && copy->srcMemoryType == CU_MEMORYTYPE_DEVICE &&
                           copy->dstMemoryType == CU_MEMORYTYPE_HOST);
             if (++copies == fail_at)
-                return CUDA_ERROR_INVALID_VALUE;
+                return CUDA_ERROR_UNKNOWN;
             pending[queued++] = *copy;
             return CUDA_SUCCESS;
         };
@@ -182,6 +183,9 @@ namespace {
         HWVIDEO_CHECK(!NvdecHostReader{}.read_nv12(view, &seen, consume) && !active && !attempts);
         primary = context;
 #if defined(__cpp_rtti)
+        const auto free_host = std::exchange(driver->mem_free_host, nullptr);
+        HWVIDEO_CHECK(!NvdecHostReader{}.read_nv12(view, &seen, consume) && !active && !attempts);
+        driver->mem_free_host = free_host;
         reader = {};
         fail_alloc = true;
         HWVIDEO_CHECK(!reader.read_nv12(view, &seen, consume));

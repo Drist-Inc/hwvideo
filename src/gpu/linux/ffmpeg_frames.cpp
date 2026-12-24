@@ -324,6 +324,11 @@ namespace hwvideo {
             if (cuda_load_functions(&driver->cu, nullptr) < 0 || cuvid_load_functions(&driver->cuvid, nullptr) < 0 ||
                 driver->cu->cuInit(0) != CUDA_SUCCESS)
                 return nullptr;
+            // nv-codec-headers 12.2 omits these optional functions from CudaFunctions.
+            driver->mem_host_alloc =
+                reinterpret_cast<decltype(driver->mem_host_alloc)>(FFNV_SYM_FUNC(driver->cu->lib, "cuMemHostAlloc"));
+            driver->mem_free_host =
+                reinterpret_cast<decltype(driver->mem_free_host)>(FFNV_SYM_FUNC(driver->cu->lib, "cuMemFreeHost"));
             cached = driver;
             return driver;
         }
@@ -604,15 +609,16 @@ namespace hwvideo {
         Staging(std::shared_ptr<const detail::CudaDriver> api, CUcontext ctx, int w)
             : driver(std::move(api)), context(ctx), width(w) {
             const auto& cu = *driver->cu;
-            if (!cu.cuMemHostAlloc || !cu.cuMemFreeHost || !cu.cuCtxGetDevice || !cu.cuDevicePrimaryCtxRetain ||
-                !cu.cuDevicePrimaryCtxRelease || !cu.cuMemcpy2DAsync || !cu.cuStreamSynchronize)
+            if (!driver->mem_host_alloc || !driver->mem_free_host || !cu.cuCtxGetDevice ||
+                !cu.cuDevicePrimaryCtxRetain || !cu.cuDevicePrimaryCtxRelease || !cu.cuMemcpy2DAsync ||
+                !cu.cuStreamSynchronize)
                 return;
             CUcontext primary = nullptr;
             if (cu.cuCtxGetDevice(&device) != CUDA_SUCCESS || cu.cuDevicePrimaryCtxRetain(&primary, device) != CUDA_SUCCESS)
                 return;
             // Keep the allocation valid across frame releases, decoder resets and thread changes.
             const auto bytes = static_cast<size_t>(width) * kRows * 3;
-            if (primary != context || cu.cuMemHostAlloc(&data, bytes, 0) != CUDA_SUCCESS || !data) {
+            if (primary != context || driver->mem_host_alloc(&data, bytes, 0) != CUDA_SUCCESS || !data) {
                 data = nullptr;
                 cu.cuDevicePrimaryCtxRelease(device);
             }
@@ -624,7 +630,7 @@ namespace hwvideo {
             const auto& cu = *driver->cu;
             {
                 detail::CudaContextScope current(cu, context);
-                if (cu.cuMemFreeHost(data) != CUDA_SUCCESS)
+                if (driver->mem_free_host(data) != CUDA_SUCCESS)
                     HWVIDEO_LOG_WARNING() << "NVDEC failed to release host memory";
             }
             cu.cuDevicePrimaryCtxRelease(device);

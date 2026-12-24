@@ -50,6 +50,8 @@ namespace hwvideo::detail {
 
         CudaFunctions* cu = nullptr;
         CuvidFunctions* cuvid = nullptr;
+        CUresult (CUDAAPI *mem_host_alloc)(void**, size_t, unsigned int) = nullptr;
+        CUresult (CUDAAPI *mem_free_host)(void*) = nullptr;
     };
 
     [[nodiscard]] std::shared_ptr<const CudaDriver> load_cuda_driver();
