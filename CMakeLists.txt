@@ -241,7 +241,12 @@ if(HWVIDEO_BUILD_TESTS)
         target_link_libraries(${test_name} PRIVATE hwvideo::hwvideo)
         target_compile_features(${test_name} PRIVATE cxx_std_23)
         hwvideo_apply_flags(${test_name})
-        add_test(NAME ${test_name} COMMAND ${test_name})
+        if(HWVIDEO_ENABLE_TSAN AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+            add_test(NAME ${test_name} COMMAND "${CMAKE_COMMAND}" "-DTEST_PROGRAM=$<TARGET_FILE:${test_name}>"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_tsan.cmake")
+        else()
+            add_test(NAME ${test_name} COMMAND ${test_name})
+        endif()
     endforeach()
 
     if(HWVIDEO_ENABLE_SANITIZERS)
