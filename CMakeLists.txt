@@ -247,6 +247,7 @@ if(HWVIDEO_BUILD_TESTS)
         else()
             add_test(NAME ${test_name} COMMAND ${test_name})
         endif()
+        set_tests_properties(${test_name} PROPERTIES TIMEOUT 60)
     endforeach()
 
     if(HWVIDEO_ENABLE_SANITIZERS)
@@ -267,6 +268,7 @@ if(HWVIDEO_BUILD_TESTS)
                 NAME z3_formal_verification
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_hwvideo_z3.py"
             )
+            set_tests_properties(z3_formal_verification PROPERTIES TIMEOUT 180)
         elseif(HWVIDEO_REQUIRE_Z3)
             message(FATAL_ERROR "HWVIDEO_REQUIRE_Z3=ON but Python z3 module is not available")
         endif()
