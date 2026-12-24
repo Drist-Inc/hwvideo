@@ -244,7 +244,9 @@ namespace hwvideo {
             rc.averageBitRate = bitrate;
             rc.maxBitRate = bitrate;
             const uint32_t frame_bits = static_cast<uint32_t>(bitrate / safe_fps);
-            rc.vbvBufferSize = std::max({1U, bitrate / 10, frame_bits});
+            // Limit H.264 screen updates to one frame of rate-control history.
+            rc.vbvBufferSize = codec_ == VideoCodec::H264 ? std::max(1U, frame_bits)
+                                                          : std::max({1U, bitrate / 10, frame_bits});
             rc.vbvInitialDelay = std::max(1U, rc.vbvBufferSize / 2);
         }
 
