@@ -1,21 +1,181 @@
-"""Layer 3 Binary ISA Purity Check for hwvideo pixel_convert TUs (GNU or LLVM objdump)."""
+#!/usr/bin/env python3
+"""Layer 3: Binary ISA purity, strict EVEX AVX-512BW/DQ decoding, AVX-SSE hygiene, and K-hash checker.
+
+Works with both GNU objdump and LLVM objdump.
+Uses raw instruction bytes to reliably distinguish legacy, VEX (0xC4/0xC5), and EVEX (0x62)
+encodings, and classifies AVX-512BW, AVX-512DQ, and BMI1/BMI2 separately.
+"""
+import argparse
+import hashlib
+import json
+import os
+import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 
-assembly = subprocess.check_output([sys.argv[1], "-d", sys.argv[2]], text=True)
-objects: dict[str, list[str]] = {}
-architecture = ""
-current = None
+# EVEX-encoded byte/word instructions that require AVX-512BW (gated by pixel_convert_avx512).
+AVX512BW_MNEMONICS = {
+    "vpshufb", "vpalignr", "vpmaddubsw", "vpmulhrsw",
+    "vpabsb", "vpabsw",
+    "vpacksswb", "vpackuswb", "vpackssdw", "vpackusdw",
+    "vpaddb", "vpaddw", "vpaddsb", "vpaddsw", "vpaddusb", "vpaddusw",
+    "vpsubb", "vpsubw", "vpsubsb", "vpsubsw", "vpsubusb", "vpsubusw",
+    "vpavgb", "vpavgw",
+    "vpcmpeqb", "vpcmpeqw", "vpcmpgtb", "vpcmpgtw",
+    "vpcmpb", "vpcmpub", "vpcmpw", "vpcmpuw",
+    "vpmaxsb", "vpmaxsw", "vpmaxub", "vpmaxuw",
+    "vpminsb", "vpminsw", "vpminub", "vpminuw",
+    "vpmulhuw", "vpmulhw", "vpmullw", "vpmaddwd",
+    "vpsadbw", "vdbpsadbw",
+    "vpmovsxbw", "vpmovzxbw", "vpmovwb", "vpmovswb", "vpmovuswb",
+    "vpunpckhbw", "vpunpckhwd", "vpunpcklbw", "vpunpcklwd",
+    "vpsllw", "vpsllvw", "vpsrlw", "vpsrlvw", "vpsraw", "vpsravw",
+    "vpshufhw", "vpshuflw", "vpermw", "vpermi2w", "vpermt2w",
+    "vpbroadcastb", "vpbroadcastw",
+    "vmovdqu8", "vmovdqu16",
+    "vpblendmb", "vpblendmw",
+    "vptestmb", "vptestmw", "vptestnmb", "vptestnmw",
+    "vpmovm2b", "vpmovm2w", "vpmovb2m", "vpmovw2m",
+}
 
-for line in assembly.splitlines():
-    if "file format" in line:
-        match = re.search(r"\b(pixel_convert(?:_sse2|_sse41|_avx2|_avx512)?)\.cpp\.o(?:bj)?\)?:", line)
-        current = objects.setdefault(match[1], []) if match else None
-        if match and match[1] == "pixel_convert":
-            architecture = line.split("file format", 1)[1]
-    elif current is not None:
-        current.append(line)
+AVX512BW_OPMASK_MNEMONICS = {
+    "kmovd", "kmovq", "kaddd", "kaddq", "kandd", "kandq", "kandnd", "kandnq",
+    "knotd", "knotq", "kord", "korq", "kortestd", "kortestq",
+    "kshiftld", "kshiftlq", "kshiftrd", "kshiftrq", "ktestd", "ktestq",
+    "kunpckwd", "kunpckdq", "kxnord", "kxnorq", "kxord", "kxorq",
+}
+
+# EVEX-encoded doubleword/quadword instructions that require AVX-512DQ (NOT gated by Linux RTCD!).
+AVX512DQ_MNEMONICS = {
+    "vpmullq",
+    "vandps", "vandpd", "vandnps", "vandnpd",
+    "vorps", "vorpd", "vxorps", "vxorpd",
+    "vcvtqq2ps", "vcvtqq2pd", "vcvtuqq2ps", "vcvtuqq2pd",
+    "vcvtps2qq", "vcvtpd2qq", "vcvtps2uqq", "vcvtpd2uqq",
+    "vcvttps2qq", "vcvttpd2qq", "vcvttps2uqq", "vcvttpd2uqq",
+    "vextractf64x2", "vextracti64x2", "vinsertf64x2", "vinserti64x2",
+    "vbroadcastf32x2", "vbroadcastf64x2", "vbroadcasti32x2", "vbroadcasti64x2",
+    "vfpclassps", "vfpclasspd", "vfpclassss", "vfpclasssd",
+    "vrangeps", "vrangepd", "vrangess", "vrangesd",
+    "vreduceps", "vreducepd", "vreducess", "vreducesd",
+    "vpmovm2d", "vpmovm2q", "vpmovd2m", "vpmovq2m",
+}
+
+AVX512DQ_OPMASK_MNEMONICS = {
+    "kmovb", "kaddb", "kaddw", "kandb", "kandnb", "knotb", "korb",
+    "kortestb", "kshiftlb", "kshiftrb", "ktestb", "ktestw", "kxnorb", "kxorb",
+}
+
+BMI_MNEMONICS = {
+    "andn", "bextr", "blsi", "blsmsk", "blsr", "tzcnt",
+    "bzhi", "mulx", "pdep", "pext", "rorx", "sarx", "shlx", "shrx",
+}
+
+POST_SSE2_MNEMONICS = {
+    "pshufb", "pblendw", "pblendvb", "palignr", "pinsrb", "pextrb",
+    "packusdw", "pmaxsd", "pminsd", "pmuldq", "pmulld", "phaddw", "phaddd",
+}
+
+LEGACY_SSE_OPCODES = {
+    0x10, 0x11, 0x28, 0x29, 0x58, 0x59, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67,
+    0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75,
+    0x76, 0x7E, 0x7F, 0xC2, 0xC6, 0xD4, 0xD5, 0xD6, 0xD8, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD,
+    0xDE, 0xDF, 0xE0, 0xE3, 0xE4, 0xE5, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF,
+    0xF4, 0xF5, 0xF8, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE,
+}
+
+COMMENT_RE = re.compile(r"#.*$")
+HEX_ADDR_RE = re.compile(r"0[xX][0-9a-fA-F]+")
+INSN_LINE_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s+((?:[0-9a-fA-F]{2}\s+)+)\s*(\S.*)$")
+
+
+def classify_insn(raw_bytes: list[int], mn: str) -> dict[str, bool]:
+    is_vex = bool(raw_bytes) and raw_bytes[0] in (0xC4, 0xC5)
+    is_evex = bool(raw_bytes) and raw_bytes[0] == 0x62
+    is_avx512bw = (is_evex and mn in AVX512BW_MNEMONICS) or (mn in AVX512BW_OPMASK_MNEMONICS)
+    is_avx512dq = (is_evex and mn in AVX512DQ_MNEMONICS) or (mn in AVX512DQ_OPMASK_MNEMONICS)
+    is_bmi = mn in BMI_MNEMONICS
+    is_post_sse2 = (not is_vex and not is_evex) and (mn in POST_SSE2_MNEMONICS)
+    # Detect legacy non-VEX/EVEX SSE vector instruction (0F <opc> with optional 66/F2/F3 prefix).
+    idx = 0
+    if idx < len(raw_bytes) and raw_bytes[idx] in (0x66, 0xF2, 0xF3):
+        idx += 1
+    if idx < len(raw_bytes) and 0x40 <= raw_bytes[idx] <= 0x4F:
+        idx += 1
+    is_legacy_sse = (
+        not is_vex
+        and not is_evex
+        and idx + 1 < len(raw_bytes)
+        and raw_bytes[idx] == 0x0F
+        and raw_bytes[idx + 1] in LEGACY_SSE_OPCODES
+    )
+    return {
+        "vex": is_vex,
+        "evex": is_evex,
+        "avx512bw": is_avx512bw,
+        "avx512dq": is_avx512dq,
+        "bmi": is_bmi,
+        "post_sse2": is_post_sse2,
+        "legacy_sse": is_legacy_sse,
+        "vzeroupper": mn == "vzeroupper",
+    }
+
+
+def decoder_self_test() -> None:
+    """Synthetic self-checks ensuring BW, DQ, VEX, EVEX, and BMI classifiers cannot regress silently."""
+    assert classify_insn([0x62, 0xF2, 0x7D, 0x48, 0x00, 0xC1], "vpshufb")["avx512bw"]
+    assert not classify_insn([0x62, 0xF2, 0x7D, 0x48, 0x00, 0xC1], "vpshufb")["avx512dq"]
+    assert classify_insn([0x62, 0xF1, 0x7C, 0x48, 0x54, 0xC1], "vandps")["avx512dq"]
+    assert classify_insn([0xC5, 0xF8, 0x92, 0xC0], "kmovb")["avx512dq"]
+    assert classify_insn([0xC4, 0xE2, 0x78, 0xF7, 0xC1], "shlx")["bmi"]
+    assert classify_insn([0x66, 0x0F, 0xF5, 0xC1], "pmaddwd")["legacy_sse"]
+
+
+def parse_and_audit(objdump: str, archive: str) -> tuple[dict[str, list[str]], str, str]:
+    assembly = subprocess.check_output([objdump, "-d", archive], text=True)
+    objects: dict[str, list[str]] = {}
+    architecture = ""
+    current = None
+    khasher = hashlib.sha256()
+
+    for line in assembly.splitlines():
+        if "file format" in line:
+            match = re.search(r"\b(pixel_convert(?:_sse2|_sse41|_avx2|_avx512)?)\.cpp\.o(?:bj)?\)?:", line)
+            current = objects.setdefault(match[1], []) if match else None
+            if match and match[1] == "pixel_convert":
+                architecture = line.split("file format", 1)[1]
+            if match:
+                khasher.update(f"==={match[1]}===\n".encode())
+        elif current is not None:
+            current.append(line)
+            if m := INSN_LINE_RE.match(line):
+                raw_hex = " ".join(m[1].split())
+                insn = HEX_ADDR_RE.sub("0x?", COMMENT_RE.sub("", m[2]).strip())
+                khasher.update(f"{raw_hex}|{insn.lower()}\n".encode())
+    return objects, architecture, khasher.hexdigest()
+
+
+def analyze_tu(lines: list[str]) -> tuple[dict[str, int], str]:
+    counts = {
+        "vex": 0, "evex": 0, "avx512bw": 0, "avx512dq": 0,
+        "bmi": 0, "post_sse2": 0, "legacy_sse": 0, "vzeroupper": 0,
+    }
+    for line in lines:
+        m = INSN_LINE_RE.match(line)
+        if not m:
+            continue
+        raw_bytes = [int(tok, 16) for tok in m[1].split()]
+        insn = m[2].strip().split()
+        if not insn:
+            continue
+        mn = insn[0].lower()
+        flags = classify_insn(raw_bytes, mn)
+        for k, v in flags.items():
+            if v:
+                counts[k] += 1
+    return counts, "\n".join(lines)
 
 
 def require(condition: bool, message: str) -> None:
@@ -23,59 +183,93 @@ def require(condition: bool, message: str) -> None:
         raise SystemExit(f"ISA PURITY FAILURE: {message}")
 
 
-base = "\n".join(objects.get("pixel_convert", []))
-require("active_simd_backend" in base and "rgb32_to_nv12" in base, "missing pixel_convert dispatch object")
+def write_cache_atomic(cache_path: pathlib.Path, payload: dict) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(cache_path.parent), prefix=".tmp_isa_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, sort_keys=True)
+        os.replace(tmp_name, cache_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
-if "aarch64" in architecture or "arm64" in architecture:
-    require(re.search(r"\bld4\b", base) is not None, "missing NEON vld4q deinterleave")
-    print("hwvideo ARM64 NEON ISA purity checks passed")
-    sys.exit(0)
 
-sse2 = "\n".join(objects.get("pixel_convert_sse2", []))
-sse41 = "\n".join(objects.get("pixel_convert_sse41", []))
-avx2 = "\n".join(objects.get("pixel_convert_avx2", []))
-avx512 = "\n".join(objects.get("pixel_convert_avx512", []))
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("objdump")
+    parser.add_argument("archive")
+    parser.add_argument("--cache-dir", default="")
+    args = parser.parse_args()
 
-require("sse2_ops" in sse2, "missing pixel_convert_sse2 object")
-require("sse41_ops" in sse41, "missing pixel_convert_sse41 object")
-require("avx2_ops" in avx2, "missing pixel_convert_avx2 object")
-require("avx512_ops" in avx512, "missing pixel_convert_avx512 object")
+    decoder_self_test()
+    objects, architecture, khash = parse_and_audit(args.objdump, args.archive)
 
-# Raw byte prefix detectors for 64-bit x86_64:
-#   VEX:  c4 / c5
-#   EVEX: 62
-VEX_OR_EVEX_RE = re.compile(r"^\s*[0-9a-f]+:\s+(?:c4|c5|62)\s", re.M)
-EVEX_RE = re.compile(r"^\s*[0-9a-f]+:\s+62\s", re.M)
-POST_SSE2_RE = re.compile(r"\b(?:pshufb|pblendw|pblendvb|palignr|pinsrb|pextrb|packusdw|pmaxsd|pminsd|pmuldq)\b")
+    cache_dir = args.cache_dir or os.environ.get("HWVIDEO_PROOF_CACHE", "")
+    cache_path = pathlib.Path(cache_dir) / f"isa_{khash}.json" if cache_dir else None
+    if cache_path and cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cached.get("status") == "PASS" and cached.get("khash") == khash:
+                print(f"[CACHE HIT] K-hash={khash[:16]} (hwvideo pixel_convert_isa)")
+                return
+        except (OSError, json.JSONDecodeError):
+            pass
 
-# 1. Baseline & SSE2 TUs: ZERO VEX/EVEX and ZERO post-SSE2 instructions.
-require(not VEX_OR_EVEX_RE.search(base), "VEX/EVEX leaked into baseline pixel_convert.cpp.o")
-require(not POST_SSE2_RE.search(base), "post-SSE2 instruction leaked into baseline pixel_convert.cpp.o")
-require(not VEX_OR_EVEX_RE.search(sse2), "VEX/EVEX leaked into pixel_convert_sse2.cpp.o")
-require(not POST_SSE2_RE.search(sse2), "post-SSE2 instruction leaked into pixel_convert_sse2.cpp.o")
-require(re.search(r"\bpmaddwd\b", sse2) is not None, "SSE2 kernel missing pmaddwd")
+    base_c, base = analyze_tu(objects.get("pixel_convert", []))
+    require("active_simd_backend" in base and "rgb32_to_nv12" in base, "missing pixel_convert dispatch object")
 
-# 2. SSE4.1 TU: ZERO VEX/EVEX, must use SSE4.1/SSSE3 pshufb.
-require(not VEX_OR_EVEX_RE.search(sse41), "VEX/EVEX leaked into pixel_convert_sse41.cpp.o")
-require(re.search(r"\bpshufb\b", sse41) is not None, "SSE4.1 kernel missing pshufb")
+    if "aarch64" in architecture or "arm64" in architecture:
+        require(re.search(r"\bld4\b", base) is not None, "missing NEON vld4q deinterleave")
+        print(f"hwvideo ARM64 NEON ISA purity checks passed (K-hash={khash[:16]})")
+        return
 
-# 3. AVX2 TU: ZERO EVEX, must use YMM vpmaddwd + vzeroupper, ZERO legacy non-VEX SSE vector instructions.
-require(not EVEX_RE.search(avx2), "EVEX leaked into pixel_convert_avx2.cpp.o")
-require(re.search(r"\bvpmaddwd\b.*ymm", avx2) is not None, "AVX2 kernel missing YMM vpmaddwd")
-require("vzeroupper" in avx2, "AVX2 kernel missing vzeroupper")
+    sse2_c, sse2 = analyze_tu(objects.get("pixel_convert_sse2", []))
+    sse41_c, sse41 = analyze_tu(objects.get("pixel_convert_sse41", []))
+    avx2_c, avx2 = analyze_tu(objects.get("pixel_convert_avx2", []))
+    avx512_c, avx512 = analyze_tu(objects.get("pixel_convert_avx512", []))
 
-# Check for legacy SSE vector instructions (non-v prefixed xmm vector ops) in AVX2 / AVX-512 TUs.
-LEGACY_SSE_VEC_RE = re.compile(
-    r"^\s*[0-9a-f]+:\s+(?:(?:66|f2|f3)\s+)?0f\s+(?:10|11|28|29|58|59|60|61|62|63|64|65|66|67|68|69|6a|6b|6c|6d|6e|6f|70|71|72|73|74|75|76|7e|7f|c2|c6|d4|d5|d6|d8|d9|da|db|dc|dd|de|df|e0|e3|e4|e5|e8|e9|ea|eb|ec|ed|ee|ef|f4|f5|f8|f9|fa|fb|fc|fd|fe)\s",
-    re.M,
-)
-require(not LEGACY_SSE_VEC_RE.search(avx2), "legacy non-VEX SSE instruction in AVX2 TU (AVX-SSE stall risk)")
+    require("sse2_ops" in sse2, "missing pixel_convert_sse2 object")
+    require("sse41_ops" in sse41, "missing pixel_convert_sse41 object")
+    require("avx2_ops" in avx2, "missing pixel_convert_avx2 object")
+    require("avx512_ops" in avx512, "missing pixel_convert_avx512 object")
 
-# 4. AVX-512 TU: must use ZMM EVEX vpmaddwd + vpmovusdb + vzeroupper, ZERO legacy SSE.
-require(EVEX_RE.search(avx512) is not None, "AVX-512 kernel missing EVEX encoding")
-require(re.search(r"\bvpmaddwd\b.*zmm", avx512) is not None, "AVX-512 kernel missing ZMM vpmaddwd")
-require(re.search(r"\bvpmovusdb\b", avx512) is not None, "AVX-512 kernel missing vpmovusdb")
-require("vzeroupper" in avx512, "AVX-512 kernel missing vzeroupper")
-require(not LEGACY_SSE_VEC_RE.search(avx512), "legacy non-VEX SSE instruction in AVX-512 TU (AVX-SSE stall risk)")
+    # 1. Baseline & SSE2: ZERO VEX/EVEX/BW/DQ/BMI/post-SSE2
+    for name, c in (("pixel_convert", base_c), ("pixel_convert_sse2", sse2_c)):
+        require(c["vex"] == 0 and c["evex"] == 0, f"VEX/EVEX leaked into {name}")
+        require(c["post_sse2"] == 0, f"post-SSE2 instruction leaked into {name}")
+        require(c["bmi"] == 0, f"BMI leaked into {name}")
+    require(re.search(r"\bpmaddwd\b", sse2) is not None, "SSE2 kernel missing pmaddwd")
 
-print("hwvideo x86_64 5-TU ISA purity checks passed (scalar, sse2, sse4.1, avx2, avx512)")
+    # 2. SSE4.1: ZERO VEX/EVEX/BMI, must emit pshufb
+    require(sse41_c["vex"] == 0 and sse41_c["evex"] == 0, "VEX/EVEX leaked into pixel_convert_sse41")
+    require(sse41_c["bmi"] == 0, "BMI leaked into pixel_convert_sse41")
+    require(re.search(r"\bpshufb\b", sse41) is not None, "SSE4.1 kernel missing pshufb")
+
+    # 3. AVX2: ZERO EVEX/BW/DQ/BMI/legacy SSE, must emit YMM vpmaddwd + vzeroupper
+    require(avx2_c["evex"] == 0 and avx2_c["avx512bw"] == 0 and avx2_c["avx512dq"] == 0,
+            "EVEX/AVX-512 leaked into pixel_convert_avx2")
+    require(avx2_c["bmi"] == 0, "BMI leaked into pixel_convert_avx2")
+    require(avx2_c["legacy_sse"] == 0, "legacy non-VEX SSE in pixel_convert_avx2")
+    require(avx2_c["vzeroupper"] > 0, "pixel_convert_avx2 missing vzeroupper")
+    require(re.search(r"\bvpmaddwd\b.*ymm", avx2) is not None, "AVX2 kernel missing YMM vpmaddwd")
+
+    # 4. AVX-512 (F+BW+VL): EVEX + BW present, ZERO AVX-512DQ (not gated!), ZERO BMI, ZERO legacy SSE, vzeroupper > 0
+    require(avx512_c["evex"] > 0 and avx512_c["avx512bw"] > 0, "AVX-512 kernel missing EVEX/BW encoding")
+    require(avx512_c["avx512dq"] == 0, f"ungated AVX-512DQ leaked into pixel_convert_avx512 ({avx512_c['avx512dq']})")
+    require(avx512_c["bmi"] == 0, "BMI leaked into pixel_convert_avx512")
+    require(avx512_c["legacy_sse"] == 0, "legacy non-VEX SSE in pixel_convert_avx512")
+    require(avx512_c["vzeroupper"] > 0, "pixel_convert_avx512 missing vzeroupper")
+    require(re.search(r"\bvpmaddwd\b.*zmm", avx512) is not None, "AVX-512 kernel missing ZMM vpmaddwd")
+    require(re.search(r"\bvpmovusdb\b", avx512) is not None, "AVX-512 kernel missing vpmovusdb")
+
+    if cache_path:
+        write_cache_atomic(cache_path, {"status": "PASS", "tool": "check_pixel_convert_isa", "khash": khash})
+    print(f"hwvideo x86_64 5-TU strict EVEX BW/DQ ISA purity checks passed (K-hash={khash[:16]})")
+
+
+if __name__ == "__main__":
+    main()

@@ -60,21 +60,65 @@ namespace hwvideo {
         DmaBuf,
     };
 
-    struct DmaBufPlaneDesc {
+    constexpr uint32_t kDrmFormatNv12 = 0x3231564Eu;          // DRM_FORMAT_NV12 ('N','V','1','2')
+    constexpr uint64_t kDrmFormatModLinear = 0ULL;            // DRM_FORMAT_MOD_LINEAR
+    constexpr uint64_t kDrmFormatModInvalid = 0x00ffffffffffffffULL; // DRM_FORMAT_MOD_INVALID
+
+    struct DmaBufObjectDesc {
         int fd = -1;
-        uint32_t offset = 0;
-        uint32_t stride = 0;
+        uint64_t size = 0;
+        uint64_t modifier = 0;
     };
 
+    struct DmaBufPlaneDesc {
+        uint32_t object_index = 0;
+        uint32_t offset = 0;
+        uint32_t pitch = 0;
+    };
+
+    // Linux DRM PRIME DMA-BUF descriptor with explicit separation between DRM objects and planes.
+    // All file descriptors are borrowed from `NativeFrameHandle::owner`; `hwvideo` never closes them
+    // and retains `owner` for as long as the GPU/driver references the imported surface.
     struct DmaBufFrameDesc {
         uint32_t drm_format = 0;
-        uint64_t modifier = 0;
         int width = 0;
         int height = 0;
+        DmaBufObjectDesc objects[4]{};
+        uint8_t object_count = 0;
         DmaBufPlaneDesc planes[4]{};
         uint8_t plane_count = 0;
         int acquire_sync_fd = -1;
     };
+
+    // Validates an NV12 DMA-BUF descriptor compatible with FFmpeg/VA-API single-object NV12 import:
+    // - DRM_FORMAT_NV12, valid even dimensions in [2, kMaxFrameDimension]
+    // - Exactly 1 DRM object (fd >= 0, size > 0) and 2 planes referencing object 0
+    // - Valid pitches (>= width) and, for linear/implicit modifiers, checked plane extents within object.size
+    [[nodiscard]] inline bool valid_dmabuf_nv12_desc(const DmaBufFrameDesc& desc) noexcept {
+        if (desc.drm_format != kDrmFormatNv12 || !valid_frame_dimensions(desc.width, desc.height))
+            return false;
+        if (desc.object_count != 1 || desc.plane_count != 2)
+            return false;
+        const auto& obj = desc.objects[0];
+        if (obj.fd < 0 || obj.size == 0)
+            return false;
+        const auto& p0 = desc.planes[0];
+        const auto& p1 = desc.planes[1];
+        if (p0.object_index != 0 || p1.object_index != 0)
+            return false;
+        const uint64_t w = static_cast<uint64_t>(desc.width);
+        const uint64_t h = static_cast<uint64_t>(desc.height);
+        if (p0.pitch < w || p1.pitch < w)
+            return false;
+        if (obj.modifier == kDrmFormatModLinear || obj.modifier == kDrmFormatModInvalid) {
+            const uint64_t y_end = static_cast<uint64_t>(p0.offset) + (h - 1u) * static_cast<uint64_t>(p0.pitch) + w;
+            const uint64_t uv_end =
+                static_cast<uint64_t>(p1.offset) + (h / 2u - 1u) * static_cast<uint64_t>(p1.pitch) + w;
+            if (y_end > obj.size || uv_end > obj.size)
+                return false;
+        }
+        return true;
+    }
 
     struct BgraFrameView {
         const uint8_t* data = nullptr;
@@ -98,8 +142,14 @@ namespace hwvideo {
         uint64_t pool_revision = 0;
         size_t slot_index = 0;
         std::shared_ptr<const void> owner;
+        // Stored by value so deadline-isolated workers never hold a pointer to caller stack storage.
+        std::optional<DmaBufFrameDesc> dmabuf;
 
-        [[nodiscard]] bool valid() const noexcept { return kind != NativeFrameKind::None && handle != nullptr; }
+        [[nodiscard]] bool valid() const noexcept {
+            if (kind == NativeFrameKind::DmaBuf)
+                return dmabuf.has_value() && valid_dmabuf_nv12_desc(*dmabuf);
+            return kind != NativeFrameKind::None && handle != nullptr;
+        }
 
         [[nodiscard]] static NativeFrameHandle from_d3d11_texture(void* id3d11_texture2d,
                                                                   uint64_t pool_revision = 0,
@@ -113,6 +163,7 @@ namespace hwvideo {
                 .pool_revision = pool_revision,
                 .slot_index = slot_index,
                 .owner = std::move(owner),
+                .dmabuf = std::nullopt,
             };
         }
 
@@ -131,6 +182,7 @@ namespace hwvideo {
                 .pool_revision = pool_revision,
                 .slot_index = slot_index,
                 .owner = std::move(owner),
+                .dmabuf = std::nullopt,
             };
         }
 
@@ -144,23 +196,24 @@ namespace hwvideo {
                 .pool_revision = 0,
                 .slot_index = 0,
                 .owner = std::move(owner),
+                .dmabuf = std::nullopt,
             };
         }
 
-        // Zero-copy Linux DMA-BUF descriptor (e.g. NV12 DRM_FORMAT_NV12 = 0x3231564E).
-        // `dmabuf_desc` must remain valid for the duration of `encode()` (typically owned via `owner`).
-        [[nodiscard]] static NativeFrameHandle from_dmabuf(const DmaBufFrameDesc* dmabuf_desc,
+        // Zero-copy Linux DMA-BUF descriptor (copied by value; `owner` retains backing surface & FDs).
+        [[nodiscard]] static NativeFrameHandle from_dmabuf(const DmaBufFrameDesc& dmabuf_desc,
                                                            std::shared_ptr<const void> owner = {}) {
-            const bool ok = dmabuf_desc != nullptr && dmabuf_desc->plane_count > 0 && dmabuf_desc->plane_count <= 4 &&
-                            valid_frame_dimensions(dmabuf_desc->width, dmabuf_desc->height);
+            if (!valid_dmabuf_nv12_desc(dmabuf_desc))
+                return NativeFrameHandle{};
             return NativeFrameHandle{
-                .kind = ok ? NativeFrameKind::DmaBuf : NativeFrameKind::None,
-                .handle = ok ? dmabuf_desc : nullptr,
+                .kind = NativeFrameKind::DmaBuf,
+                .handle = nullptr,
                 .pitch = 0,
                 .device_ordinal = -1,
                 .pool_revision = 0,
                 .slot_index = 0,
                 .owner = std::move(owner),
+                .dmabuf = dmabuf_desc,
             };
         }
     };
@@ -174,6 +227,36 @@ namespace hwvideo {
         std::optional<Nv12FrameView> nv12;
         std::optional<BgraFrameView> bgra;
     };
+
+    enum class HostFrameKind : uint8_t
+    {
+        None,
+        Ambiguous,
+        Nv12,
+        Bgra,
+        I420,
+    };
+
+    // Unified host-representation selector used by ResilientEncoder and all EncoderBackends.
+    // Exactly one of {nv12, bgra, i420} may be populated, and its dimensions must match frame.{width,height}.
+    [[nodiscard]] inline HostFrameKind select_host_frame(const FrameInput& frame) noexcept {
+        const int populated = static_cast<int>(frame.nv12.has_value()) + static_cast<int>(frame.bgra.has_value()) +
+                              static_cast<int>(frame.i420.has_value());
+        if (populated == 0)
+            return HostFrameKind::None;
+        if (populated > 1)
+            return HostFrameKind::Ambiguous;
+        if (frame.nv12) {
+            return (frame.nv12->width == frame.width && frame.nv12->height == frame.height) ? HostFrameKind::Nv12
+                                                                                            : HostFrameKind::None;
+        }
+        if (frame.bgra) {
+            return (frame.bgra->width == frame.width && frame.bgra->height == frame.height) ? HostFrameKind::Bgra
+                                                                                            : HostFrameKind::None;
+        }
+        return (frame.i420->width == frame.width && frame.i420->height == frame.height) ? HostFrameKind::I420
+                                                                                        : HostFrameKind::None;
+    }
 
     using EncodedOutput = std::function<void(uint32_t timestamp, std::expected<EncodedPacket, EncoderFault>)>;
 

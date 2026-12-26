@@ -32,28 +32,33 @@ namespace hwvideo {
         Neon,
     };
 
-    [[nodiscard]] constexpr ColorMatrix color_matrix_from_video_color(VideoColor color) noexcept {
+    // Explicitly maps supported VideoColor / EncoderColour matrices.
+    // Returns std::nullopt for unsupported color spaces (e.g. BT.2020) rather than silently mis-encoding as BT.709.
+    [[nodiscard]] constexpr std::optional<ColorMatrix> color_matrix_from_video_color(VideoColor color) noexcept {
         switch (color) {
         case VideoColor::Bt601Limited:
             return ColorMatrix::Bt601Limited;
         case VideoColor::Bt601Full:
             return ColorMatrix::Bt601Full;
-        case VideoColor::Bt709Full:
-        case VideoColor::Bt2020Full:
-            return ColorMatrix::Bt709Full;
         case VideoColor::Bt709Limited:
-        case VideoColor::Bt2020Limited:
-        default:
             return ColorMatrix::Bt709Limited;
+        case VideoColor::Bt709Full:
+            return ColorMatrix::Bt709Full;
+        case VideoColor::Bt2020Limited:
+        case VideoColor::Bt2020Full:
+            return std::nullopt;
         }
+        return std::nullopt;
     }
 
-    [[nodiscard]] constexpr ColorMatrix color_matrix_from_encoder_colour(const EncoderColour& colour) noexcept {
-        // ITU-T H.273 matrix coefficients: 5 (BT.470BG) and 6 (SMPTE 170M / BT.601).
-        const bool is_bt601 = (colour.matrix == 5 || colour.matrix == 6);
-        if (is_bt601)
+    [[nodiscard]] constexpr std::optional<ColorMatrix>
+    color_matrix_from_encoder_colour(const EncoderColour& colour) noexcept {
+        // ITU-T H.273 matrix coefficients: 1 = BT.709, 5 = BT.470BG (BT.601), 6 = SMPTE 170M (BT.601).
+        if (colour.matrix == 5 || colour.matrix == 6)
             return colour.full_range ? ColorMatrix::Bt601Full : ColorMatrix::Bt601Limited;
-        return colour.full_range ? ColorMatrix::Bt709Full : ColorMatrix::Bt709Limited;
+        if (colour.matrix == 1)
+            return colour.full_range ? ColorMatrix::Bt709Full : ColorMatrix::Bt709Limited;
+        return std::nullopt;
     }
 
     // Thread-safe runtime CPU detection (CPUID + XCR0 on x86_64, NEON on ARM64).

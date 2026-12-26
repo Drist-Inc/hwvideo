@@ -44,6 +44,7 @@ namespace hwvideo {
         decltype(&::av_frame_unref) av_frame_unref = nullptr;
         decltype(&::av_frame_clone) av_frame_clone = nullptr;
         decltype(&::av_frame_get_buffer) av_frame_get_buffer = nullptr;
+        decltype(&::av_buffer_create) av_buffer_create = nullptr;
         decltype(&::av_buffer_ref) av_buffer_ref = nullptr;
         decltype(&::av_buffer_unref) av_buffer_unref = nullptr;
         decltype(&::av_hwdevice_ctx_alloc) av_hwdevice_ctx_alloc = nullptr;

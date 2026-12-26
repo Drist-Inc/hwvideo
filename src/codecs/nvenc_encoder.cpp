@@ -391,28 +391,33 @@ namespace hwvideo {
                     return std::unexpected(driver_error("cuCtxPushCurrent", NV_ENC_ERR_GENERIC));
                 return encode_native(frame, rtp_timestamp, key);
             }
-            if (frame.nv12) {
+            const auto host_kind = select_host_frame(frame);
+            if (host_kind == HostFrameKind::None || host_kind == HostFrameKind::Ambiguous ||
+                frame.width != static_cast<int>(params_.encodeWidth) ||
+                frame.height != static_cast<int>(params_.encodeHeight))
+                return std::unexpected(driver_error("Host frame does not match NVENC session", NV_ENC_ERR_INVALID_PARAM));
+
+            if (host_kind == HostFrameKind::Nv12) {
                 const auto& nv12 = *frame.nv12;
-                if (nv12.width != static_cast<int>(params_.encodeWidth) ||
-                    nv12.height != static_cast<int>(params_.encodeHeight))
-                    return std::unexpected(driver_error("NV12 dimensions do not match NVENC session",
-                                                        NV_ENC_ERR_INVALID_PARAM));
                 const auto write = [](const void* source, uint8_t* y, uint8_t* uv, int pitch, int, int) noexcept {
                     return nv12_copy(*static_cast<const Nv12FrameView*>(source), y, pitch, uv, pitch);
                 };
                 return encode_nv12(&nv12, write, rtp_timestamp, key);
             }
-            if (frame.bgra) {
-                const auto& bgra = *frame.bgra;
-                if (bgra.width != static_cast<int>(params_.encodeWidth) ||
-                    bgra.height != static_cast<int>(params_.encodeHeight))
-                    return std::unexpected(driver_error("BGRA dimensions do not match NVENC session",
+            if (host_kind == HostFrameKind::Bgra) {
+                const auto matrix = color_matrix_from_encoder_colour(frame.colour);
+                if (!matrix)
+                    return std::unexpected(driver_error("Unsupported color matrix for BGRA->NV12",
                                                         NV_ENC_ERR_INVALID_PARAM));
+                struct BgraArgs {
+                    const BgraFrameView* view;
+                    ColorMatrix matrix;
+                } args{&*frame.bgra, *matrix};
                 const auto write = [](const void* source, uint8_t* y, uint8_t* uv, int pitch, int, int) noexcept {
-                    const auto& in = *static_cast<const FrameInput*>(source);
-                    const auto& b = *in.bgra;
+                    const auto& a = *static_cast<const BgraArgs*>(source);
+                    const auto& b = *a.view;
                     return rgb32_to_nv12(b.is_rgba ? PixelFormat::Rgba : PixelFormat::Bgra,
-                                         color_matrix_from_encoder_colour(in.colour),
+                                         a.matrix,
                                          b.data,
                                          b.stride,
                                          y,
@@ -422,14 +427,9 @@ namespace hwvideo {
                                          b.width,
                                          b.height);
                 };
-                return encode_nv12(&frame, write, rtp_timestamp, key);
+                return encode_nv12(&args, write, rtp_timestamp, key);
             }
-            if (!frame.i420)
-                return std::unexpected(driver_error("Not an I420/NV12/BGRA frame", NV_ENC_ERR_INVALID_PARAM));
             const auto& i420 = *frame.i420;
-            if (i420.width != static_cast<int>(params_.encodeWidth) ||
-                i420.height != static_cast<int>(params_.encodeHeight))
-                return std::unexpected(driver_error("I420 dimensions do not match NVENC session", NV_ENC_ERR_INVALID_PARAM));
             const auto write = [](const void* source, uint8_t* y, uint8_t* uv, int pitch, int, int) noexcept {
                 return i420_to_nv12(*static_cast<const I420FrameView*>(source), y, pitch, uv, pitch);
             };
@@ -472,6 +472,8 @@ namespace hwvideo {
 
         std::expected<EncodedPacket, EncoderFault>
         NvencBackend::encode_native(const FrameInput& frame, uint32_t rtp_timestamp, bool force_key) {
+            if (!native_input(frame))
+                return std::unexpected(driver_error("Unsupported native GPU frame kind", NV_ENC_ERR_INVALID_PARAM));
             const auto& native = frame.native;
             if (!native.valid() || native.slot_index >= shared_registered_.size())
                 return std::unexpected(driver_error("Invalid native GPU slot", NV_ENC_ERR_INVALID_PARAM));

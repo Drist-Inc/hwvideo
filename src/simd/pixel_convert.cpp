@@ -247,7 +247,8 @@ namespace hwvideo {
                 uint32_t r1[4]{};
                 cpuid_query(1, 0, r1);
                 f.sse2 = (r1[3] & (1u << 26)) != 0;
-                f.sse41 = f.sse2 && ((r1[2] & (1u << 19)) != 0);
+                const bool ssse3 = (r1[2] & (1u << 9)) != 0;
+                f.sse41 = f.sse2 && ssse3 && ((r1[2] & (1u << 19)) != 0);
 
                 const bool osxsave = (r1[2] & (1u << 27)) != 0;
                 const bool avx = (r1[2] & (1u << 28)) != 0;
@@ -258,9 +259,16 @@ namespace hwvideo {
 
                     uint32_t r7[4]{};
                     cpuid_query(7, 0, r7);
-                    f.avx2 = xmm_ymm_ok && ((r7[1] & (1u << 5)) != 0);
-                    // Require AVX-512F (bit 16) + AVX-512BW (bit 30) + AVX-512VL (bit 31).
+#if defined(_MSC_VER)
+                    // MSVC /arch:AVX2 may emit BMI1/BMI2; /arch:AVX512 may emit AVX512DQ/CD.
+                    constexpr uint32_t kAvx2Mask = (1u << 5) | (1u << 3) | (1u << 8);
+                    constexpr uint32_t kAvx512Mask =
+                        (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31);
+#else
+                    constexpr uint32_t kAvx2Mask = (1u << 5);
                     constexpr uint32_t kAvx512Mask = (1u << 16) | (1u << 30) | (1u << 31);
+#endif
+                    f.avx2 = f.sse41 && xmm_ymm_ok && ((r7[1] & kAvx2Mask) == kAvx2Mask);
                     f.avx512 = f.avx2 && zmm_ok && ((r7[1] & kAvx512Mask) == kAvx512Mask);
                 }
                 return f;
@@ -617,18 +625,22 @@ namespace hwvideo {
             fx_lut = heap_fx.data();
         }
 
-        const int64_t x_scale = (static_cast<int64_t>(src_width) << 16) / dst_width;
-        const int64_t y_scale = (static_cast<int64_t>(src_height) << 16) / dst_height;
         const int32_t max_sx = src_width - 1;
         const int32_t max_sy = src_height - 1;
 
+        // Exact center-aligned coordinate computation without accumulated scale rounding error:
+        // ideal = ((dx + 0.5) * src_width / dst_width) - 0.5
+        //       = ((2*dx + 1) * src_width - dst_width) / (2 * dst_width)
+        const int64_t denom_x = 2 * static_cast<int64_t>(dst_width);
+        const int64_t denom_y = 2 * static_cast<int64_t>(dst_height);
+
         for (int dx = 0; dx < dst_width; ++dx) {
-            // Center-aligned sampling: ((dx + 0.5) * src_width / dst_width) - 0.5
-            int64_t pos = ((static_cast<int64_t>(dx) * 2 + 1) * x_scale) / 2 - (1 << 15);
-            if (pos < 0)
-                pos = 0;
-            int32_t ix = static_cast<int32_t>(pos >> 16);
-            uint16_t frac = static_cast<uint16_t>((pos >> 8) & 0xFF);
+            int64_t num = (2 * static_cast<int64_t>(dx) + 1) * static_cast<int64_t>(src_width) - dst_width;
+            if (num < 0)
+                num = 0;
+            const int64_t pos_q8 = (num * 256 + dst_width) / denom_x;
+            int32_t ix = static_cast<int32_t>(pos_q8 >> 8);
+            uint16_t frac = static_cast<uint16_t>(pos_q8 & 0xFF);
             if (ix >= max_sx) {
                 ix = max_sx;
                 frac = 0;
@@ -638,11 +650,12 @@ namespace hwvideo {
         }
 
         const auto resample_row = [&](int dy, uint8_t* out_row) noexcept {
-            int64_t ypos = ((static_cast<int64_t>(dy) * 2 + 1) * y_scale) / 2 - (1 << 15);
-            if (ypos < 0)
-                ypos = 0;
-            int32_t iy0 = static_cast<int32_t>(ypos >> 16);
-            uint32_t fy = static_cast<uint32_t>((ypos >> 8) & 0xFF);
+            int64_t num_y = (2 * static_cast<int64_t>(dy) + 1) * static_cast<int64_t>(src_height) - dst_height;
+            if (num_y < 0)
+                num_y = 0;
+            const int64_t ypos_q8 = (num_y * 256 + dst_height) / denom_y;
+            int32_t iy0 = static_cast<int32_t>(ypos_q8 >> 8);
+            uint32_t fy = static_cast<uint32_t>(ypos_q8 & 0xFF);
             int32_t iy1 = iy0 + 1;
             if (iy0 >= max_sy) {
                 iy0 = max_sy;

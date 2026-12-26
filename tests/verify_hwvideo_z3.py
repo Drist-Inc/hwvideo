@@ -10,7 +10,13 @@ against vacuous specifications.
 
 from __future__ import annotations
 
+import argparse
+import hashlib
+import json
+import os
+import pathlib
 import sys
+import tempfile
 import z3
 
 
@@ -412,7 +418,116 @@ def prove_simd_pixel_convert_arithmetic() -> None:
     )
 
 
+def prove_rtcd_ud_freedom() -> None:
+    """Prove x86_64 RTCD CPUID + XCR0 #UD-freedom over unconstrained symbolic CPUID/XCR0 BitVecs."""
+    max_leaf = z3.BitVec("max_leaf", 32)
+    r1_ecx = z3.BitVec("r1_ecx", 32)
+    r1_edx = z3.BitVec("r1_edx", 32)
+    r7_ebx = z3.BitVec("r7_ebx", 32)
+    xcr0 = z3.BitVec("xcr0", 64)
+
+    bit = lambda reg, b: (reg & (1 << b)) != 0
+
+    def model_rtcd(
+        check_osxsave: bool = True,
+        check_xcr0_avx: bool = True,
+        check_xcr0_avx512: bool = True,
+        check_ssse3: bool = True,
+        check_avx512bw: bool = True,
+        check_avx512vl: bool = True,
+    ):
+        has_leaf1 = z3.UGE(max_leaf, 1)
+        has_leaf7 = z3.UGE(max_leaf, 7)
+        sse2 = z3.And(has_leaf1, bit(r1_edx, 26))
+        ssse3_ok = bit(r1_ecx, 9) if check_ssse3 else z3.BoolVal(True)
+        sse41 = z3.And(sse2, ssse3_ok, bit(r1_ecx, 19))
+
+        osxsave = bit(r1_ecx, 27) if check_osxsave else z3.BoolVal(True)
+        avx = bit(r1_ecx, 28)
+        can_xgetbv = z3.And(has_leaf1, osxsave, avx, has_leaf7)
+
+        ymm_ok = ((xcr0 & 0x6) == 0x6) if check_xcr0_avx else z3.BoolVal(True)
+        zmm_ok = ((xcr0 & 0xE6) == 0xE6) if check_xcr0_avx512 else z3.BoolVal(True)
+
+        avx2 = z3.And(can_xgetbv, sse41, ymm_ok, bit(r7_ebx, 5))
+        bw_ok = bit(r7_ebx, 30) if check_avx512bw else z3.BoolVal(True)
+        vl_ok = bit(r7_ebx, 31) if check_avx512vl else z3.BoolVal(True)
+        avx512 = z3.And(avx2, zmm_ok, bit(r7_ebx, 16), bw_ok, vl_ok)
+        return can_xgetbv, sse2, sse41, avx2, avx512
+
+    # Ground-truth hardware #UD-freedom requirements for each dispatched ISA TU:
+    req_xgetbv = z3.And(z3.UGE(max_leaf, 1), bit(r1_ecx, 27))
+    req_sse2 = z3.And(z3.UGE(max_leaf, 1), bit(r1_edx, 26))
+    req_sse41 = z3.And(req_sse2, bit(r1_ecx, 9), bit(r1_ecx, 19))
+    req_avx2 = z3.And(req_sse41, req_xgetbv, bit(r1_ecx, 28), (xcr0 & 0x6) == 0x6, z3.UGE(max_leaf, 7), bit(r7_ebx, 5))
+    req_avx512 = z3.And(req_avx2, (xcr0 & 0xE6) == 0xE6, bit(r7_ebx, 16), bit(r7_ebx, 30), bit(r7_ebx, 31))
+
+    def safety_formula(can_xgetbv, sse2, sse41, avx2, avx512):
+        return z3.And(
+            z3.Implies(can_xgetbv, req_xgetbv),
+            z3.Implies(sse2, req_sse2),
+            z3.Implies(sse41, req_sse41),
+            z3.Implies(avx2, req_avx2),
+            z3.Implies(avx512, req_avx512),
+        )
+
+    expect_unsat("rtcd_ud_freedom_all_paths", z3.Not(safety_formula(*model_rtcd())))
+    expect_sat("rtcd_mutant_drop_osxsave", z3.Not(safety_formula(*model_rtcd(check_osxsave=False))))
+    expect_sat("rtcd_mutant_drop_xcr0_avx", z3.Not(safety_formula(*model_rtcd(check_xcr0_avx=False))))
+    expect_sat("rtcd_mutant_drop_xcr0_avx512", z3.Not(safety_formula(*model_rtcd(check_xcr0_avx512=False))))
+    expect_sat("rtcd_mutant_drop_ssse3", z3.Not(safety_formula(*model_rtcd(check_ssse3=False))))
+    expect_sat("rtcd_mutant_drop_avx512bw", z3.Not(safety_formula(*model_rtcd(check_avx512bw=False))))
+    expect_sat("rtcd_mutant_drop_avx512vl", z3.Not(safety_formula(*model_rtcd(check_avx512vl=False))))
+
+
+def compute_khash() -> str:
+    h = hashlib.sha256()
+    root = pathlib.Path(__file__).resolve().parent.parent
+    for rel in (
+        "tests/verify_hwvideo_z3.py",
+        "include/hwvideo/encoder.hpp",
+        "include/hwvideo/pixel_convert.hpp",
+        "src/simd/pixel_convert.cpp",
+        "src/simd/pixel_convert_internal.hpp",
+    ):
+        p = root / rel
+        if p.is_file():
+            h.update(rel.encode() + b"\x00" + p.read_bytes() + b"\x00")
+    return h.hexdigest()
+
+
+def write_cache_atomic(cache_path: pathlib.Path, payload: dict) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(cache_path.parent), prefix=".tmp_z3_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, sort_keys=True)
+        os.replace(tmp_name, cache_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cache-dir", default="")
+    args = parser.parse_args()
+
+    cache_dir = args.cache_dir or os.environ.get("HWVIDEO_PROOF_CACHE", "")
+    khash = compute_khash() if cache_dir else ""
+    cache_path = pathlib.Path(cache_dir) / f"z3_{khash}.json" if cache_dir else None
+    if cache_path and cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cached.get("status") == "PASS" and cached.get("khash") == khash:
+                print(f"[CACHE HIT] K-hash={khash[:16]} (hwvideo_z3)")
+                return
+        except (OSError, json.JSONDecodeError):
+            pass
+
     prove_crop_and_scale_invariants()
     prove_fit_nv12_even_bounds()
     prove_texture_width_overflow_safety()
@@ -421,7 +536,10 @@ def main() -> None:
     prove_avcc_checked_add_no_overflow()
     prove_nv12_buffer_size_no_overflow()
     prove_simd_pixel_convert_arithmetic()
-    print("All hwvideo Z3 formal proofs + mutant checks PASSED.")
+    prove_rtcd_ud_freedom()
+    if cache_path:
+        write_cache_atomic(cache_path, {"status": "PASS", "tool": "verify_hwvideo_z3", "khash": khash})
+    print("All hwvideo Z3 formal proofs + RTCD #UD-freedom + mutant checks PASSED.")
 
 
 if __name__ == "__main__":

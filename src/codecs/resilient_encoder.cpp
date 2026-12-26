@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <limits>
 #include <thread>
@@ -130,6 +131,89 @@ namespace hwvideo {
             std::deque<FrameMeta> pending_;
             std::optional<EncoderFault> fault_;
         };
+        // Ensures CPU planes in `frame` outlive a detached deadline worker after timeout.
+        // Zero-copy when `keep_alive` is already populated by the caller.
+        [[nodiscard]] bool ensure_host_keep_alive(FrameInput& frame, HostFrameKind kind) {
+            if (kind == HostFrameKind::Nv12) {
+                auto& v = *frame.nv12;
+                if (v.keep_alive)
+                    return true;
+                if (!v.y || !v.uv || v.y_stride < v.width || v.uv_stride < v.width)
+                    return false;
+                const size_t y_bytes = static_cast<size_t>(v.width) * static_cast<size_t>(v.height);
+                const size_t uv_rows = static_cast<size_t>(v.height / 2);
+                const size_t uv_bytes = static_cast<size_t>(v.width) * uv_rows;
+                auto buf = std::make_shared<std::vector<uint8_t>>(y_bytes + uv_bytes);
+                for (int r = 0; r < v.height; ++r) {
+                    std::memcpy(buf->data() + static_cast<size_t>(r) * static_cast<size_t>(v.width),
+                                v.y + static_cast<size_t>(r) * static_cast<size_t>(v.y_stride),
+                                static_cast<size_t>(v.width));
+                }
+                for (size_t r = 0; r < uv_rows; ++r) {
+                    std::memcpy(buf->data() + y_bytes + r * static_cast<size_t>(v.width),
+                                v.uv + r * static_cast<size_t>(v.uv_stride),
+                                static_cast<size_t>(v.width));
+                }
+                v.y = buf->data();
+                v.uv = buf->data() + y_bytes;
+                v.y_stride = v.width;
+                v.uv_stride = v.width;
+                v.keep_alive = std::move(buf);
+                return true;
+            }
+            if (kind == HostFrameKind::Bgra) {
+                auto& v = *frame.bgra;
+                if (v.keep_alive)
+                    return true;
+                const size_t row_bytes = static_cast<size_t>(v.width) * 4u;
+                if (!v.data || static_cast<size_t>(v.stride) < row_bytes)
+                    return false;
+                auto buf = std::make_shared<std::vector<uint8_t>>(row_bytes * static_cast<size_t>(v.height));
+                for (int r = 0; r < v.height; ++r) {
+                    std::memcpy(buf->data() + static_cast<size_t>(r) * row_bytes,
+                                v.data + static_cast<size_t>(r) * static_cast<size_t>(v.stride),
+                                row_bytes);
+                }
+                v.data = buf->data();
+                v.stride = static_cast<int>(row_bytes);
+                v.keep_alive = std::move(buf);
+                return true;
+            }
+            if (kind == HostFrameKind::I420) {
+                auto& v = *frame.i420;
+                if (v.keep_alive)
+                    return true;
+                const int uv_w = v.width / 2;
+                const int uv_h = v.height / 2;
+                if (!v.y || !v.u || !v.v || v.y_stride < v.width || v.u_stride < uv_w || v.v_stride < uv_w)
+                    return false;
+                const size_t y_bytes = static_cast<size_t>(v.width) * static_cast<size_t>(v.height);
+                const size_t u_bytes = static_cast<size_t>(uv_w) * static_cast<size_t>(uv_h);
+                auto buf = std::make_shared<std::vector<uint8_t>>(y_bytes + u_bytes * 2u);
+                for (int r = 0; r < v.height; ++r) {
+                    std::memcpy(buf->data() + static_cast<size_t>(r) * static_cast<size_t>(v.width),
+                                v.y + static_cast<size_t>(r) * static_cast<size_t>(v.y_stride),
+                                static_cast<size_t>(v.width));
+                }
+                for (int r = 0; r < uv_h; ++r) {
+                    std::memcpy(buf->data() + y_bytes + static_cast<size_t>(r) * static_cast<size_t>(uv_w),
+                                v.u + static_cast<size_t>(r) * static_cast<size_t>(v.u_stride),
+                                static_cast<size_t>(uv_w));
+                    std::memcpy(buf->data() + y_bytes + u_bytes + static_cast<size_t>(r) * static_cast<size_t>(uv_w),
+                                v.v + static_cast<size_t>(r) * static_cast<size_t>(v.v_stride),
+                                static_cast<size_t>(uv_w));
+                }
+                v.y = buf->data();
+                v.u = buf->data() + y_bytes;
+                v.v = buf->data() + y_bytes + u_bytes;
+                v.y_stride = v.width;
+                v.u_stride = uv_w;
+                v.v_stride = uv_w;
+                v.keep_alive = std::move(buf);
+                return true;
+            }
+            return false;
+        }
     } // namespace
 
     void HardwareHealth::mark_broken(std::string reason, bool device_lost) {
@@ -503,14 +587,10 @@ namespace hwvideo {
                     return EncodeStatus::InvalidInput;
 
                 const bool native = backend_->native_input(frame);
+                HostFrameKind host_kind = HostFrameKind::None;
                 if (!native) {
-                    const bool valid_nv12 = frame.nv12 && frame.nv12->width == frame.width &&
-                                            frame.nv12->height == frame.height;
-                    const bool valid_bgra = frame.bgra && frame.bgra->width == frame.width &&
-                                            frame.bgra->height == frame.height;
-                    const bool valid_i420 = frame.i420 && frame.i420->width == frame.width &&
-                                            frame.i420->height == frame.height;
-                    if (!valid_nv12 && !valid_bgra && !valid_i420)
+                    host_kind = select_host_frame(frame);
+                    if (host_kind == HostFrameKind::None || host_kind == HostFrameKind::Ambiguous)
                         return EncodeStatus::InvalidInput;
                 }
 
@@ -522,6 +602,10 @@ namespace hwvideo {
                         return status;
                 }
 
+                FrameInput frame_copy = frame;
+                if (!native && !ensure_host_keep_alive(frame_copy, host_kind))
+                    return EncodeStatus::InvalidInput;
+
                 const bool key = force_key || sent_ == 0;
                 if (async_) {
                     async_->expect(FrameMeta{
@@ -532,9 +616,9 @@ namespace hwvideo {
                     });
                 }
 
-                // Capture `frame` by value (including any keep_alive/owner shared_ptrs) so a detached
-                // worker thread after a timeout never dereferences caller stack storage.
-                auto encoded = run(frame_deadline_, [frame_copy = frame, timestamp, key](EncoderBackend& backend) {
+                // Capture `frame_copy` by value (with guaranteed keep_alive / by-value dmabuf & owner)
+                // so a detached worker thread after a timeout never dereferences caller stack storage.
+                auto encoded = run(frame_deadline_, [frame_copy = std::move(frame_copy), timestamp, key](EncoderBackend& backend) {
                     return backend.encode(frame_copy, timestamp, key);
                 });
                 if (!encoded) {

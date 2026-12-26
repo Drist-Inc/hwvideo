@@ -451,11 +451,16 @@ namespace hwvideo {
                 return CVPixelBufferRetain(
                     static_cast<CVPixelBufferRef>(const_cast<void*>(frame.native.handle)));
             }
-            const bool has_nv12 = frame.nv12 && frame.nv12->width == width_ && frame.nv12->height == height_;
-            const bool has_bgra = frame.bgra && frame.bgra->width == width_ && frame.bgra->height == height_;
-            const bool has_i420 = frame.i420 && frame.i420->width == width_ && frame.i420->height == height_;
-            if (!has_nv12 && !has_bgra && !has_i420)
+            const auto host_kind = select_host_frame(frame);
+            if (host_kind == HostFrameKind::None || host_kind == HostFrameKind::Ambiguous || frame.width != width_ ||
+                frame.height != height_)
                 return std::unexpected(EncoderFault::config("VideoToolbox input does not match the session"));
+            std::optional<ColorMatrix> bgra_matrix;
+            if (host_kind == HostFrameKind::Bgra) {
+                bgra_matrix = color_matrix_from_encoder_colour(frame.colour);
+                if (!bgra_matrix)
+                    return std::unexpected(EncoderFault::config("Unsupported color matrix for BGRA->NV12"));
+            }
             CVPixelBufferRef input = nullptr;
             const auto pool = VTCompressionSessionGetPixelBufferPool(session_);
             if (!pool || CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &input) != kCVReturnSuccess)
@@ -469,12 +474,12 @@ namespace hwvideo {
             auto* dst_uv = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(input, 1));
             const int dst_uv_stride = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(input, 1));
             bool converted = false;
-            if (has_nv12) {
+            if (host_kind == HostFrameKind::Nv12) {
                 converted = nv12_copy(*frame.nv12, dst_y, dst_y_stride, dst_uv, dst_uv_stride);
-            } else if (has_bgra) {
+            } else if (host_kind == HostFrameKind::Bgra) {
                 const auto& b = *frame.bgra;
                 converted = rgb32_to_nv12(b.is_rgba ? PixelFormat::Rgba : PixelFormat::Bgra,
-                                          color_matrix_from_encoder_colour(frame.colour),
+                                          *bgra_matrix,
                                           b.data,
                                           b.stride,
                                           dst_y,

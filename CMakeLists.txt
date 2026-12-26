@@ -293,7 +293,7 @@ if(HWVIDEO_BUILD_TESTS)
     hwvideo_apply_flags(bench_pixel_convert)
 
     if(HWVIDEO_ENABLE_SANITIZERS)
-        set_tests_properties(test_discovery_smoke PROPERTIES
+        set_tests_properties(test_discovery_smoke test_pixel_convert PROPERTIES
             ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan.supp"
         )
     endif()

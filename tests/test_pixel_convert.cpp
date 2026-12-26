@@ -1,8 +1,15 @@
 #include "hwvideo/encoder.hpp"
+#include "hwvideo/ffmpeg_api.hpp"
 #include "hwvideo/frame_geometry.hpp"
 #include "hwvideo/pixel_convert.hpp"
 #include "simd/pixel_convert_internal.hpp"
 #include "test_check.hpp"
+
+#if defined(__linux__) && defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
+extern "C" {
+#include <libavutil/hwcontext_drm.h>
+}
+#endif
 
 #include <algorithm>
 #include <array>
@@ -273,6 +280,44 @@ namespace {
         for (uint8_t v : uv_out)
             HWVIDEO_CHECK(v == 128);
 
+        // Sharp horizontal gradient bilinear accuracy test (P1-6: 5120 -> 3440 has no accumulated drift)
+        {
+            constexpr int kGradSw = 5120;
+            constexpr int kGradSh = 4;
+            constexpr int kGradDw = 3440;
+            constexpr int kGradDh = 4;
+            std::vector<uint8_t> gsrc(static_cast<size_t>(kGradSw) * kGradSh * 4u);
+            for (int y = 0; y < kGradSh; ++y) {
+                for (int x = 0; x < kGradSw; ++x) {
+                    const uint8_t val = static_cast<uint8_t>((x * 255) / (kGradSw - 1));
+                    uint8_t* p = gsrc.data() + (static_cast<size_t>(y) * kGradSw + static_cast<size_t>(x)) * 4u;
+                    p[0] = val;
+                    p[1] = val;
+                    p[2] = val;
+                    p[3] = 255;
+                }
+            }
+            std::vector<uint8_t> gy(static_cast<size_t>(kGradDw) * kGradDh);
+            std::vector<uint8_t> guv(static_cast<size_t>(kGradDw) * (kGradDh / 2));
+            HWVIDEO_CHECK(rgb32_to_nv12_bilinear(PixelFormat::Bgra, ColorMatrix::Bt709Full, gsrc.data(), kGradSw * 4,
+                                                 kGradSw, kGradSh, gy.data(), kGradDw, guv.data(), kGradDw, kGradDw,
+                                                 kGradDh));
+            // Check right edge (dx = 3438) against exact floating-point position: must be within <= 1 code level!
+            const double ideal_x = ((3438.5 * kGradSw) / kGradDw) - 0.5;
+            const int expected_val = static_cast<int>((ideal_x * 255.0) / (kGradSw - 1) + 0.5);
+            const int actual_val = gy[3438];
+            HWVIDEO_CHECK(std::abs(actual_val - expected_val) <= 1);
+        }
+
+        // P1-5: BT.2020 must NOT silently map to BT.709
+        HWVIDEO_CHECK(!color_matrix_from_video_color(VideoColor::Bt2020Limited).has_value());
+        HWVIDEO_CHECK(!color_matrix_from_video_color(VideoColor::Bt2020Full).has_value());
+        HWVIDEO_CHECK(color_matrix_from_video_color(VideoColor::Bt709Limited) == ColorMatrix::Bt709Limited);
+        HWVIDEO_CHECK(!color_matrix_from_encoder_colour(EncoderColour{.matrix = 9}).has_value());
+        HWVIDEO_CHECK(color_matrix_from_encoder_colour(EncoderColour{.matrix = 1}) == ColorMatrix::Bt709Limited);
+        HWVIDEO_CHECK(color_matrix_from_encoder_colour(EncoderColour{.matrix = 6, .full_range = true}) ==
+                      ColorMatrix::Bt601Full);
+
         // Invalid input guards
         HWVIDEO_CHECK(!rgb32_to_nv12(PixelFormat::Bgra, ColorMatrix::Bt709Limited, nullptr, 8, y_out.data(), 2,
                                      uv_out.data(), 2, 2, 2));
@@ -283,17 +328,64 @@ namespace {
         HWVIDEO_CHECK(!rgb32_to_nv12_downscale_2x(PixelFormat::Bgra, ColorMatrix::Bt709Limited, src.data(), 16,
                                                   y_out.data(), 2, uv_out.data(), 2, kMaxFrameDimension, 2));
 
-        // DmaBufFrameDesc handle validation
+        // P0-1 + P1-2: Strict DmaBufFrameDesc object/plane/bounds validation
         DmaBufFrameDesc dmabuf{};
-        dmabuf.drm_format = 0x3231564Eu;
+        dmabuf.drm_format = kDrmFormatNv12;
         dmabuf.width = 1920;
         dmabuf.height = 1080;
+        dmabuf.object_count = 1;
+        dmabuf.objects[0] = DmaBufObjectDesc{.fd = 3, .size = 1920u * 1080u * 3u / 2u, .modifier = kDrmFormatModLinear};
         dmabuf.plane_count = 2;
-        const auto h_ok = NativeFrameHandle::from_dmabuf(&dmabuf);
+        dmabuf.planes[0] = DmaBufPlaneDesc{.object_index = 0, .offset = 0, .pitch = 1920};
+        dmabuf.planes[1] = DmaBufPlaneDesc{.object_index = 0, .offset = 1920u * 1080u, .pitch = 1920};
+        const auto h_ok = NativeFrameHandle::from_dmabuf(dmabuf);
         HWVIDEO_CHECK(h_ok.valid());
         HWVIDEO_CHECK(h_ok.kind == NativeFrameKind::DmaBuf);
-        dmabuf.plane_count = 0;
-        HWVIDEO_CHECK(!NativeFrameHandle::from_dmabuf(&dmabuf).valid());
+        HWVIDEO_CHECK(h_ok.dmabuf.has_value());
+        HWVIDEO_CHECK(h_ok.handle == nullptr); // stored by value, never a stack pointer!
+
+        // Negative cases: fd < 0, size == 0, object_count != 1, plane exceeds object size, bad object_index
+        {
+            auto bad = dmabuf;
+            bad.objects[0].fd = -1;
+            HWVIDEO_CHECK(!NativeFrameHandle::from_dmabuf(bad).valid());
+        }
+        {
+            auto bad = dmabuf;
+            bad.objects[0].size = 1920u * 1080u; // too small for UV plane
+            HWVIDEO_CHECK(!NativeFrameHandle::from_dmabuf(bad).valid());
+        }
+        {
+            auto bad = dmabuf;
+            bad.object_count = 2;
+            HWVIDEO_CHECK(!NativeFrameHandle::from_dmabuf(bad).valid());
+        }
+        {
+            auto bad = dmabuf;
+            bad.planes[1].object_index = 1;
+            HWVIDEO_CHECK(!NativeFrameHandle::from_dmabuf(bad).valid());
+        }
+
+        // P1-10: select_host_frame rejects ambiguous multi-representation FrameInput
+        {
+            FrameInput amb{};
+            amb.width = 2;
+            amb.height = 2;
+            amb.nv12 = Nv12FrameView{.y = y_out.data(),
+                                     .uv = uv_out.data(),
+                                     .y_stride = 2,
+                                     .uv_stride = 2,
+                                     .width = 2,
+                                     .height = 2,
+                                     .keep_alive = {}};
+            amb.bgra = BgraFrameView{.data = src.data(),
+                                     .stride = 8,
+                                     .width = 2,
+                                     .height = 2,
+                                     .is_rgba = false,
+                                     .keep_alive = {}};
+            HWVIDEO_CHECK(select_host_frame(amb) == HostFrameKind::Ambiguous);
+        }
     }
 
     void test_multithreaded_determinism() {
@@ -424,6 +516,64 @@ namespace {
     }
 #endif
 
+    void test_drm_prime_av_frame_ref() {
+#if defined(__linux__) && defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
+        auto api = load_ffmpeg_api();
+        if (!api)
+            return;
+        HWVIDEO_CHECK(api->av_buffer_create != nullptr);
+
+        // P0-2 regression test: reference-counted AVBufferRef backing for AV_PIX_FMT_DRM_PRIME
+        // allows av_frame_clone()/av_frame_ref() to succeed (0 / OK) and invokes the release
+        // callback exactly once when the last AVFrame reference is unreffed.
+        struct Backing {
+            AVDRMFrameDescriptor drm{};
+            int* freed_counter = nullptr;
+        };
+        int freed = 0;
+        auto* backing = new Backing{};
+        backing->freed_counter = &freed;
+        backing->drm.nb_objects = 1;
+        backing->drm.objects[0].fd = 3;
+        backing->drm.objects[0].size = 64u * 64u * 3u / 2u;
+        backing->drm.nb_layers = 1;
+        backing->drm.layers[0].format = kDrmFormatNv12;
+        backing->drm.layers[0].nb_planes = 2;
+        backing->drm.layers[0].planes[0] = {0, 0, 64};
+        backing->drm.layers[0].planes[1] = {0, 64 * 64, 64};
+
+        auto free_cb = [](void* opaque, uint8_t*) {
+            auto* b = static_cast<Backing*>(opaque);
+            ++(*b->freed_counter);
+            delete b;
+        };
+        AVBufferRef* ref = api->av_buffer_create(reinterpret_cast<uint8_t*>(&backing->drm),
+                                                 static_cast<int>(sizeof(AVDRMFrameDescriptor)),
+                                                 free_cb,
+                                                 backing,
+                                                 AV_BUFFER_FLAG_READONLY);
+        HWVIDEO_CHECK(ref != nullptr);
+
+        AVFrame* src = api->av_frame_alloc();
+        HWVIDEO_CHECK(src != nullptr);
+        src->format = AV_PIX_FMT_DRM_PRIME;
+        src->width = 64;
+        src->height = 64;
+        src->buf[0] = ref;
+        src->data[0] = ref->data;
+
+        AVFrame* cloned = api->av_frame_clone(src);
+        HWVIDEO_CHECK(cloned != nullptr);
+        HWVIDEO_CHECK(freed == 0);
+
+        api->av_frame_free(&src);
+        HWVIDEO_CHECK(freed == 0); // clone still holds ref!
+
+        api->av_frame_free(&cloned);
+        HWVIDEO_CHECK(freed == 1); // freed exactly once!
+#endif
+    }
+
 } // namespace
 
 int main() {
@@ -433,6 +583,7 @@ int main() {
     test_differential_downscale_2x();
     test_differential_i420_nv12();
     test_bilinear_and_validation();
+    test_drm_prime_av_frame_ref();
     test_multithreaded_determinism();
 #if defined(__unix__) || defined(__APPLE__)
     test_guard_pages();

@@ -55,31 +55,60 @@ namespace hwvideo {
         };
 
         constexpr std::string_view kNodePrefix = "vaapi:/dev/dri/renderD";
-        constexpr uint32_t kDrmFormatNv12 = 0x3231564Eu; // DRM_FORMAT_NV12 ('N','V','1','2')
 
         bool is_vaapi_dmabuf_nv12(const FrameInput& frame) noexcept {
-            if (!frame.native.valid() || frame.native.kind != NativeFrameKind::DmaBuf)
+            if (!frame.native.valid() || frame.native.kind != NativeFrameKind::DmaBuf || !frame.native.dmabuf)
                 return false;
-            const auto* desc = static_cast<const DmaBufFrameDesc*>(frame.native.handle);
-            return desc && desc->drm_format == kDrmFormatNv12 && desc->plane_count >= 1 && desc->plane_count <= 2 &&
-                   desc->width == frame.width && desc->height == frame.height;
+            const auto& desc = *frame.native.dmabuf;
+            return valid_dmabuf_nv12_desc(desc) && desc.width == frame.width && desc.height == frame.height;
         }
 
-        bool wait_acquire_sync(int sync_fd) noexcept {
+        enum class SyncWaitResult : uint8_t
+        {
+            Ready,
+            Timeout,
+            InvalidFd,
+            PollError,
+        };
+
+        SyncWaitResult wait_acquire_sync(int sync_fd) noexcept {
             if (sync_fd < 0)
-                return true;
-            pollfd pfd{};
-            pfd.fd = sync_fd;
-            pfd.events = POLLIN;
+                return SyncWaitResult::Ready;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
             for (;;) {
-                const int rc = ::poll(&pfd, 1, 100);
-                if (rc > 0)
-                    return (pfd.revents & POLLIN) != 0;
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline)
+                    return SyncWaitResult::Timeout;
+                const auto remaining_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                const int timeout_ms = static_cast<int>(std::max<int64_t>(1, remaining_ms));
+                pollfd pfd{};
+                pfd.fd = sync_fd;
+                pfd.events = POLLIN;
+                const int rc = ::poll(&pfd, 1, timeout_ms);
+                if (rc > 0) {
+                    if ((pfd.revents & POLLNVAL) != 0)
+                        return SyncWaitResult::InvalidFd;
+                    if ((pfd.revents & (POLLERR | POLLHUP)) != 0)
+                        return SyncWaitResult::PollError;
+                    if ((pfd.revents & POLLIN) != 0)
+                        return SyncWaitResult::Ready;
+                    return SyncWaitResult::PollError;
+                }
                 if (rc == 0)
-                    return false;
+                    return SyncWaitResult::Timeout;
                 if (errno != EINTR)
-                    return false;
+                    return errno == EBADF ? SyncWaitResult::InvalidFd : SyncWaitResult::PollError;
             }
+        }
+
+        struct DrmPrimeBacking {
+            AVDRMFrameDescriptor drm{};
+            std::shared_ptr<const void> owner;
+        };
+
+        void drm_prime_free(void* opaque, uint8_t*) noexcept {
+            delete static_cast<DrmPrimeBacking*>(opaque);
         }
 
         VaapiBackend::VaapiBackend(std::string id, std::shared_ptr<const FfmpegApi> api)
@@ -207,48 +236,76 @@ namespace hwvideo {
             api_->av_frame_unref(mapped_);
 
             if (is_vaapi_dmabuf_nv12(input)) {
-                const auto* desc = static_cast<const DmaBufFrameDesc*>(input.native.handle);
-                if (!wait_acquire_sync(desc->acquire_sync_fd))
-                    return std::unexpected(EncoderFault::device("VA-API DMA-BUF acquire sync timed out"));
-                AVDRMFrameDescriptor drm{};
-                drm.nb_objects = desc->plane_count;
-                for (uint8_t i = 0; i < desc->plane_count; ++i) {
-                    drm.objects[i].fd = desc->planes[i].fd;
-                    drm.objects[i].size = 0;
-                    drm.objects[i].format_modifier = desc->modifier;
+                const auto& desc = *input.native.dmabuf;
+                switch (wait_acquire_sync(desc.acquire_sync_fd)) {
+                case SyncWaitResult::Ready:
+                    break;
+                case SyncWaitResult::Timeout:
+                    return std::unexpected(EncoderFault::config("VA-API DMA-BUF acquire sync timed out"));
+                case SyncWaitResult::InvalidFd:
+                    return std::unexpected(EncoderFault::config("VA-API DMA-BUF acquire sync fd is invalid"));
+                case SyncWaitResult::PollError:
+                    return std::unexpected(EncoderFault::config("VA-API DMA-BUF acquire sync signaled error"));
                 }
-                drm.nb_layers = 1;
-                drm.layers[0].format = desc->drm_format;
-                drm.layers[0].nb_planes = desc->plane_count;
-                for (uint8_t i = 0; i < desc->plane_count; ++i) {
-                    drm.layers[0].planes[i].object_index = i;
-                    drm.layers[0].planes[i].offset = static_cast<ptrdiff_t>(desc->planes[i].offset);
-                    drm.layers[0].planes[i].pitch = static_cast<ptrdiff_t>(desc->planes[i].stride);
+
+                // Allocate a reference-counted AVBufferRef holding both AVDRMFrameDescriptor and
+                // input.native.owner so av_frame_ref() inside ff_hwframe_map_create() succeeds and
+                // keeps the underlying capture surface & borrowed FDs alive until VA-API unrefs it.
+                auto* backing = new DrmPrimeBacking{};
+                backing->owner = input.native.owner;
+                backing->drm.nb_objects = desc.object_count;
+                for (uint8_t i = 0; i < desc.object_count; ++i) {
+                    backing->drm.objects[i].fd = desc.objects[i].fd;
+                    backing->drm.objects[i].size = static_cast<size_t>(desc.objects[i].size);
+                    backing->drm.objects[i].format_modifier = desc.objects[i].modifier;
                 }
+                backing->drm.nb_layers = 1;
+                backing->drm.layers[0].format = desc.drm_format;
+                backing->drm.layers[0].nb_planes = desc.plane_count;
+                for (uint8_t i = 0; i < desc.plane_count; ++i) {
+                    backing->drm.layers[0].planes[i].object_index = static_cast<int>(desc.planes[i].object_index);
+                    backing->drm.layers[0].planes[i].offset = static_cast<ptrdiff_t>(desc.planes[i].offset);
+                    backing->drm.layers[0].planes[i].pitch = static_cast<ptrdiff_t>(desc.planes[i].pitch);
+                }
+
+                AVBufferRef* drm_ref = api_->av_buffer_create(reinterpret_cast<uint8_t*>(&backing->drm),
+                                                              static_cast<int>(sizeof(AVDRMFrameDescriptor)),
+                                                              &drm_prime_free,
+                                                              backing,
+                                                              AV_BUFFER_FLAG_READONLY);
+                if (!drm_ref) {
+                    delete backing;
+                    return std::unexpected(EncoderFault::config("Cannot allocate DRM PRIME AVBufferRef"));
+                }
+
                 mapped_->format = AV_PIX_FMT_DRM_PRIME;
-                mapped_->width = desc->width;
-                mapped_->height = desc->height;
-                mapped_->data[0] = reinterpret_cast<uint8_t*>(&drm);
+                mapped_->width = desc.width;
+                mapped_->height = desc.height;
+                mapped_->buf[0] = drm_ref;
+                mapped_->data[0] = drm_ref->data;
+
                 hardware_->format = AV_PIX_FMT_VAAPI;
-                hardware_->width = desc->width;
-                hardware_->height = desc->height;
+                hardware_->width = desc.width;
+                hardware_->height = desc.height;
                 hardware_->hw_frames_ctx = api_->av_buffer_ref(pool_);
-                if (!hardware_->hw_frames_ctx)
+                if (!hardware_->hw_frames_ctx) {
+                    api_->av_frame_unref(mapped_);
                     return std::unexpected(EncoderFault::config("Cannot reference VA-API frame pool"));
+                }
                 const int map_status = api_->av_hwframe_map(hardware_, mapped_, AV_HWFRAME_MAP_READ);
-                mapped_->data[0] = nullptr;
                 api_->av_frame_unref(mapped_);
                 if (map_status < 0)
                     return ffmpeg_fault("VA-API zero-copy DMA-BUF map failed", map_status);
             } else {
-                const bool has_nv12 = input.nv12 && input.nv12->width == context_->width &&
-                                      input.nv12->height == context_->height;
-                const bool has_bgra = input.bgra && input.bgra->width == context_->width &&
-                                      input.bgra->height == context_->height;
-                const bool has_i420 = input.i420 && input.i420->width == context_->width &&
-                                      input.i420->height == context_->height;
-                if (!has_nv12 && !has_bgra && !has_i420)
+                const auto host_kind = select_host_frame(input);
+                if (host_kind == HostFrameKind::None || host_kind == HostFrameKind::Ambiguous)
                     return std::unexpected(EncoderFault::config("VA-API input does not match the session"));
+                std::optional<ColorMatrix> bgra_matrix;
+                if (host_kind == HostFrameKind::Bgra) {
+                    bgra_matrix = color_matrix_from_encoder_colour(input.colour);
+                    if (!bgra_matrix)
+                        return std::unexpected(EncoderFault::config("Unsupported color matrix for BGRA->NV12"));
+                }
                 if (const int status = api_->av_hwframe_get_buffer(pool_, hardware_, 0); status < 0)
                     return ffmpeg_fault("VA-API frame upload failed", status);
                 mapped_->format = AV_PIX_FMT_NV12;
@@ -261,13 +318,13 @@ namespace hwvideo {
                     return std::unexpected(EncoderFault::config("VA-API mapped surface has null planes"));
                 }
                 bool converted = false;
-                if (has_nv12) {
+                if (host_kind == HostFrameKind::Nv12) {
                     converted = nv12_copy(*input.nv12, mapped_->data[0], mapped_->linesize[0], mapped_->data[1],
                                           mapped_->linesize[1]);
-                } else if (has_bgra) {
+                } else if (host_kind == HostFrameKind::Bgra) {
                     const auto& bgra = *input.bgra;
                     converted = rgb32_to_nv12(bgra.is_rgba ? PixelFormat::Rgba : PixelFormat::Bgra,
-                                              color_matrix_from_encoder_colour(input.colour),
+                                              *bgra_matrix,
                                               bgra.data,
                                               bgra.stride,
                                               mapped_->data[0],

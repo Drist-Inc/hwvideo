@@ -63,7 +63,9 @@ namespace {
         bool hang_done = false;
         std::atomic<uint8_t> last_y_byte{0};
 
-        bool native_input(const FrameInput&) const override { return false; }
+        bool native_input(const FrameInput& frame) const override {
+            return frame.native.valid() && frame.native.kind == NativeFrameKind::DmaBuf;
+        }
         bool deliver_later(EncodedOutput) override { return false; }
 
         std::expected<void, EncoderFault> open(const EncoderSettings&) override {
@@ -77,10 +79,17 @@ namespace {
             if (hang_encode.load()) {
                 std::unique_lock lock(hang_mutex);
                 hang_cv.wait_for(lock, std::chrono::seconds(2), [this] { return release_hang; });
-                // Read frame planes AFTER caller has already timed out and left scope:
+                // Read frame planes / dmabuf descriptor AFTER caller has already timed out and left scope:
                 // catches stack/buffer UAF under ASan if FrameInput or keep_alive was not retained.
                 if (frame.i420 && frame.i420->y)
                     last_y_byte.store(frame.i420->y[0], std::memory_order_relaxed);
+                else if (frame.nv12 && frame.nv12->y)
+                    last_y_byte.store(frame.nv12->y[0], std::memory_order_relaxed);
+                else if (frame.bgra && frame.bgra->data)
+                    last_y_byte.store(frame.bgra->data[0], std::memory_order_relaxed);
+                else if (frame.native.dmabuf)
+                    last_y_byte.store(static_cast<uint8_t>(frame.native.dmabuf->objects[0].fd),
+                                      std::memory_order_relaxed);
                 hang_done = true;
                 hang_cv.notify_all();
                 return std::unexpected(EncoderFault{"hung", false});
@@ -308,6 +317,75 @@ int main() {
             HWVIDEO_CHECK(backend->hang_cv.wait_for(lock, std::chrono::seconds(2), [&] { return backend->hang_done; }));
         }
         HWVIDEO_CHECK(backend->last_y_byte.load() == 0x10);
+    }
+
+    // 4b. P0-3: Timeout-detach lifetime safety for unowned NV12, BGRA, and stack DmaBufFrameDesc
+    {
+        auto test_unowned_timeout = [](int mode) {
+            auto backend = std::make_shared<MockBackend>();
+            backend->hang_encode = true;
+            auto health = std::make_shared<HardwareHealth>();
+            ResilientEncoder enc([backend] { return backend; }, health);
+            HWVIDEO_CHECK(enc.configure({
+                .codec = VideoCodec::H264,
+                .width = 64,
+                .height = 64,
+                .start_bitrate_bps = 1'000'000,
+                .max_fps = 30.0,
+                .init_deadline = std::chrono::milliseconds(200),
+                .frame_deadline = std::chrono::milliseconds(40),
+            }).has_value());
+
+            {
+                // Backing vectors & DmaBufFrameDesc live ONLY in this inner scope (destroyed on timeout!).
+                std::vector<uint8_t> y_plane(64u * 64u, 0x22);
+                std::vector<uint8_t> uv_plane(64u * 32u, 0x80);
+                std::vector<uint8_t> bgra_plane(64u * 64u * 4u, 0x44);
+                FrameInput scoped{};
+                scoped.width = 64;
+                scoped.height = 64;
+                if (mode == 0) {
+                    scoped.nv12 = Nv12FrameView{.y = y_plane.data(),
+                                                .uv = uv_plane.data(),
+                                                .y_stride = 64,
+                                                .uv_stride = 64,
+                                                .width = 64,
+                                                .height = 64,
+                                                .keep_alive = {}};
+                } else if (mode == 1) {
+                    scoped.bgra = BgraFrameView{.data = bgra_plane.data(),
+                                                .stride = 64 * 4,
+                                                .width = 64,
+                                                .height = 64,
+                                                .is_rgba = false,
+                                                .keep_alive = {}};
+                } else {
+                    DmaBufFrameDesc stack_desc{};
+                    stack_desc.drm_format = kDrmFormatNv12;
+                    stack_desc.width = 64;
+                    stack_desc.height = 64;
+                    stack_desc.object_count = 1;
+                    stack_desc.objects[0] = DmaBufObjectDesc{.fd = 7, .size = 64u * 64u * 3u / 2u, .modifier = 0};
+                    stack_desc.plane_count = 2;
+                    stack_desc.planes[0] = DmaBufPlaneDesc{.object_index = 0, .offset = 0, .pitch = 64};
+                    stack_desc.planes[1] = DmaBufPlaneDesc{.object_index = 0, .offset = 64u * 64u, .pitch = 64};
+                    scoped.native = NativeFrameHandle::from_dmabuf(stack_desc);
+                }
+                HWVIDEO_CHECK(enc.encode(scoped, 100, false) == EncodeStatus::FallbackSoftware);
+            }
+            {
+                std::unique_lock lock(backend->hang_mutex);
+                backend->release_hang = true;
+                backend->hang_cv.notify_all();
+                HWVIDEO_CHECK(
+                    backend->hang_cv.wait_for(lock, std::chrono::seconds(2), [&] { return backend->hang_done; }));
+            }
+            const uint8_t expected_byte = (mode == 0) ? 0x22 : (mode == 1 ? 0x44 : 7);
+            HWVIDEO_CHECK(backend->last_y_byte.load() == expected_byte);
+        };
+        test_unowned_timeout(0);
+        test_unowned_timeout(1);
+        test_unowned_timeout(2);
     }
 
     // 5. Genuine out-of-band asynchronous delivery (ordering, drops, keyframe fault)

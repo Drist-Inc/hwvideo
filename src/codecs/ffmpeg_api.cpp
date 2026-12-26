@@ -76,6 +76,7 @@ namespace hwvideo {
             api.av_frame_unref = symbol<decltype(api.av_frame_unref)>(api.avutil, "av_frame_unref");
             api.av_frame_clone = symbol<decltype(api.av_frame_clone)>(api.avutil, "av_frame_clone");
             api.av_frame_get_buffer = symbol<decltype(api.av_frame_get_buffer)>(api.avutil, "av_frame_get_buffer");
+            api.av_buffer_create = symbol<decltype(api.av_buffer_create)>(api.avutil, "av_buffer_create");
             api.av_buffer_ref = symbol<decltype(api.av_buffer_ref)>(api.avutil, "av_buffer_ref");
             api.av_buffer_unref = symbol<decltype(api.av_buffer_unref)>(api.avutil, "av_buffer_unref");
             api.av_hwdevice_ctx_alloc =
@@ -100,7 +101,8 @@ namespace hwvideo {
                    api.avcodec_receive_frame && api.avcodec_send_frame && api.avcodec_receive_packet &&
                    api.avcodec_get_hw_frames_parameters && api.av_packet_alloc && api.av_packet_free &&
                    api.av_packet_unref && api.av_frame_alloc && api.av_frame_free && api.av_frame_unref &&
-                   api.av_frame_clone && api.av_frame_get_buffer && api.av_buffer_ref && api.av_buffer_unref &&
+                   api.av_frame_clone && api.av_frame_get_buffer && api.av_buffer_create && api.av_buffer_ref &&
+                   api.av_buffer_unref &&
                    api.av_hwdevice_ctx_alloc && api.av_hwdevice_ctx_init && api.av_hwdevice_ctx_create &&
                    api.av_hwframe_ctx_alloc && api.av_hwframe_ctx_init && api.av_hwframe_get_buffer &&
                    api.av_hwframe_map && api.av_hwframe_transfer_data && api.av_opt_set_int && api.av_dict_set &&
