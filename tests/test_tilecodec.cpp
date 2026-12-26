@@ -1,6 +1,7 @@
 #include "hwvideo/tilecodec.h"
 #include "hwvideo/hybrid_pipeline.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cmath>
