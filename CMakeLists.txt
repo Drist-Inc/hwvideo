@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 project(hwvideo VERSION 0.3.8 LANGUAGES CXX)
 
+include(cmake/ReproducibleBuild.cmake)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
