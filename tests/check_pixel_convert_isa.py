@@ -75,8 +75,23 @@ BMI_MNEMONICS = {
 }
 
 POST_SSE2_MNEMONICS = {
-    "pshufb", "pblendw", "pblendvb", "palignr", "pinsrb", "pextrb",
-    "packusdw", "pmaxsd", "pminsd", "pmuldq", "pmulld", "phaddw", "phaddd",
+    "addsubpd", "addsubps", "haddpd", "haddps", "hsubpd", "hsubps",
+    "lddqu", "movddup", "movshdup", "movsldup",
+    "pabsb", "pabsd", "pabsw", "palignr", "phaddd", "phaddsw", "phaddw",
+    "phsubd", "phsubsw", "phsubw", "pmaddubsw", "pmulhrsw", "pshufb",
+    "psignb", "psignd", "psignw",
+    "blendpd", "blendps", "blendvpd", "blendvps", "pblendw", "pblendvb",
+    "pinsrb", "pinsrd", "pinsrq", "pextrb", "pextrd", "pextrq",
+    "packusdw", "pcmpeqq", "pmaxsb", "pmaxsd", "pmaxud", "pmaxuw",
+    "pminsb", "pminsd", "pminud", "pminuw",
+    "pmovsxbd", "pmovsxbq", "pmovsxbw", "pmovsxdq", "pmovsxwd", "pmovsxwq",
+    "pmovzxbd", "pmovzxbq", "pmovzxbw", "pmovzxdq", "pmovzxwd", "pmovzxwq",
+    "pmuldq", "pmulld", "ptest", "roundpd", "roundps", "roundsd", "roundss",
+    "crc32", "crc32b", "crc32w", "crc32l", "crc32q",
+    "pcmpestri", "pcmpestrm", "pcmpistri", "pcmpistrm", "pcmpgtq",
+    "popcnt", "popcntw", "popcntl", "popcntq",
+    "aesenc", "aesenclast", "aesdec", "aesdeclast", "aesimc", "aeskeygenassist",
+    "pclmulqdq",
 }
 
 LEGACY_SSE_OPCODES = {
@@ -93,12 +108,22 @@ HEX_ADDR_RE = re.compile(r"0[xX][0-9a-fA-F]+")
 INSN_LINE_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s+((?:[0-9a-fA-F]{2}\s+)+)\s*([a-zA-Z].*)$")
 
 
+def is_compat_bsf_tzcnt(raw_bytes: list[int]) -> bool:
+    """F3 [REX] 0F BC executes as BSF on pre-BMI1 CPUs (valid on baseline x86-64)."""
+    if len(raw_bytes) >= 3 and raw_bytes[0] == 0xF3:
+        if raw_bytes[1] == 0x0F and raw_bytes[2] == 0xBC:
+            return True
+        if len(raw_bytes) >= 4 and 0x40 <= raw_bytes[1] <= 0x4F and raw_bytes[2] == 0x0F and raw_bytes[3] == 0xBC:
+            return True
+    return False
+
+
 def classify_insn(raw_bytes: list[int], mn: str) -> dict[str, bool]:
     is_vex = bool(raw_bytes) and raw_bytes[0] in (0xC4, 0xC5)
     is_evex = bool(raw_bytes) and raw_bytes[0] == 0x62
     is_avx512bw = (is_evex and mn in AVX512BW_MNEMONICS) or (mn in AVX512BW_OPMASK_MNEMONICS)
     is_avx512dq = (is_evex and mn in AVX512DQ_MNEMONICS) or (mn in AVX512DQ_OPMASK_MNEMONICS)
-    is_bmi = mn in BMI_MNEMONICS
+    is_bmi = (mn in BMI_MNEMONICS) and not is_compat_bsf_tzcnt(raw_bytes)
     is_post_sse2 = (not is_vex and not is_evex) and (mn in POST_SSE2_MNEMONICS)
     # Detect legacy non-VEX/EVEX SSE vector instruction (0F <opc> with optional 66/F2/F3 prefix).
     idx = 0
@@ -139,7 +164,9 @@ def decoder_self_test() -> None:
     assert INSN_LINE_RE.match("  7c6:\t62 08 ") is None
 
 
-def parse_and_audit(objdump: str, archive: str) -> tuple[dict[str, list[str]], str, str]:
+def parse_archive_objects(
+    objdump: str, archive: str, pattern: str, khasher: "hashlib._Hash"
+) -> tuple[dict[str, list[str]], str]:
     cmd = [objdump, "-d", archive]
     if "llvm" not in pathlib.Path(objdump).name.lower():
         cmd = [objdump, "-dw", archive]
@@ -147,15 +174,13 @@ def parse_and_audit(objdump: str, archive: str) -> tuple[dict[str, list[str]], s
     objects: dict[str, list[str]] = {}
     architecture = ""
     current = None
-    khasher = hashlib.sha256()
-    khasher.update(pathlib.Path(__file__).read_bytes())
-    khasher.update(b"\x00")
+    obj_re = re.compile(pattern)
 
     for line in assembly.splitlines():
         if "file format" in line:
-            match = re.search(r"\b(pixel_convert(?:_sse2|_sse41|_avx2|_avx512)?)\.cpp\.o(?:bj)?\)?:", line)
+            match = obj_re.search(line)
             current = objects.setdefault(match[1], []) if match else None
-            if match and match[1] == "pixel_convert":
+            if match and not architecture:
                 architecture = line.split("file format", 1)[1]
             if match:
                 khasher.update(f"==={match[1]}===\n".encode())
@@ -165,7 +190,7 @@ def parse_and_audit(objdump: str, archive: str) -> tuple[dict[str, list[str]], s
                 raw_hex = " ".join(m[1].split())
                 insn = HEX_ADDR_RE.sub("0x?", COMMENT_RE.sub("", m[2]).strip())
                 khasher.update(f"{raw_hex}|{insn.lower()}\n".encode())
-    return objects, architecture, khasher.hexdigest()
+    return objects, architecture
 
 
 def analyze_tu(lines: list[str]) -> tuple[dict[str, int], str]:
@@ -209,15 +234,124 @@ def write_cache_atomic(cache_path: pathlib.Path, payload: dict) -> None:
         raise
 
 
+def check_tc_dispatch_contract(dispatch_path: pathlib.Path) -> None:
+    """Verify tc_dispatch.cpp CPUID/XCR0 checks match AVX2 + AVX-512F/BW/VL TU policies."""
+    require(dispatch_path.is_file(), f"missing tilecodec dispatch source: {dispatch_path}")
+    src = dispatch_path.read_text(encoding="utf-8")
+    m = re.search(r"detect_impl\s*\(\s*\)\s*\{", src)
+    require(m is not None, "tc_dispatch.cpp missing detect_impl()")
+    depth = 0
+    start = m.end() - 1
+    body = None
+    for i in range(start, len(src)):
+        if src[i] == "{":
+            depth += 1
+        elif src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                body = src[start:i + 1]
+                break
+    require(body is not None, "tc_dispatch.cpp unterminated detect_impl()")
+    reqs = [
+        ("max_leaf >= 1", r"max_leaf\s*>=\s*1"),
+        ("OSXSAVE (CPUID.1:ECX[27])", r"1u\s*<<\s*27"),
+        ("AVX (CPUID.1:ECX[28])", r"1u\s*<<\s*28"),
+        ("max_leaf >= 7", r"max_leaf\s*>=\s*7"),
+        ("XCR0 0x6 (XMM+YMM)", r"0x0?6u"),
+        ("XCR0 0xE6 (XMM+YMM+opmask+ZMM)", r"0x[eE]6u"),
+        ("AVX2 (CPUID.7.0:EBX[5])", r"1u\s*<<\s*5"),
+        ("AVX512F (CPUID.7.0:EBX[16])", r"1u\s*<<\s*16"),
+        ("AVX512BW (CPUID.7.0:EBX[30])", r"1u\s*<<\s*30"),
+        ("AVX512VL (CPUID.7.0:EBX[31])", r"1u\s*<<\s*31"),
+    ]
+    for label, pat in reqs:
+        require(re.search(pat, body) is not None, f"tc_dispatch.cpp detect_impl() missing: {label}")
+
+
+def audit_tilecodec(
+    tc_objects: dict[str, list[str]], tc_arch: str, tc_dispatch: str
+) -> None:
+    if "aarch64" in tc_arch or "arm64" in tc_arch:
+        neon_lines = tc_objects.get("tc_neon", [])
+        require(bool(neon_lines), "missing tc_neon object in hwvideo_tilecodec")
+        neon_asm = "\n".join(neon_lines)
+        require(re.search(r"\b(ld4|st4)\b", neon_asm) is not None, "tc_neon missing NEON ld4/st4")
+        print("hwvideo_tilecodec ARM64 NEON ISA purity checks passed")
+        return
+
+    baseline_names = ("tc_dispatch", "tc_scalar", "tc_entropy", "tc_codec", "hybrid_pipeline")
+    for name in baseline_names:
+        lines = tc_objects.get(name, [])
+        require(bool(lines), f"missing {name} object in hwvideo_tilecodec")
+        c, _ = analyze_tu(lines)
+        require(c["vex"] == 0 and c["evex"] == 0, f"VEX/EVEX leaked into {name}")
+        require(c["avx512bw"] == 0 and c["avx512dq"] == 0, f"AVX-512 leaked into {name}")
+        require(c["post_sse2"] == 0, f"post-SSE2 instruction leaked into {name}")
+        require(c["bmi"] == 0, f"BMI leaked into {name}")
+
+    sse2_lines = tc_objects.get("tc_sse2", [])
+    require(bool(sse2_lines), "missing tc_sse2 object in hwvideo_tilecodec")
+    sse2_c, _ = analyze_tu(sse2_lines)
+    require(sse2_c["vex"] == 0 and sse2_c["evex"] == 0, "VEX/EVEX leaked into tc_sse2")
+    require(sse2_c["post_sse2"] == 0, "post-SSE2 instruction leaked into tc_sse2")
+    require(sse2_c["bmi"] == 0, "BMI leaked into tc_sse2")
+    require(sse2_c["legacy_sse"] > 0, "tc_sse2 missing SSE2 vector instructions")
+
+    avx2_lines = tc_objects.get("tc_avx2", [])
+    require(bool(avx2_lines), "missing tc_avx2 object in hwvideo_tilecodec")
+    avx2_c, avx2_asm = analyze_tu(avx2_lines)
+    require(avx2_c["evex"] == 0 and avx2_c["avx512bw"] == 0 and avx2_c["avx512dq"] == 0,
+            "EVEX/AVX-512 leaked into tc_avx2")
+    require(avx2_c["bmi"] == 0, "BMI leaked into tc_avx2")
+    require(avx2_c["legacy_sse"] == 0, "legacy non-VEX SSE in tc_avx2")
+    require(avx2_c["vzeroupper"] > 0, "tc_avx2 missing vzeroupper")
+    require(re.search(r"\bymm\d+\b", avx2_asm) is not None, "tc_avx2 missing YMM instructions")
+
+    avx512_lines = tc_objects.get("tc_avx512", [])
+    require(bool(avx512_lines), "missing tc_avx512 object in hwvideo_tilecodec")
+    avx512_c, avx512_asm = analyze_tu(avx512_lines)
+    require(avx512_c["evex"] > 0, "tc_avx512 missing EVEX instructions")
+    require(avx512_c["avx512dq"] == 0, f"ungated AVX-512DQ leaked into tc_avx512 ({avx512_c['avx512dq']})")
+    require(avx512_c["bmi"] == 0, "BMI leaked into tc_avx512")
+    require(avx512_c["legacy_sse"] == 0, "legacy non-VEX SSE in tc_avx512")
+    require(avx512_c["vzeroupper"] > 0, "tc_avx512 missing vzeroupper")
+    require(re.search(r"\bzmm\d+\b", avx512_asm) is not None, "tc_avx512 missing ZMM instructions")
+
+    if tc_dispatch:
+        check_tc_dispatch_contract(pathlib.Path(tc_dispatch))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("objdump")
     parser.add_argument("archive")
+    parser.add_argument("--tilecodec-archive", default="")
+    parser.add_argument("--tc-dispatch", default="")
     parser.add_argument("--cache-dir", default="")
     args = parser.parse_args()
 
     decoder_self_test()
-    objects, architecture, khash = parse_and_audit(args.objdump, args.archive)
+    khasher = hashlib.sha256()
+    khasher.update(pathlib.Path(__file__).read_bytes())
+    khasher.update(b"\x00")
+    objects, architecture = parse_archive_objects(
+        args.objdump,
+        args.archive,
+        r"\b(pixel_convert(?:_sse2|_sse41|_avx2|_avx512)?)\.cpp\.o(?:bj)?\)?:",
+        khasher,
+    )
+    tc_objects: dict[str, list[str]] = {}
+    tc_arch = ""
+    if args.tilecodec_archive:
+        tc_objects, tc_arch = parse_archive_objects(
+            args.objdump,
+            args.tilecodec_archive,
+            r"\b(tc_(?:dispatch|scalar|entropy|codec|sse2|avx2|avx512|neon)|hybrid_pipeline)\.cpp\.o(?:bj)?\)?:",
+            khasher,
+        )
+        if args.tc_dispatch and pathlib.Path(args.tc_dispatch).is_file():
+            khasher.update(pathlib.Path(args.tc_dispatch).read_bytes())
+    khash = khasher.hexdigest()
 
     cache_dir = args.cache_dir or os.environ.get("HWVIDEO_PROOF_CACHE", "")
     cache_path = pathlib.Path(cache_dir) / f"isa_{khash}.json" if cache_dir else None
@@ -235,6 +369,10 @@ def main() -> None:
 
     if "aarch64" in architecture or "arm64" in architecture:
         require(re.search(r"\bld4\b", base) is not None, "missing NEON vld4q deinterleave")
+        if args.tilecodec_archive:
+            audit_tilecodec(tc_objects, tc_arch, args.tc_dispatch)
+        if cache_path:
+            write_cache_atomic(cache_path, {"status": "PASS", "tool": "check_pixel_convert_isa", "khash": khash})
         print(f"hwvideo ARM64 NEON ISA purity checks passed (K-hash={khash[:16]})")
         return
 
@@ -277,9 +415,13 @@ def main() -> None:
     require(re.search(r"\bvpmaddwd\b.*zmm", avx512) is not None, "AVX-512 kernel missing ZMM vpmaddwd")
     require(re.search(r"\bvpmovusdb\b", avx512) is not None, "AVX-512 kernel missing vpmovusdb")
 
+    if args.tilecodec_archive:
+        audit_tilecodec(tc_objects, tc_arch, args.tc_dispatch)
+
     if cache_path:
         write_cache_atomic(cache_path, {"status": "PASS", "tool": "check_pixel_convert_isa", "khash": khash})
-    print(f"hwvideo x86_64 5-TU strict EVEX BW/DQ ISA purity checks passed (K-hash={khash[:16]})")
+    tc_note = " + tilecodec 8-TU + tc_dispatch" if args.tilecodec_archive else ""
+    print(f"hwvideo x86_64 5-TU{tc_note} strict EVEX BW/DQ ISA purity checks passed (K-hash={khash[:16]})")
 
 
 if __name__ == "__main__":

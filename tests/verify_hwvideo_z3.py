@@ -20,9 +20,9 @@ import tempfile
 import z3
 
 
-def expect_unsat(name: str, formula: z3.BoolRef) -> None:
-    solver = z3.Solver()
-    solver.set("timeout", 10000)
+def expect_unsat(name: str, formula: z3.BoolRef, timeout_ms: int = 30000, logic: str | None = None) -> None:
+    solver = z3.SolverFor(logic) if logic else z3.Solver()
+    solver.set("timeout", timeout_ms)
     solver.add(formula)
     res = solver.check()
     if res != z3.unsat:
@@ -31,8 +31,8 @@ def expect_unsat(name: str, formula: z3.BoolRef) -> None:
     print(f"PASS [UNSAT] {name}")
 
 
-def expect_sat(name: str, formula: z3.BoolRef) -> None:
-    solver = z3.Solver()
+def expect_sat(name: str, formula: z3.BoolRef, logic: str | None = None) -> None:
+    solver = z3.SolverFor(logic) if logic else z3.Solver()
     solver.set("timeout", 10000)
     solver.add(formula)
     res = solver.check()
@@ -480,6 +480,201 @@ def prove_rtcd_ud_freedom() -> None:
     expect_sat("rtcd_mutant_drop_avx512vl", z3.Not(safety_formula(*model_rtcd(check_avx512vl=False))))
 
 
+def prove_tilecodec_ycocgr_and_rtcd() -> None:
+    """Prove tilecodec YCoCg-R 16-bit SIMD exactness, ZigZag packing, near-lossless bounds, and tc_dispatch RTCD."""
+    r8 = z3.BitVec("tc_R", 8)
+    g8 = z3.BitVec("tc_G", 8)
+    b8 = z3.BitVec("tc_B", 8)
+
+    r32 = z3.ZeroExt(24, r8)
+    g32 = z3.ZeroExt(24, g8)
+    b32 = z3.ZeroExt(24, b8)
+
+    co32 = r32 - b32
+    t32 = b32 + (co32 >> 1)
+    cg32 = g32 - t32
+    y32 = t32 + (cg32 >> 1)
+
+    t_inv = y32 - (cg32 >> 1)
+    g_inv = cg32 + t_inv
+    b_inv = t_inv - (co32 >> 1)
+    r_inv = b_inv + co32
+
+    expect_unsat(
+        "tilecodec_ycocgr_32bit_invertible_and_bounded",
+        z3.Or(
+            r_inv != r32, g_inv != g32, b_inv != b32,
+            y32 < 0, y32 > 255,
+            t32 < 0, t32 > 255,
+            co32 < -255, co32 > 255,
+            cg32 < -255, cg32 > 255,
+        ),
+    )
+
+    r16 = z3.ZeroExt(8, r8)
+    g16 = z3.ZeroExt(8, g8)
+    b16 = z3.ZeroExt(8, b8)
+
+    co16 = r16 - b16
+    t16 = b16 + (co16 >> 1)
+    cg16 = g16 - t16
+    y16 = t16 + (cg16 >> 1)
+
+    t16_inv = y16 - (cg16 >> 1)
+    g16_inv = cg16 + t16_inv
+    b16_inv = t16_inv - (co16 >> 1)
+    r16_inv = b16_inv + co16
+
+    expect_unsat(
+        "tilecodec_ycocgr_16bit_simd_bit_exact",
+        z3.Or(
+            z3.SignExt(16, co16) != co32,
+            z3.SignExt(16, cg16) != cg32,
+            z3.ZeroExt(16, y16) != y32,
+            r16_inv != r16, g16_inv != g16, b16_inv != b16,
+        ),
+    )
+
+    c_cur = z3.BitVec("tc_c_cur", 32)
+    c_prev = z3.BitVec("tc_c_prev", 32)
+    d = c_cur - c_prev
+    zz = (d << 1) ^ (d >> 31)
+    zz_lo = z3.Extract(7, 0, zz)
+    zz_hi = z3.Extract(9, 8, zz)
+    zz_rec = z3.ZeroExt(24, zz_lo) | (z3.ZeroExt(30, zz_hi) << 8)
+    d_rec = z3.LShR(zz_rec, 1) ^ (-(zz_rec & z3.BitVecVal(1, 32)))
+    c_rec = c_prev + d_rec
+    expect_unsat(
+        "tilecodec_left_delta_10bit_zigzag_invertible",
+        z3.And(
+            c_cur >= -255, c_cur <= 255,
+            c_prev >= -255, c_prev <= 255,
+            z3.Or(zz_rec != zz, c_rec != c_cur),
+        ),
+    )
+
+    # Mutants for YCoCg-R arithmetic
+    co_m = r16 - b16
+    t_m = b16 + z3.LShR(co_m, 1)
+    cg_m = g16 - t_m
+    y_m = t_m + z3.LShR(cg_m, 1)
+    expect_sat("tilecodec_mutant_lshr_breaks_ycocgr", y_m != y16)
+    expect_sat("tilecodec_mutant_8bit_co_truncation", z3.SignExt(8, z3.Extract(7, 0, co16)) != co16)
+
+    def clamp_u8(v, bits):
+        return z3.If(v < 0, z3.BitVecVal(0, bits), z3.If(v > 255, z3.BitVecVal(255, bits), v))
+
+    for q, max_err in ((1, 2), (2, 6)):
+        co_q32 = (co32 >> q) << q
+        cg_q32 = (cg32 >> q) << q
+        tq32 = y32 - (cg_q32 >> 1)
+        gq32 = clamp_u8(cg_q32 + tq32, 32)
+        bq32 = clamp_u8(tq32 - (co_q32 >> 1), 32)
+        rq32 = clamp_u8(bq32 + co_q32, 32)
+
+        co_q16 = (co16 >> q) << q
+        cg_q16 = (cg16 >> q) << q
+        tq16 = y16 - (cg_q16 >> 1)
+        gq16 = clamp_u8(cg_q16 + tq16, 16)
+        bq16 = clamp_u8(tq16 - (co_q16 >> 1), 16)
+        rq16 = clamp_u8(bq16 + co_q16, 16)
+
+        # Prove equivalence and error bound per channel (mathematically identical to disjunction,
+        # dramatically faster for Z3 bit-blasting).
+        for ch_name, v16, v32, orig32 in (
+            ("G", gq16, gq32, g32),
+            ("B", bq16, bq32, b32),
+            ("R", rq16, rq32, r32),
+        ):
+            expect_unsat(
+                f"tilecodec_near_lossless_q{q}_{ch_name}_simd_exact",
+                z3.ZeroExt(16, v16) != v32,
+                logic="QF_BV",
+            )
+            expect_unsat(
+                f"tilecodec_near_lossless_q{q}_{ch_name}_err_le_{max_err}",
+                z3.Or(v32 - orig32 > max_err, orig32 - v32 > max_err),
+                logic="QF_BV",
+            )
+
+    co_q1 = (co16 >> 1) << 1
+    cg_q1 = (cg16 >> 1) << 1
+    tq1 = y16 - (cg_q1 >> 1)
+    g_unclamped = z3.ZeroExt(8, z3.Extract(7, 0, cg_q1 + tq1))
+    expect_sat("tilecodec_mutant_unclamped_near_lossless_wrap", g_unclamped - g16 > 10)
+
+    # tc_dispatch.cpp RTCD #UD-freedom + override clamp
+    tc_auto = z3.BitVecVal(0, 32)
+    tc_scalar = z3.BitVecVal(1, 32)
+    tc_sse2 = z3.BitVecVal(2, 32)
+    tc_avx2 = z3.BitVecVal(3, 32)
+    tc_avx512 = z3.BitVecVal(4, 32)
+
+    def tc_rtcd_formula(
+        *,
+        drop_osxsave: bool = False,
+        drop_xcr0_avx: bool = False,
+        drop_xcr0_avx512: bool = False,
+        drop_avx512bw: bool = False,
+        drop_avx512vl: bool = False,
+    ) -> z3.BoolRef:
+        max_leaf = z3.BitVec("tc_max_leaf", 32)
+        r1_ecx = z3.BitVec("tc_r1_ecx", 32)
+        r7_ebx = z3.BitVec("tc_r7_ebx", 32)
+        xcr0 = z3.BitVec("tc_xcr0", 64)
+        override = z3.BitVec("tc_override", 32)
+        bit32 = lambda v, b: (v & z3.BitVecVal(1 << b, 32)) != z3.BitVecVal(0, 32)
+
+        hw_leaf1 = z3.UGE(max_leaf, 1)
+        hw_leaf7 = z3.UGE(max_leaf, 7)
+        hw_osxsave = z3.And(hw_leaf1, bit32(r1_ecx, 27))
+        hw_avx = z3.And(hw_leaf1, bit32(r1_ecx, 28))
+        hw_xcr0_avx = (xcr0 & z3.BitVecVal(0x6, 64)) == z3.BitVecVal(0x6, 64)
+        hw_xcr0_512 = (xcr0 & z3.BitVecVal(0xE6, 64)) == z3.BitVecVal(0xE6, 64)
+        req_avx2 = z3.And(hw_osxsave, hw_avx, hw_xcr0_avx, hw_leaf7, bit32(r7_ebx, 5))
+        req_avx512 = z3.And(req_avx2, hw_xcr0_512, bit32(r7_ebx, 16), bit32(r7_ebx, 30), bit32(r7_ebx, 31))
+
+        c_osxsave = z3.BoolVal(True) if drop_osxsave else bit32(r1_ecx, 27)
+        enter_7 = z3.And(hw_leaf1, c_osxsave, bit32(r1_ecx, 28), hw_leaf7)
+        c_os_avx = z3.BoolVal(True) if drop_xcr0_avx else hw_xcr0_avx
+        c_os_512 = z3.BoolVal(True) if drop_xcr0_avx512 else hw_xcr0_512
+        c_512bw = z3.BoolVal(True) if drop_avx512bw else bit32(r7_ebx, 30)
+        c_512vl = z3.BoolVal(True) if drop_avx512vl else bit32(r7_ebx, 31)
+
+        detected = z3.If(
+            z3.And(enter_7, c_os_avx, bit32(r7_ebx, 5)),
+            z3.If(z3.And(c_os_512, bit32(r7_ebx, 16), c_512bw, c_512vl), tc_avx512, tc_avx2),
+            tc_sse2,
+        )
+        active = z3.If(
+            override == tc_auto, detected,
+            z3.If(override == tc_scalar, tc_scalar,
+            z3.If(z3.And(override == tc_sse2, z3.UGE(detected, tc_sse2)), tc_sse2,
+            z3.If(z3.And(override == tc_avx2, z3.UGE(detected, tc_avx2)), tc_avx2,
+            z3.If(z3.And(override == tc_avx512, z3.UGE(detected, tc_avx512)), tc_avx512,
+                  detected)))))
+
+        def level_safe(lvl):
+            return z3.And(
+                z3.Implies(lvl == tc_avx2, req_avx2),
+                z3.Implies(lvl == tc_avx512, req_avx512),
+                z3.Or(lvl == tc_scalar, lvl == tc_sse2, lvl == tc_avx2, lvl == tc_avx512),
+            )
+
+        return z3.Not(z3.And(
+            z3.Implies(enter_7, hw_osxsave),
+            level_safe(detected),
+            level_safe(active),
+        ))
+
+    expect_unsat("tilecodec_rtcd_ud_freedom_and_override_clamp", tc_rtcd_formula())
+    expect_sat("tilecodec_rtcd_mutant_drop_osxsave", tc_rtcd_formula(drop_osxsave=True))
+    expect_sat("tilecodec_rtcd_mutant_drop_xcr0_avx", tc_rtcd_formula(drop_xcr0_avx=True))
+    expect_sat("tilecodec_rtcd_mutant_drop_xcr0_avx512", tc_rtcd_formula(drop_xcr0_avx512=True))
+    expect_sat("tilecodec_rtcd_mutant_drop_avx512bw", tc_rtcd_formula(drop_avx512bw=True))
+    expect_sat("tilecodec_rtcd_mutant_drop_avx512vl", tc_rtcd_formula(drop_avx512vl=True))
+
+
 def compute_khash() -> str:
     h = hashlib.sha256()
     root = pathlib.Path(__file__).resolve().parent.parent
@@ -493,6 +688,18 @@ def compute_khash() -> str:
         "src/simd/pixel_convert_sse41.cpp",
         "src/simd/pixel_convert_avx2.cpp",
         "src/simd/pixel_convert_avx512.cpp",
+        "include/hwvideo/tilecodec.h",
+        "include/hwvideo/hybrid_pipeline.hpp",
+        "src/tilecodec/tc_internal.h",
+        "src/tilecodec/tc_dispatch.cpp",
+        "src/tilecodec/tc_scalar.cpp",
+        "src/tilecodec/tc_sse2.cpp",
+        "src/tilecodec/tc_avx2.cpp",
+        "src/tilecodec/tc_avx512.cpp",
+        "src/tilecodec/tc_neon.cpp",
+        "src/tilecodec/tc_entropy.cpp",
+        "src/tilecodec/tc_codec.cpp",
+        "src/tilecodec/hybrid_pipeline.cpp",
     ):
         p = root / rel
         if p.is_file():
@@ -541,6 +748,7 @@ def main() -> None:
     prove_nv12_buffer_size_no_overflow()
     prove_simd_pixel_convert_arithmetic()
     prove_rtcd_ud_freedom()
+    prove_tilecodec_ycocgr_and_rtcd()
     if cache_path:
         write_cache_atomic(cache_path, {"status": "PASS", "tool": "verify_hwvideo_z3", "khash": khash})
     print("All hwvideo Z3 formal proofs + RTCD #UD-freedom + mutant checks PASSED.")
