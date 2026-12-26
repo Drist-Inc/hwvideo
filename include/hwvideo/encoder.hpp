@@ -100,7 +100,7 @@ namespace hwvideo {
         if (desc.object_count != 1 || desc.plane_count != 2)
             return false;
         const auto& obj = desc.objects[0];
-        if (obj.fd < 0 || obj.size == 0)
+        if (obj.fd < 0 || obj.size == 0 || obj.size > std::numeric_limits<uint32_t>::max())
             return false;
         const auto& p0 = desc.planes[0];
         const auto& p1 = desc.planes[1];
@@ -111,10 +111,14 @@ namespace hwvideo {
         if (p0.pitch < w || p1.pitch < w)
             return false;
         if (obj.modifier == kDrmFormatModLinear || obj.modifier == kDrmFormatModInvalid) {
-            const uint64_t y_end = static_cast<uint64_t>(p0.offset) + (h - 1u) * static_cast<uint64_t>(p0.pitch) + w;
-            const uint64_t uv_end =
-                static_cast<uint64_t>(p1.offset) + (h / 2u - 1u) * static_cast<uint64_t>(p1.pitch) + w;
+            const uint64_t y_start = static_cast<uint64_t>(p0.offset);
+            const uint64_t y_end = y_start + (h - 1u) * static_cast<uint64_t>(p0.pitch) + w;
+            const uint64_t uv_start = static_cast<uint64_t>(p1.offset);
+            const uint64_t uv_end = uv_start + (h / 2u - 1u) * static_cast<uint64_t>(p1.pitch) + w;
             if (y_end > obj.size || uv_end > obj.size)
+                return false;
+            // Disallow overlapping Y and UV plane byte ranges.
+            if (!(y_end <= uv_start || uv_end <= y_start))
                 return false;
         }
         return true;
@@ -147,7 +151,7 @@ namespace hwvideo {
 
         [[nodiscard]] bool valid() const noexcept {
             if (kind == NativeFrameKind::DmaBuf)
-                return dmabuf.has_value() && valid_dmabuf_nv12_desc(*dmabuf);
+                return dmabuf.has_value() && owner != nullptr && valid_dmabuf_nv12_desc(*dmabuf);
             return kind != NativeFrameKind::None && handle != nullptr;
         }
 
@@ -200,10 +204,10 @@ namespace hwvideo {
             };
         }
 
-        // Zero-copy Linux DMA-BUF descriptor (copied by value; `owner` retains backing surface & FDs).
+        // Zero-copy Linux DMA-BUF descriptor (copied by value; non-null `owner` MUST retain backing surface & FDs).
         [[nodiscard]] static NativeFrameHandle from_dmabuf(const DmaBufFrameDesc& dmabuf_desc,
-                                                           std::shared_ptr<const void> owner = {}) {
-            if (!valid_dmabuf_nv12_desc(dmabuf_desc))
+                                                           std::shared_ptr<const void> owner) {
+            if (!owner || !valid_dmabuf_nv12_desc(dmabuf_desc))
                 return NativeFrameHandle{};
             return NativeFrameHandle{
                 .kind = NativeFrameKind::DmaBuf,

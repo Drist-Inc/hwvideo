@@ -294,8 +294,13 @@ namespace hwvideo {
                 }
                 const int map_status = api_->av_hwframe_map(hardware_, mapped_, AV_HWFRAME_MAP_READ);
                 api_->av_frame_unref(mapped_);
-                if (map_status < 0)
-                    return ffmpeg_fault("VA-API zero-copy DMA-BUF map failed", map_status);
+                if (map_status < 0) {
+                    // FFmpeg's vaapi_map_from_drm() returns AVERROR(EIO) on unsupported modifier or
+                    // surface import rejection; classify as non-device-lost config/import fault so
+                    // HardwareHealth is not poisoned for unrelated sessions.
+                    return std::unexpected(
+                        EncoderFault::config("VA-API zero-copy DMA-BUF map failed (" + std::to_string(map_status) + ")"));
+                }
             } else {
                 const auto host_kind = select_host_frame(input);
                 if (host_kind == HostFrameKind::None || host_kind == HostFrameKind::Ambiguous)

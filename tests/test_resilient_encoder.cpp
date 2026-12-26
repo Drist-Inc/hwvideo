@@ -14,6 +14,11 @@
 #include <thread>
 #include <vector>
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 using namespace hwvideo;
 
 namespace {
@@ -87,9 +92,15 @@ namespace {
                     last_y_byte.store(frame.nv12->y[0], std::memory_order_relaxed);
                 else if (frame.bgra && frame.bgra->data)
                     last_y_byte.store(frame.bgra->data[0], std::memory_order_relaxed);
-                else if (frame.native.dmabuf)
-                    last_y_byte.store(static_cast<uint8_t>(frame.native.dmabuf->objects[0].fd),
-                                      std::memory_order_relaxed);
+                else if (frame.native.dmabuf) {
+                    const int fd = frame.native.dmabuf->objects[0].fd;
+#if defined(__unix__) || defined(__APPLE__)
+                    const bool fd_open = (::fcntl(fd, F_GETFD) != -1);
+                    last_y_byte.store(fd_open ? 0x77 : 0x00, std::memory_order_relaxed);
+#else
+                    last_y_byte.store(static_cast<uint8_t>(fd), std::memory_order_relaxed);
+#endif
+                }
                 hang_done = true;
                 hang_cv.notify_all();
                 return std::unexpected(EncoderFault{"hung", false});
@@ -365,11 +376,33 @@ int main() {
                     stack_desc.width = 64;
                     stack_desc.height = 64;
                     stack_desc.object_count = 1;
-                    stack_desc.objects[0] = DmaBufObjectDesc{.fd = 7, .size = 64u * 64u * 3u / 2u, .modifier = 0};
                     stack_desc.plane_count = 2;
                     stack_desc.planes[0] = DmaBufPlaneDesc{.object_index = 0, .offset = 0, .pitch = 64};
                     stack_desc.planes[1] = DmaBufPlaneDesc{.object_index = 0, .offset = 64u * 64u, .pitch = 64};
-                    scoped.native = NativeFrameHandle::from_dmabuf(stack_desc);
+#if defined(__unix__) || defined(__APPLE__)
+                    int fds[2]{-1, -1};
+                    HWVIDEO_CHECK(::pipe(fds) == 0);
+                    ::close(fds[1]);
+                    struct FdGuard {
+                        int fd;
+                        explicit FdGuard(int f)
+                            : fd(f) {}
+                        FdGuard(const FdGuard&) = delete;
+                        FdGuard& operator=(const FdGuard&) = delete;
+                        ~FdGuard() {
+                            if (fd >= 0)
+                                ::close(fd);
+                        }
+                    };
+                    auto fd_owner = std::make_shared<FdGuard>(fds[0]);
+                    stack_desc.objects[0] =
+                        DmaBufObjectDesc{.fd = fds[0], .size = 64u * 64u * 3u / 2u, .modifier = 0};
+                    scoped.native = NativeFrameHandle::from_dmabuf(stack_desc, fd_owner);
+#else
+                    auto fd_owner = std::make_shared<int>(7);
+                    stack_desc.objects[0] = DmaBufObjectDesc{.fd = 7, .size = 64u * 64u * 3u / 2u, .modifier = 0};
+                    scoped.native = NativeFrameHandle::from_dmabuf(stack_desc, fd_owner);
+#endif
                 }
                 HWVIDEO_CHECK(enc.encode(scoped, 100, false) == EncodeStatus::FallbackSoftware);
             }
@@ -380,12 +413,40 @@ int main() {
                 HWVIDEO_CHECK(
                     backend->hang_cv.wait_for(lock, std::chrono::seconds(2), [&] { return backend->hang_done; }));
             }
+#if defined(__unix__) || defined(__APPLE__)
+            const uint8_t expected_byte = (mode == 0) ? 0x22 : (mode == 1 ? 0x44 : 0x77);
+#else
             const uint8_t expected_byte = (mode == 0) ? 0x22 : (mode == 1 ? 0x44 : 7);
+#endif
             HWVIDEO_CHECK(backend->last_y_byte.load() == expected_byte);
         };
         test_unowned_timeout(0);
         test_unowned_timeout(1);
         test_unowned_timeout(2);
+
+        // Regression test (P0): negative BGRA stride with empty keep_alive must be rejected as InvalidInput!
+        {
+            auto backend = std::make_shared<MockBackend>();
+            ResilientEncoder enc([backend] { return backend; });
+            HWVIDEO_CHECK(enc.configure({
+                .codec = VideoCodec::H264,
+                .width = 64,
+                .height = 64,
+                .start_bitrate_bps = 1'000'000,
+                .max_fps = 30.0,
+            }).has_value());
+            std::vector<uint8_t> bgra_plane(64u * 64u * 4u, 0x44);
+            FrameInput bad{};
+            bad.width = 64;
+            bad.height = 64;
+            bad.bgra = BgraFrameView{.data = bgra_plane.data(),
+                                     .stride = -256,
+                                     .width = 64,
+                                     .height = 64,
+                                     .is_rgba = false,
+                                     .keep_alive = {}};
+            HWVIDEO_CHECK(enc.encode(bad, 100, false) == EncodeStatus::InvalidInput);
+        }
     }
 
     // 5. Genuine out-of-band asynchronous delivery (ordering, drops, keyframe fault)

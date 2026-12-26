@@ -55,6 +55,7 @@ AVX512DQ_MNEMONICS = {
     "vcvtqq2ps", "vcvtqq2pd", "vcvtuqq2ps", "vcvtuqq2pd",
     "vcvtps2qq", "vcvtpd2qq", "vcvtps2uqq", "vcvtpd2uqq",
     "vcvttps2qq", "vcvttpd2qq", "vcvttps2uqq", "vcvttpd2uqq",
+    "vextractf32x8", "vextracti32x8", "vinsertf32x8", "vinserti32x8",
     "vextractf64x2", "vextracti64x2", "vinsertf64x2", "vinserti64x2",
     "vbroadcastf32x2", "vbroadcastf64x2", "vbroadcasti32x2", "vbroadcasti64x2",
     "vfpclassps", "vfpclasspd", "vfpclassss", "vfpclasssd",
@@ -88,7 +89,8 @@ LEGACY_SSE_OPCODES = {
 
 COMMENT_RE = re.compile(r"#.*$")
 HEX_ADDR_RE = re.compile(r"0[xX][0-9a-fA-F]+")
-INSN_LINE_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s+((?:[0-9a-fA-F]{2}\s+)+)\s*(\S.*)$")
+# Require mnemonic to begin with a letter so wrapped GNU objdump continuation lines are never parsed as insns.
+INSN_LINE_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s+((?:[0-9a-fA-F]{2}\s+)+)\s*([a-zA-Z].*)$")
 
 
 def classify_insn(raw_bytes: list[int], mn: str) -> dict[str, bool]:
@@ -128,17 +130,26 @@ def decoder_self_test() -> None:
     assert classify_insn([0x62, 0xF2, 0x7D, 0x48, 0x00, 0xC1], "vpshufb")["avx512bw"]
     assert not classify_insn([0x62, 0xF2, 0x7D, 0x48, 0x00, 0xC1], "vpshufb")["avx512dq"]
     assert classify_insn([0x62, 0xF1, 0x7C, 0x48, 0x54, 0xC1], "vandps")["avx512dq"]
+    assert classify_insn([0x62, 0xF3, 0x7D, 0x48, 0x3B, 0xC1, 0x01], "vextracti32x8")["avx512dq"]
+    assert classify_insn([0x62, 0xF3, 0x7D, 0x48, 0x3A, 0xC1, 0x01], "vinserti32x8")["avx512dq"]
     assert classify_insn([0xC5, 0xF8, 0x92, 0xC0], "kmovb")["avx512dq"]
     assert classify_insn([0xC4, 0xE2, 0x78, 0xF7, 0xC1], "shlx")["bmi"]
     assert classify_insn([0x66, 0x0F, 0xF5, 0xC1], "pmaddwd")["legacy_sse"]
+    # Wrapped continuation line from GNU objdump must NOT match INSN_LINE_RE.
+    assert INSN_LINE_RE.match("  7c6:\t62 08 ") is None
 
 
 def parse_and_audit(objdump: str, archive: str) -> tuple[dict[str, list[str]], str, str]:
-    assembly = subprocess.check_output([objdump, "-d", archive], text=True)
+    cmd = [objdump, "-d", archive]
+    if "llvm" not in pathlib.Path(objdump).name.lower():
+        cmd = [objdump, "-dw", archive]
+    assembly = subprocess.check_output(cmd, text=True)
     objects: dict[str, list[str]] = {}
     architecture = ""
     current = None
     khasher = hashlib.sha256()
+    khasher.update(pathlib.Path(__file__).read_bytes())
+    khasher.update(b"\x00")
 
     for line in assembly.splitlines():
         if "file format" in line:

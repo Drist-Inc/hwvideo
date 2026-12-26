@@ -489,6 +489,10 @@ def compute_khash() -> str:
         "include/hwvideo/pixel_convert.hpp",
         "src/simd/pixel_convert.cpp",
         "src/simd/pixel_convert_internal.hpp",
+        "src/simd/pixel_convert_sse2.cpp",
+        "src/simd/pixel_convert_sse41.cpp",
+        "src/simd/pixel_convert_avx2.cpp",
+        "src/simd/pixel_convert_avx512.cpp",
     ):
         p = root / rel
         if p.is_file():

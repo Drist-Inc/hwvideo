@@ -338,32 +338,44 @@ namespace {
         dmabuf.plane_count = 2;
         dmabuf.planes[0] = DmaBufPlaneDesc{.object_index = 0, .offset = 0, .pitch = 1920};
         dmabuf.planes[1] = DmaBufPlaneDesc{.object_index = 0, .offset = 1920u * 1080u, .pitch = 1920};
-        const auto h_ok = NativeFrameHandle::from_dmabuf(dmabuf);
+        auto dmabuf_owner = std::make_shared<int>(1);
+        const auto h_ok = NativeFrameHandle::from_dmabuf(dmabuf, dmabuf_owner);
         HWVIDEO_CHECK(h_ok.valid());
         HWVIDEO_CHECK(h_ok.kind == NativeFrameKind::DmaBuf);
         HWVIDEO_CHECK(h_ok.dmabuf.has_value());
         HWVIDEO_CHECK(h_ok.handle == nullptr); // stored by value, never a stack pointer!
 
-        // Negative cases: fd < 0, size == 0, object_count != 1, plane exceeds object size, bad object_index
+        // Negative cases: null owner, fd < 0, size == 0, size > UINT32_MAX, overlapping planes, object_count != 1, bad object_index
+        HWVIDEO_CHECK(!NativeFrameHandle::from_dmabuf(dmabuf, {}).valid());
         {
             auto bad = dmabuf;
             bad.objects[0].fd = -1;
-            HWVIDEO_CHECK(!NativeFrameHandle::from_dmabuf(bad).valid());
+            HWVIDEO_CHECK(!NativeFrameHandle::from_dmabuf(bad, dmabuf_owner).valid());
         }
         {
             auto bad = dmabuf;
             bad.objects[0].size = 1920u * 1080u; // too small for UV plane
-            HWVIDEO_CHECK(!NativeFrameHandle::from_dmabuf(bad).valid());
+            HWVIDEO_CHECK(!NativeFrameHandle::from_dmabuf(bad, dmabuf_owner).valid());
+        }
+        {
+            auto bad = dmabuf;
+            bad.objects[0].size = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + 1u;
+            HWVIDEO_CHECK(!NativeFrameHandle::from_dmabuf(bad, dmabuf_owner).valid());
+        }
+        {
+            auto bad = dmabuf;
+            bad.planes[1].offset = 1920u * 540u; // overlaps Y plane!
+            HWVIDEO_CHECK(!NativeFrameHandle::from_dmabuf(bad, dmabuf_owner).valid());
         }
         {
             auto bad = dmabuf;
             bad.object_count = 2;
-            HWVIDEO_CHECK(!NativeFrameHandle::from_dmabuf(bad).valid());
+            HWVIDEO_CHECK(!NativeFrameHandle::from_dmabuf(bad, dmabuf_owner).valid());
         }
         {
             auto bad = dmabuf;
             bad.planes[1].object_index = 1;
-            HWVIDEO_CHECK(!NativeFrameHandle::from_dmabuf(bad).valid());
+            HWVIDEO_CHECK(!NativeFrameHandle::from_dmabuf(bad, dmabuf_owner).valid());
         }
 
         // P1-10: select_host_frame rejects ambiguous multi-representation FrameInput

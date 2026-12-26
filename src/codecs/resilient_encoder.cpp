@@ -165,9 +165,9 @@ namespace hwvideo {
                 auto& v = *frame.bgra;
                 if (v.keep_alive)
                     return true;
-                const size_t row_bytes = static_cast<size_t>(v.width) * 4u;
-                if (!v.data || static_cast<size_t>(v.stride) < row_bytes)
+                if (!v.data || v.stride < v.width * 4)
                     return false;
+                const size_t row_bytes = static_cast<size_t>(v.width) * 4u;
                 auto buf = std::make_shared<std::vector<uint8_t>>(row_bytes * static_cast<size_t>(v.height));
                 for (int r = 0; r < v.height; ++r) {
                     std::memcpy(buf->data() + static_cast<size_t>(r) * row_bytes,
