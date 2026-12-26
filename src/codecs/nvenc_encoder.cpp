@@ -3,6 +3,7 @@
 #include "hwvideo/frame_geometry.hpp"
 #include "hwvideo/log.hpp"
 #include "hwvideo/nvenc_api.hpp"
+#include "hwvideo/pixel_convert.hpp"
 
 #if defined(HWVIDEO_HAVE_NVENC) && HWVIDEO_HAVE_NVENC
 
@@ -390,8 +391,41 @@ namespace hwvideo {
                     return std::unexpected(driver_error("cuCtxPushCurrent", NV_ENC_ERR_GENERIC));
                 return encode_native(frame, rtp_timestamp, key);
             }
+            if (frame.nv12) {
+                const auto& nv12 = *frame.nv12;
+                if (nv12.width != static_cast<int>(params_.encodeWidth) ||
+                    nv12.height != static_cast<int>(params_.encodeHeight))
+                    return std::unexpected(driver_error("NV12 dimensions do not match NVENC session",
+                                                        NV_ENC_ERR_INVALID_PARAM));
+                const auto write = [](const void* source, uint8_t* y, uint8_t* uv, int pitch, int, int) noexcept {
+                    return nv12_copy(*static_cast<const Nv12FrameView*>(source), y, pitch, uv, pitch);
+                };
+                return encode_nv12(&nv12, write, rtp_timestamp, key);
+            }
+            if (frame.bgra) {
+                const auto& bgra = *frame.bgra;
+                if (bgra.width != static_cast<int>(params_.encodeWidth) ||
+                    bgra.height != static_cast<int>(params_.encodeHeight))
+                    return std::unexpected(driver_error("BGRA dimensions do not match NVENC session",
+                                                        NV_ENC_ERR_INVALID_PARAM));
+                const auto write = [](const void* source, uint8_t* y, uint8_t* uv, int pitch, int, int) noexcept {
+                    const auto& in = *static_cast<const FrameInput*>(source);
+                    const auto& b = *in.bgra;
+                    return rgb32_to_nv12(b.is_rgba ? PixelFormat::Rgba : PixelFormat::Bgra,
+                                         color_matrix_from_encoder_colour(in.colour),
+                                         b.data,
+                                         b.stride,
+                                         y,
+                                         pitch,
+                                         uv,
+                                         pitch,
+                                         b.width,
+                                         b.height);
+                };
+                return encode_nv12(&frame, write, rtp_timestamp, key);
+            }
             if (!frame.i420)
-                return std::unexpected(driver_error("Not an I420 frame", NV_ENC_ERR_INVALID_PARAM));
+                return std::unexpected(driver_error("Not an I420/NV12/BGRA frame", NV_ENC_ERR_INVALID_PARAM));
             const auto& i420 = *frame.i420;
             if (i420.width != static_cast<int>(params_.encodeWidth) ||
                 i420.height != static_cast<int>(params_.encodeHeight))

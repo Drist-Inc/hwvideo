@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 project(hwvideo VERSION 0.3.8 LANGUAGES CXX)
 
 include(cmake/ReproducibleBuild.cmake)
+include(CheckCXXCompilerFlag)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
@@ -44,6 +45,7 @@ set(HWVIDEO_SOURCES
     src/codecs/resilient_decoder.cpp
     src/codecs/resilient_encoder.cpp
     src/gpu/frame_geometry.cpp
+    src/simd/pixel_convert.cpp
 )
 
 if(ANDROID)
@@ -78,6 +80,37 @@ endif()
 
 add_library(hwvideo STATIC ${HWVIDEO_SOURCES})
 add_library(hwvideo::hwvideo ALIAS hwvideo)
+
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|x64)$"
+        AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm64" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    target_sources(hwvideo PRIVATE
+        src/simd/pixel_convert_sse2.cpp
+        src/simd/pixel_convert_sse41.cpp
+        src/simd/pixel_convert_avx2.cpp
+        src/simd/pixel_convert_avx512.cpp
+    )
+    target_compile_definitions(hwvideo PRIVATE HWVIDEO_HAVE_X86_SIMD=1)
+    if(MSVC)
+        set_source_files_properties(src/simd/pixel_convert_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+        set_source_files_properties(src/simd/pixel_convert_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    else()
+        check_cxx_compiler_flag("-malign-data=cacheline" HWVIDEO_HAS_ALIGN_DATA_CACHELINE)
+        set(HWVIDEO_ALIGN_FLAG "")
+        if(HWVIDEO_HAS_ALIGN_DATA_CACHELINE)
+            set(HWVIDEO_ALIGN_FLAG "-malign-data=cacheline")
+        endif()
+        set_source_files_properties(src/simd/pixel_convert.cpp PROPERTIES
+            COMPILE_OPTIONS "-march=x86-64;-mno-sse3;-mno-avx;${HWVIDEO_ALIGN_FLAG}")
+        set_source_files_properties(src/simd/pixel_convert_sse2.cpp PROPERTIES
+            COMPILE_OPTIONS "-march=x86-64;-msse2;-mno-sse3;-mno-avx;${HWVIDEO_ALIGN_FLAG}")
+        set_source_files_properties(src/simd/pixel_convert_sse41.cpp PROPERTIES
+            COMPILE_OPTIONS "-march=x86-64;-msse4.1;-mno-avx;${HWVIDEO_ALIGN_FLAG}")
+        set_source_files_properties(src/simd/pixel_convert_avx2.cpp PROPERTIES
+            COMPILE_OPTIONS "-march=x86-64;-mavx2;-mno-avx512f;${HWVIDEO_ALIGN_FLAG}")
+        set_source_files_properties(src/simd/pixel_convert_avx512.cpp PROPERTIES
+            COMPILE_OPTIONS "-march=x86-64;-mavx512f;-mavx512bw;-mavx512vl;${HWVIDEO_ALIGN_FLAG}")
+    endif()
+endif()
 
 target_compile_features(hwvideo PUBLIC cxx_std_23)
 set_target_properties(hwvideo PROPERTIES CXX_EXTENSIONS OFF)
@@ -235,6 +268,7 @@ if(HWVIDEO_BUILD_TESTS)
     foreach(test_name
         test_bitstream
         test_geometry_and_choice
+        test_pixel_convert
         test_resilient_encoder
         test_discovery_smoke
     )
@@ -251,6 +285,13 @@ if(HWVIDEO_BUILD_TESTS)
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 60)
     endforeach()
 
+    target_include_directories(test_pixel_convert PRIVATE src)
+    add_executable(bench_pixel_convert EXCLUDE_FROM_ALL tests/bench_pixel_convert.cpp)
+    target_include_directories(bench_pixel_convert PRIVATE src)
+    target_link_libraries(bench_pixel_convert PRIVATE hwvideo::hwvideo)
+    target_compile_features(bench_pixel_convert PRIVATE cxx_std_23)
+    hwvideo_apply_flags(bench_pixel_convert)
+
     if(HWVIDEO_ENABLE_SANITIZERS)
         set_tests_properties(test_discovery_smoke PROPERTIES
             ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan.supp"
@@ -259,6 +300,12 @@ if(HWVIDEO_BUILD_TESTS)
 
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_FOUND)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_OBJDUMP AND CMAKE_BUILD_TYPE STREQUAL "Release"
+                AND NOT HWVIDEO_ENABLE_SANITIZERS AND NOT HWVIDEO_ENABLE_TSAN
+                AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64)$")
+            add_test(NAME pixel_convert_isa COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_pixel_convert_isa.py" "${CMAKE_OBJDUMP}" "$<TARGET_FILE:hwvideo>")
+        endif()
         execute_process(
             COMMAND "${Python3_EXECUTABLE}" -c "import z3"
             RESULT_VARIABLE HWVIDEO_Z3_STATUS

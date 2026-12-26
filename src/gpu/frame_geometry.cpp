@@ -1,5 +1,7 @@
 #include "hwvideo/frame_geometry.hpp"
+#include "hwvideo/pixel_convert.hpp"
 #include "hwvideo/types.hpp"
+#include "simd/pixel_convert_internal.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -85,31 +87,19 @@ namespace hwvideo {
                       int dst_stride_uv,
                       int width,
                       int height) {
-        if (!src_y || !src_u || !src_v || !dst_y || !dst_uv || width <= 0 || height <= 0 ||
-            width > kMaxFrameDimension || height > kMaxFrameDimension)
-            return false;
-        const int uv_width = (width + 1) / 2;
-        const int uv_height = (height + 1) / 2;
-        if (src_stride_y < width || dst_stride_y < width || src_stride_u < uv_width || src_stride_v < uv_width ||
-            dst_stride_uv < uv_width * 2)
-            return false;
-
-        for (int row = 0; row < height; ++row) {
-            std::memcpy(dst_y + static_cast<size_t>(row) * static_cast<size_t>(dst_stride_y),
-                        src_y + static_cast<size_t>(row) * static_cast<size_t>(src_stride_y),
-                        static_cast<size_t>(width));
-        }
-
-        for (int row = 0; row < uv_height; ++row) {
-            const uint8_t* u_row = src_u + static_cast<size_t>(row) * static_cast<size_t>(src_stride_u);
-            const uint8_t* v_row = src_v + static_cast<size_t>(row) * static_cast<size_t>(src_stride_v);
-            uint8_t* uv_row = dst_uv + static_cast<size_t>(row) * static_cast<size_t>(dst_stride_uv);
-            for (int col = 0; col < uv_width; ++col) {
-                uv_row[static_cast<size_t>(col) * 2] = u_row[col];
-                uv_row[static_cast<size_t>(col) * 2 + 1] = v_row[col];
-            }
-        }
-        return true;
+        return detail::i420_to_nv12_with_backend(active_simd_backend(),
+                                                 src_y,
+                                                 src_stride_y,
+                                                 src_u,
+                                                 src_stride_u,
+                                                 src_v,
+                                                 src_stride_v,
+                                                 dst_y,
+                                                 dst_stride_y,
+                                                 dst_uv,
+                                                 dst_stride_uv,
+                                                 width,
+                                                 height);
     }
 
     bool nv12_to_i420(const uint8_t* src_y,
@@ -124,31 +114,19 @@ namespace hwvideo {
                       int dst_stride_v,
                       int width,
                       int height) {
-        if (!src_y || !src_uv || !dst_y || !dst_u || !dst_v || width <= 0 || height <= 0 ||
-            width > kMaxFrameDimension || height > kMaxFrameDimension)
-            return false;
-        const int uv_width = (width + 1) / 2;
-        const int uv_height = (height + 1) / 2;
-        if (src_stride_y < width || dst_stride_y < width || src_stride_uv < uv_width * 2 || dst_stride_u < uv_width ||
-            dst_stride_v < uv_width)
-            return false;
-
-        for (int row = 0; row < height; ++row) {
-            std::memcpy(dst_y + static_cast<size_t>(row) * static_cast<size_t>(dst_stride_y),
-                        src_y + static_cast<size_t>(row) * static_cast<size_t>(src_stride_y),
-                        static_cast<size_t>(width));
-        }
-
-        for (int row = 0; row < uv_height; ++row) {
-            const uint8_t* uv_row = src_uv + static_cast<size_t>(row) * static_cast<size_t>(src_stride_uv);
-            uint8_t* u_row = dst_u + static_cast<size_t>(row) * static_cast<size_t>(dst_stride_u);
-            uint8_t* v_row = dst_v + static_cast<size_t>(row) * static_cast<size_t>(dst_stride_v);
-            for (int col = 0; col < uv_width; ++col) {
-                u_row[col] = uv_row[static_cast<size_t>(col) * 2];
-                v_row[col] = uv_row[static_cast<size_t>(col) * 2 + 1];
-            }
-        }
-        return true;
+        return detail::nv12_to_i420_with_backend(active_simd_backend(),
+                                                 src_y,
+                                                 src_stride_y,
+                                                 src_uv,
+                                                 src_stride_uv,
+                                                 dst_y,
+                                                 dst_stride_y,
+                                                 dst_u,
+                                                 dst_stride_u,
+                                                 dst_v,
+                                                 dst_stride_v,
+                                                 width,
+                                                 height);
     }
 
 } // namespace hwvideo

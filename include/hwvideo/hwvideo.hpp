@@ -12,6 +12,7 @@
 #include "hwvideo/health.hpp"
 #include "hwvideo/log.hpp"
 #include "hwvideo/nvenc_api.hpp"
+#include "hwvideo/pixel_convert.hpp"
 #include "hwvideo/readback_buffers.hpp"
 #include "hwvideo/resilient_encoder.hpp"
 #include "hwvideo/types.hpp"

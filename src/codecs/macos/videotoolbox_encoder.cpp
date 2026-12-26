@@ -1,6 +1,7 @@
 #include "hwvideo/backends.hpp"
 #include "hwvideo/bitstream.hpp"
 #include "hwvideo/frame_geometry.hpp"
+#include "hwvideo/pixel_convert.hpp"
 #include "hwvideo/types.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -450,9 +451,11 @@ namespace hwvideo {
                 return CVPixelBufferRetain(
                     static_cast<CVPixelBufferRef>(const_cast<void*>(frame.native.handle)));
             }
-            if (!frame.i420 || frame.i420->width != width_ || frame.i420->height != height_)
+            const bool has_nv12 = frame.nv12 && frame.nv12->width == width_ && frame.nv12->height == height_;
+            const bool has_bgra = frame.bgra && frame.bgra->width == width_ && frame.bgra->height == height_;
+            const bool has_i420 = frame.i420 && frame.i420->width == width_ && frame.i420->height == height_;
+            if (!has_nv12 && !has_bgra && !has_i420)
                 return std::unexpected(EncoderFault::config("VideoToolbox input does not match the session"));
-            const auto& i420 = *frame.i420;
             CVPixelBufferRef input = nullptr;
             const auto pool = VTCompressionSessionGetPixelBufferPool(session_);
             if (!pool || CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &input) != kCVReturnSuccess)
@@ -461,12 +464,28 @@ namespace hwvideo {
                 CVPixelBufferRelease(input);
                 return std::unexpected(EncoderFault::config("Cannot lock VideoToolbox input"));
             }
-            const bool converted = i420_to_nv12(
-                i420,
-                static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(input, 0)),
-                static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(input, 0)),
-                static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(input, 1)),
-                static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(input, 1)));
+            auto* dst_y = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(input, 0));
+            const int dst_y_stride = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(input, 0));
+            auto* dst_uv = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(input, 1));
+            const int dst_uv_stride = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(input, 1));
+            bool converted = false;
+            if (has_nv12) {
+                converted = nv12_copy(*frame.nv12, dst_y, dst_y_stride, dst_uv, dst_uv_stride);
+            } else if (has_bgra) {
+                const auto& b = *frame.bgra;
+                converted = rgb32_to_nv12(b.is_rgba ? PixelFormat::Rgba : PixelFormat::Bgra,
+                                          color_matrix_from_encoder_colour(frame.colour),
+                                          b.data,
+                                          b.stride,
+                                          dst_y,
+                                          dst_y_stride,
+                                          dst_uv,
+                                          dst_uv_stride,
+                                          b.width,
+                                          b.height);
+            } else {
+                converted = i420_to_nv12(*frame.i420, dst_y, dst_y_stride, dst_uv, dst_uv_stride);
+            }
             CVPixelBufferUnlockBaseAddress(input, 0);
             if (!converted) {
                 CVPixelBufferRelease(input);

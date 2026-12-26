@@ -57,6 +57,32 @@ namespace hwvideo {
         D3d11Texture,
         CudaNv12,
         CvPixelBuffer,
+        DmaBuf,
+    };
+
+    struct DmaBufPlaneDesc {
+        int fd = -1;
+        uint32_t offset = 0;
+        uint32_t stride = 0;
+    };
+
+    struct DmaBufFrameDesc {
+        uint32_t drm_format = 0;
+        uint64_t modifier = 0;
+        int width = 0;
+        int height = 0;
+        DmaBufPlaneDesc planes[4]{};
+        uint8_t plane_count = 0;
+        int acquire_sync_fd = -1;
+    };
+
+    struct BgraFrameView {
+        const uint8_t* data = nullptr;
+        int stride = 0;
+        int width = 0;
+        int height = 0;
+        bool is_rgba = false;
+        std::shared_ptr<const void> keep_alive;
     };
 
     // Tagged handle for zero-copy GPU encoder input.
@@ -120,6 +146,23 @@ namespace hwvideo {
                 .owner = std::move(owner),
             };
         }
+
+        // Zero-copy Linux DMA-BUF descriptor (e.g. NV12 DRM_FORMAT_NV12 = 0x3231564E).
+        // `dmabuf_desc` must remain valid for the duration of `encode()` (typically owned via `owner`).
+        [[nodiscard]] static NativeFrameHandle from_dmabuf(const DmaBufFrameDesc* dmabuf_desc,
+                                                           std::shared_ptr<const void> owner = {}) {
+            const bool ok = dmabuf_desc != nullptr && dmabuf_desc->plane_count > 0 && dmabuf_desc->plane_count <= 4 &&
+                            valid_frame_dimensions(dmabuf_desc->width, dmabuf_desc->height);
+            return NativeFrameHandle{
+                .kind = ok ? NativeFrameKind::DmaBuf : NativeFrameKind::None,
+                .handle = ok ? dmabuf_desc : nullptr,
+                .pitch = 0,
+                .device_ordinal = -1,
+                .pool_revision = 0,
+                .slot_index = 0,
+                .owner = std::move(owner),
+            };
+        }
     };
 
     struct FrameInput {
@@ -128,6 +171,8 @@ namespace hwvideo {
         std::optional<I420FrameView> i420;
         NativeFrameHandle native;
         EncoderColour colour{};
+        std::optional<Nv12FrameView> nv12;
+        std::optional<BgraFrameView> bgra;
     };
 
     using EncodedOutput = std::function<void(uint32_t timestamp, std::expected<EncodedPacket, EncoderFault>)>;

@@ -2,6 +2,7 @@
 #include "hwvideo/bitstream.hpp"
 #include "hwvideo/frame_geometry.hpp"
 #include "hwvideo/log.hpp"
+#include "hwvideo/pixel_convert.hpp"
 #include "hwvideo/platform/windows_d3d11.hpp"
 #include "hwvideo/platform/windows_mf.hpp"
 
@@ -538,8 +539,53 @@ namespace hwvideo {
                     return failure("Not a Direct3D 11 frame", E_INVALIDARG);
                 return encode_native(*static_cast<ID3D11Texture2D*>(const_cast<void*>(frame.native.handle)), key);
             }
+            if (frame.nv12 || frame.bgra) {
+                detail::ensure_com_mta();
+                if (!transform_)
+                    return failure("encoder closed", MF_E_SHUTDOWN);
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                HRESULT status = context_->Map(staging_.Get(), 0, D3D11_MAP_WRITE, 0, &mapped);
+                if (FAILED(status))
+                    return failure("Map", status);
+                if (!mapped.pData || mapped.RowPitch < static_cast<UINT>(width_) ||
+                    mapped.RowPitch > static_cast<UINT>(std::numeric_limits<int>::max())) {
+                    context_->Unmap(staging_.Get(), 0);
+                    return failure("Invalid staging pitch", E_INVALIDARG);
+                }
+                auto* y = static_cast<uint8_t*>(mapped.pData);
+                auto* uv = y + static_cast<size_t>(mapped.RowPitch) * static_cast<size_t>(height_);
+                bool converted = false;
+                if (frame.nv12) {
+                    if (frame.nv12->width == width_ && frame.nv12->height == height_)
+                        converted = nv12_copy(*frame.nv12, y, static_cast<int>(mapped.RowPitch), uv,
+                                              static_cast<int>(mapped.RowPitch));
+                } else if (frame.bgra) {
+                    const auto& b = *frame.bgra;
+                    if (b.width == width_ && b.height == height_) {
+                        converted = rgb32_to_nv12(b.is_rgba ? PixelFormat::Rgba : PixelFormat::Bgra,
+                                                  color_matrix_from_encoder_colour(frame.colour),
+                                                  b.data,
+                                                  b.stride,
+                                                  y,
+                                                  static_cast<int>(mapped.RowPitch),
+                                                  uv,
+                                                  static_cast<int>(mapped.RowPitch),
+                                                  b.width,
+                                                  b.height);
+                    }
+                }
+                context_->Unmap(staging_.Get(), 0);
+                if (!converted)
+                    return failure("NV12/BGRA upload conversion", E_INVALIDARG);
+                auto& texture = ring_[static_cast<size_t>(frame_index_) % ring_.size()];
+                context_->CopyResource(texture.Get(), staging_.Get());
+                auto sample = make_sample(*texture.Get());
+                if (!sample)
+                    return std::unexpected(sample.error());
+                return encode_sample(*sample->Get(), key);
+            }
             if (!frame.i420)
-                return failure("Not an I420 frame", E_INVALIDARG);
+                return failure("Not an I420/NV12/BGRA frame", E_INVALIDARG);
             return encode_i420(*frame.i420, key);
         }
 

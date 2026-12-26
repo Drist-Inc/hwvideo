@@ -504,7 +504,13 @@ namespace hwvideo {
 
                 const bool native = backend_->native_input(frame);
                 if (!native) {
-                    if (!frame.i420 || frame.i420->width != frame.width || frame.i420->height != frame.height)
+                    const bool valid_nv12 = frame.nv12 && frame.nv12->width == frame.width &&
+                                            frame.nv12->height == frame.height;
+                    const bool valid_bgra = frame.bgra && frame.bgra->width == frame.width &&
+                                            frame.bgra->height == frame.height;
+                    const bool valid_i420 = frame.i420 && frame.i420->width == frame.width &&
+                                            frame.i420->height == frame.height;
+                    if (!valid_nv12 && !valid_bgra && !valid_i420)
                         return EncodeStatus::InvalidInput;
                 }
 

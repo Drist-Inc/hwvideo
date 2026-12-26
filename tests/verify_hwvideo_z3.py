@@ -305,6 +305,113 @@ def prove_nv12_buffer_size_no_overflow() -> None:
     )
 
 
+def prove_simd_pixel_convert_arithmetic() -> None:
+    """Prove overflow freedom, neutral gray preservation, clamping, and bit-exactness of fused SIMD RGB32->NV12."""
+    # Exact matrices from src/simd/pixel_convert_internal.hpp
+    matrices = [
+        ("bt601_limited", (66, 129, 25, 16), (-38, -74, 112), (112, -94, -18), 16, 235, 16, 240),
+        ("bt709_limited", (47, 157, 16, 16), (-26, -86, 112), (112, -102, -10), 16, 235, 16, 240),
+        ("bt601_full", (77, 150, 29, 0), (-43, -84, 127), (127, -106, -21), 0, 255, 0, 255),
+        ("bt709_full", (54, 183, 19, 0), (-29, -98, 127), (127, -115, -12), 0, 255, 0, 255),
+    ]
+
+    r = z3.BitVec("r", 32)
+    g = z3.BitVec("g", 32)
+    b = z3.BitVec("b", 32)
+    rgb_dom = z3.And(z3.UGE(r, 0), z3.ULE(r, 255), z3.UGE(g, 0), z3.ULE(g, 255), z3.UGE(b, 0), z3.ULE(b, 255))
+
+    def clamp32(val: z3.BitVecRef, lo: int, hi: int) -> z3.BitVecRef:
+        return z3.If(val < lo, z3.BitVecVal(lo, 32), z3.If(val > hi, z3.BitVecVal(hi, 32), val))
+
+    for name, (yr, yg, yb, y_bias), (ur, ug, ub), (vr, vg, vb), y_min, y_max, uv_min, uv_max in matrices:
+        # 1. Exact pmaddwd 32-bit formula: no signed 32-bit overflow, clamped output in [y_min, y_max] subset [0, 255]
+        #    (proving AVX-512 vpmovusdb unsigned saturation never wraps negative values to 255).
+        y_raw = ((yr * r + yg * g + yb * b + 128) >> 8) + y_bias
+        u_raw = ((ur * r + ug * g + ub * b + 128) >> 8) + 128
+        v_raw = ((vr * r + vg * g + vb * b + 128) >> 8) + 128
+
+        y_clamped = clamp32(y_raw, y_min, y_max)
+        u_clamped = clamp32(u_raw, uv_min, uv_max)
+        v_clamped = clamp32(v_raw, uv_min, uv_max)
+
+        # Verify 16-bit signed packssdw intermediate fits in [-32768, 32767] before clamping
+        expect_unsat(
+            f"simd_{name}_y_uv_bounds_and_non_negative_vpmovusdb",
+            z3.And(
+                rgb_dom,
+                z3.Not(
+                    z3.And(
+                        y_raw >= -32768, y_raw <= 32767,
+                        u_raw >= -32768, u_raw <= 32767,
+                        v_raw >= -32768, v_raw <= 32767,
+                        y_clamped >= y_min, y_clamped <= y_max, y_clamped >= 0, y_clamped <= 255,
+                        u_clamped >= uv_min, u_clamped <= uv_max, u_clamped >= 0, u_clamped <= 255,
+                        v_clamped >= uv_min, v_clamped <= uv_max, v_clamped >= 0, v_clamped <= 255,
+                    )
+                ),
+            ),
+        )
+
+        # 2. Neutral gray preservation: R == G == B => U == 128 and V == 128 exactly
+        expect_unsat(
+            f"simd_{name}_neutral_gray_exact_128",
+            z3.And(rgb_dom, r == g, g == b, z3.Or(u_clamped != 128, v_clamped != 128)),
+        )
+
+    # Mutant: unclamped Full-range U with coeff 128 can produce negative or >255 if misconfigured;
+    # specifically omitting clamp before vpmovusdb wraps negative values!
+    bad_u = ((z3.BitVecVal(-60, 32) * r + z3.BitVecVal(-100, 32) * g + z3.BitVecVal(160, 32) * b + 128) >> 8) + 128
+    expect_sat("simd_mutant_unclamped_negative_wraps_vpmovusdb", z3.And(rgb_dom, bad_u < 0))
+
+    # 3. 2x2 box average in 16-bit SIMD: (p00 + p01 + p10 + p11 + 2) >> 2 fits in uint16 and [0, 255]
+    p00, p01, p10, p11 = [z3.BitVec(f"p{i}", 16) for i in range(4)]
+    p_dom = z3.And(*[z3.ULE(p, 255) for p in (p00, p01, p10, p11)])
+    s16 = (p00 + p10) + (p01 + p11) + 2
+    avg16 = z3.LShR(s16, 2)
+    exact32 = z3.LShR(
+        z3.ZeroExt(16, p00) + z3.ZeroExt(16, p01) + z3.ZeroExt(16, p10) + z3.ZeroExt(16, p11) + 2, 2
+    )
+    expect_unsat(
+        "simd_avg2x2_16bit_exact_and_bounded",
+        z3.And(p_dom, z3.Not(z3.And(z3.ZeroExt(16, avg16) == exact32, z3.ULE(avg16, 255)))),
+    )
+    # Mutant: doing 2x2 sum in 8-bit overflows!
+    p00_8, p01_8 = z3.BitVec("p00_8", 8), z3.BitVec("p01_8", 8)
+    expect_sat(
+        "simd_mutant_8bit_avg_overflows",
+        z3.ZeroExt(8, p00_8 + p01_8) != z3.ZeroExt(8, p00_8) + z3.ZeroExt(8, p01_8),
+    )
+
+    # 4. Bilinear fixed-point weights: w00 + w01 + w10 + w11 == 65536 and result <= 255
+    fx, fy = z3.Ints("fx fy")
+    c00, c01, c10, c11 = z3.Ints("c00 c01 c10 c11")
+    b_dom = z3.And(
+        fx >= 0, fx <= 255, fy >= 0, fy <= 255,
+        *[z3.And(c >= 0, c <= 255) for c in (c00, c01, c10, c11)],
+    )
+    inv_fx = 256 - fx
+    inv_fy = 256 - fy
+    w00, w01, w10, w11 = inv_fx * inv_fy, fx * inv_fy, inv_fx * fy, fx * fy
+    bsum = w00 * c00 + w01 * c01 + w10 * c10 + w11 * c11 + 32768
+    expect_unsat(
+        "simd_bilinear_weights_sum_65536_and_bounded_u8",
+        z3.And(
+            b_dom,
+            z3.Not(
+                z3.And(
+                    w00 + w01 + w10 + w11 == 65536,
+                    bsum >= 0,
+                    bsum < 256 * 65536,  # guarantees (bsum >> 16) <= 255 and fits uint32_t
+                )
+            ),
+        ),
+    )
+    expect_sat(
+        "simd_bilinear_mutant_wrong_inv_255_underestimates",
+        z3.And(b_dom, (255 - fx) * (255 - fy) + fx * (255 - fy) + (255 - fx) * fy + fx * fy != 65536),
+    )
+
+
 def main() -> None:
     prove_crop_and_scale_invariants()
     prove_fit_nv12_even_bounds()
@@ -313,6 +420,7 @@ def main() -> None:
     prove_annex_b_progression()
     prove_avcc_checked_add_no_overflow()
     prove_nv12_buffer_size_no_overflow()
+    prove_simd_pixel_convert_arithmetic()
     print("All hwvideo Z3 formal proofs + mutant checks PASSED.")
 
 

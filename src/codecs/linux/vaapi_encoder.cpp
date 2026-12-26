@@ -2,10 +2,12 @@
 #include "hwvideo/bitstream.hpp"
 #include "hwvideo/ffmpeg_api.hpp"
 #include "hwvideo/frame_geometry.hpp"
+#include "hwvideo/pixel_convert.hpp"
 #include "hwvideo/platform/linux_gpu.hpp"
 
 #if defined(HWVIDEO_HAVE_FFMPEG) && HWVIDEO_HAVE_FFMPEG
 
+#include <poll.h>
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -53,6 +55,32 @@ namespace hwvideo {
         };
 
         constexpr std::string_view kNodePrefix = "vaapi:/dev/dri/renderD";
+        constexpr uint32_t kDrmFormatNv12 = 0x3231564Eu; // DRM_FORMAT_NV12 ('N','V','1','2')
+
+        bool is_vaapi_dmabuf_nv12(const FrameInput& frame) noexcept {
+            if (!frame.native.valid() || frame.native.kind != NativeFrameKind::DmaBuf)
+                return false;
+            const auto* desc = static_cast<const DmaBufFrameDesc*>(frame.native.handle);
+            return desc && desc->drm_format == kDrmFormatNv12 && desc->plane_count >= 1 && desc->plane_count <= 2 &&
+                   desc->width == frame.width && desc->height == frame.height;
+        }
+
+        bool wait_acquire_sync(int sync_fd) noexcept {
+            if (sync_fd < 0)
+                return true;
+            pollfd pfd{};
+            pfd.fd = sync_fd;
+            pfd.events = POLLIN;
+            for (;;) {
+                const int rc = ::poll(&pfd, 1, 100);
+                if (rc > 0)
+                    return (pfd.revents & POLLIN) != 0;
+                if (rc == 0)
+                    return false;
+                if (errno != EINTR)
+                    return false;
+            }
+        }
 
         VaapiBackend::VaapiBackend(std::string id, std::shared_ptr<const FfmpegApi> api)
             : id_(std::move(id))
@@ -73,7 +101,7 @@ namespace hwvideo {
 
         bool VaapiBackend::deliver_later(EncodedOutput) { return false; }
 
-        bool VaapiBackend::native_input(const FrameInput&) const { return false; }
+        bool VaapiBackend::native_input(const FrameInput& frame) const { return is_vaapi_dmabuf_nv12(frame); }
 
         std::string VaapiBackend::name() const { return name_; }
 
@@ -173,27 +201,89 @@ namespace hwvideo {
 
         std::expected<EncodedPacket, EncoderFault>
         VaapiBackend::encode(const FrameInput& input, uint32_t, bool key) {
-            if (!input.i420 || !context_ || input.i420->width != context_->width ||
-                input.i420->height != context_->height)
+            if (!context_ || input.width != context_->width || input.height != context_->height)
                 return std::unexpected(EncoderFault::config("VA-API input does not match the session"));
-            const auto& frame = *input.i420;
             api_->av_frame_unref(hardware_);
             api_->av_frame_unref(mapped_);
-            if (const int status = api_->av_hwframe_get_buffer(pool_, hardware_, 0); status < 0)
-                return ffmpeg_fault("VA-API frame upload failed", status);
-            mapped_->format = AV_PIX_FMT_NV12;
-            if (const int status = api_->av_hwframe_map(mapped_, hardware_, AV_HWFRAME_MAP_WRITE | AV_HWFRAME_MAP_OVERWRITE);
-                status < 0)
-                return ffmpeg_fault("VA-API frame mapping failed", status);
-            if (!mapped_->data[0] || !mapped_->data[1]) {
+
+            if (is_vaapi_dmabuf_nv12(input)) {
+                const auto* desc = static_cast<const DmaBufFrameDesc*>(input.native.handle);
+                if (!wait_acquire_sync(desc->acquire_sync_fd))
+                    return std::unexpected(EncoderFault::device("VA-API DMA-BUF acquire sync timed out"));
+                AVDRMFrameDescriptor drm{};
+                drm.nb_objects = desc->plane_count;
+                for (uint8_t i = 0; i < desc->plane_count; ++i) {
+                    drm.objects[i].fd = desc->planes[i].fd;
+                    drm.objects[i].size = 0;
+                    drm.objects[i].format_modifier = desc->modifier;
+                }
+                drm.nb_layers = 1;
+                drm.layers[0].format = desc->drm_format;
+                drm.layers[0].nb_planes = desc->plane_count;
+                for (uint8_t i = 0; i < desc->plane_count; ++i) {
+                    drm.layers[0].planes[i].object_index = i;
+                    drm.layers[0].planes[i].offset = static_cast<ptrdiff_t>(desc->planes[i].offset);
+                    drm.layers[0].planes[i].pitch = static_cast<ptrdiff_t>(desc->planes[i].stride);
+                }
+                mapped_->format = AV_PIX_FMT_DRM_PRIME;
+                mapped_->width = desc->width;
+                mapped_->height = desc->height;
+                mapped_->data[0] = reinterpret_cast<uint8_t*>(&drm);
+                hardware_->format = AV_PIX_FMT_VAAPI;
+                hardware_->width = desc->width;
+                hardware_->height = desc->height;
+                hardware_->hw_frames_ctx = api_->av_buffer_ref(pool_);
+                if (!hardware_->hw_frames_ctx)
+                    return std::unexpected(EncoderFault::config("Cannot reference VA-API frame pool"));
+                const int map_status = api_->av_hwframe_map(hardware_, mapped_, AV_HWFRAME_MAP_READ);
+                mapped_->data[0] = nullptr;
                 api_->av_frame_unref(mapped_);
-                return std::unexpected(EncoderFault::config("VA-API mapped surface has null planes"));
+                if (map_status < 0)
+                    return ffmpeg_fault("VA-API zero-copy DMA-BUF map failed", map_status);
+            } else {
+                const bool has_nv12 = input.nv12 && input.nv12->width == context_->width &&
+                                      input.nv12->height == context_->height;
+                const bool has_bgra = input.bgra && input.bgra->width == context_->width &&
+                                      input.bgra->height == context_->height;
+                const bool has_i420 = input.i420 && input.i420->width == context_->width &&
+                                      input.i420->height == context_->height;
+                if (!has_nv12 && !has_bgra && !has_i420)
+                    return std::unexpected(EncoderFault::config("VA-API input does not match the session"));
+                if (const int status = api_->av_hwframe_get_buffer(pool_, hardware_, 0); status < 0)
+                    return ffmpeg_fault("VA-API frame upload failed", status);
+                mapped_->format = AV_PIX_FMT_NV12;
+                if (const int status =
+                        api_->av_hwframe_map(mapped_, hardware_, AV_HWFRAME_MAP_WRITE | AV_HWFRAME_MAP_OVERWRITE);
+                    status < 0)
+                    return ffmpeg_fault("VA-API frame mapping failed", status);
+                if (!mapped_->data[0] || !mapped_->data[1]) {
+                    api_->av_frame_unref(mapped_);
+                    return std::unexpected(EncoderFault::config("VA-API mapped surface has null planes"));
+                }
+                bool converted = false;
+                if (has_nv12) {
+                    converted = nv12_copy(*input.nv12, mapped_->data[0], mapped_->linesize[0], mapped_->data[1],
+                                          mapped_->linesize[1]);
+                } else if (has_bgra) {
+                    const auto& bgra = *input.bgra;
+                    converted = rgb32_to_nv12(bgra.is_rgba ? PixelFormat::Rgba : PixelFormat::Bgra,
+                                              color_matrix_from_encoder_colour(input.colour),
+                                              bgra.data,
+                                              bgra.stride,
+                                              mapped_->data[0],
+                                              mapped_->linesize[0],
+                                              mapped_->data[1],
+                                              mapped_->linesize[1],
+                                              bgra.width,
+                                              bgra.height);
+                } else {
+                    converted = i420_to_nv12(*input.i420, mapped_->data[0], mapped_->linesize[0], mapped_->data[1],
+                                             mapped_->linesize[1]);
+                }
+                api_->av_frame_unref(mapped_);
+                if (!converted)
+                    return std::unexpected(EncoderFault::config("NV12 conversion failed"));
             }
-            const bool converted =
-                i420_to_nv12(frame, mapped_->data[0], mapped_->linesize[0], mapped_->data[1], mapped_->linesize[1]);
-            api_->av_frame_unref(mapped_);
-            if (!converted)
-                return std::unexpected(EncoderFault::config("NV12 conversion failed"));
             hardware_->pts = pts_++;
             hardware_->pict_type = key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
             if (const int status = api_->avcodec_send_frame(context_, hardware_); status < 0)
