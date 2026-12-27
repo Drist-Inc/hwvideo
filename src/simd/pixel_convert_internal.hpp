@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace hwvideo::detail {
 
@@ -256,6 +257,19 @@ namespace hwvideo::detail {
                                                                int dst_stride_uv,
                                                                int dst_width,
                                                                int dst_height) noexcept;
+
+    // Callers validate both strides against the visible row width.
+    inline void copy_plane(const uint8_t* src, int src_stride, uint8_t* dst, int dst_stride,
+                           int width, int height) noexcept {
+        if (src_stride == width && dst_stride == width) {
+            std::memcpy(dst, src, static_cast<size_t>(width) * height);
+            return;
+        }
+        for (int row = 0; row < height; ++row) {
+            const auto r = static_cast<size_t>(row);
+            std::memcpy(dst + r * dst_stride, src + r * src_stride, static_cast<size_t>(width));
+        }
+    }
 
     [[nodiscard]] bool i420_to_nv12_with_backend(SimdBackend backend,
                                                  const uint8_t* src_y,

@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -67,6 +68,7 @@ namespace {
         bool release_hang = false;
         bool hang_done = false;
         std::atomic<uint8_t> last_y_byte{0};
+        std::function<void(const FrameInput&)> inspect;
 
         bool native_input(const FrameInput& frame) const override {
             return frame.native.valid() && frame.native.kind == NativeFrameKind::DmaBuf;
@@ -81,6 +83,8 @@ namespace {
         std::expected<EncodedPacket, EncoderFault>
         encode(const FrameInput& frame, uint32_t, bool force_key) override {
             ++encodes;
+            if (inspect)
+                inspect(frame);
             if (hang_encode.load()) {
                 std::unique_lock lock(hang_mutex);
                 hang_cv.wait_for(lock, std::chrono::seconds(2), [this] { return release_hang; });
@@ -126,12 +130,23 @@ namespace {
     // out-of-band on an independent delivery thread.
     class RealAsyncBackend final : public EncoderBackend {
     public:
+        std::function<void()> on_rate_failure;
+        std::function<void()> on_resize;
+        std::atomic<int> opens{0};
+        std::atomic<int> encodes{0};
+        std::atomic<int> closes{0};
+        std::atomic<int> releases{0};
+
         struct Queued {
             uint32_t timestamp;
             bool force_key;
         };
 
-        bool native_input(const FrameInput&) const override { return false; }
+        bool native_input(const FrameInput& frame) const override {
+            if (frame.width == 128 && on_resize)
+                on_resize();
+            return false;
+        }
 
         bool deliver_later(EncodedOutput output) override {
             std::scoped_lock lock(mutex_);
@@ -139,19 +154,34 @@ namespace {
             return true;
         }
 
-        std::expected<void, EncoderFault> open(const EncoderSettings&) override { return {}; }
+        std::expected<void, EncoderFault> open(const EncoderSettings&) override {
+            ++opens;
+            return {};
+        }
 
         std::expected<EncodedPacket, EncoderFault>
         encode(const FrameInput&, uint32_t timestamp, bool force_key) override {
             std::scoped_lock lock(mutex_);
+            ++encodes;
             submitted_.push_back({timestamp, force_key});
             return EncodedPacket{{}, false};
         }
 
-        std::expected<RateChange, EncoderFault> set_rates(uint32_t, double) override { return RateChange::Applied; }
+        std::expected<RateChange, EncoderFault> set_rates(uint32_t, double) override {
+            if (on_rate_failure) {
+                on_rate_failure();
+                return std::unexpected(EncoderFault::device("rate change failed"));
+            }
+            return RateChange::Applied;
+        }
         void close() override {
             std::scoped_lock lock(mutex_);
+            ++closes;
             submitted_.clear();
+        }
+        void release_resources() override {
+            ++releases;
+            close();
         }
         std::string name() const override { return "RealAsyncMock"; }
         bool trusted_rate_control() const override { return true; }
@@ -260,7 +290,48 @@ int main() {
         HWVIDEO_CHECK(backend->opens == 4);
     }
 
-    // 3. Ordinary config fault does NOT poison shared HardwareHealth; device_lost fault DOES
+    // Padded borrowed planes are packed and recycled only after the backend drops its reference.
+    {
+        auto backend = std::make_shared<MockBackend>();
+        ResilientEncoder enc([backend] { return backend; });
+        HWVIDEO_CHECK(enc.configure({.width = 4, .height = 2, .start_bitrate_bps = 100'000}));
+        std::array<uint8_t, 10> y{1, 2, 3, 4, 0, 0, 5, 6, 7, 8};
+        std::array<uint8_t, 4> uv{9, 10, 11, 12};
+        FrameInput frame{};
+        frame.width = 4;
+        frame.height = 2;
+        frame.nv12 = Nv12FrameView{y.data(), uv.data(), 6, 4, 4, 2, {}};
+        Nv12FrameView held;
+        const uint8_t* second = nullptr;
+        backend->inspect = [&](const FrameInput& input) {
+            const auto& v = *input.nv12;
+            HWVIDEO_CHECK(v.keep_alive && v.y != y.data() && v.y_stride == 4 && v.uv_stride == 4);
+            HWVIDEO_CHECK(v.y[0] == y[0] && v.y[4] == 5 && v.y[7] == 8 && v.uv[3] == 12);
+            if (!held.keep_alive)
+                held = v;
+            else if (!second)
+                second = v.y;
+            else
+                HWVIDEO_CHECK(v.y == second);
+        };
+        HWVIDEO_CHECK(enc.encode(frame, 1) == EncodeStatus::Ok);
+        y[0] = 42;
+        HWVIDEO_CHECK(enc.encode(frame, 2) == EncodeStatus::Ok);
+        HWVIDEO_CHECK(enc.encode(frame, 3) == EncodeStatus::Ok);
+        HWVIDEO_CHECK(held.y != second && held.y[0] == 1);
+        frame.nv12 = held;
+        frame.nv12->uv_stride = 3;
+        frame.colour.full_range = true;
+        HWVIDEO_CHECK(enc.encode(frame, 4) == EncodeStatus::InvalidInput);
+        HWVIDEO_CHECK(backend->opens == 1 && backend->encodes == 3);
+        enc.health()->mark_broken("other session timed out", FaultKind::Timeout);
+        HWVIDEO_CHECK(enc.encode(frame, 5) == EncodeStatus::FallbackSoftware);
+        HWVIDEO_CHECK(backend->closes == 1 && !enc.health()->device_lost());
+        enc.release();
+        HWVIDEO_CHECK(held.y[0] == 1);
+    }
+
+    // 3. Ordinary config fault does NOT poison shared HardwareHealth; device_lost DOES
     {
         auto backend = std::make_shared<MockBackend>();
         auto health = std::make_shared<HardwareHealth>();
@@ -492,6 +563,86 @@ int main() {
         HWVIDEO_CHECK(enc.failed());
     }
 
+    // The failed rate change owns the API lock before it lets the active callback re-enter.
+    {
+        auto backend = std::make_shared<RealAsyncBackend>();
+        ResilientEncoder enc([backend] { return backend; });
+        std::promise<void> entered, failing, finished;
+        auto ready = entered.get_future();
+        auto reenter = failing.get_future();
+        auto done = finished.get_future();
+        backend->on_rate_failure = [&] { failing.set_value(); };
+        enc.set_callbacks([&](EncodedResult&&) {
+            entered.set_value();
+            reenter.wait();
+            HWVIDEO_CHECK(enc.name() == "RealAsyncMock");
+            enc.set_rates(500'000, 30);
+            enc.release();
+            finished.set_value();
+        });
+        HWVIDEO_CHECK(enc.configure({.width = 64, .height = 64, .start_bitrate_bps = 1'000'000}));
+        HWVIDEO_CHECK(enc.encode(make_fake_i420(64, 64), 100) == EncodeStatus::QueuedAsync);
+        std::thread delivery([&] { backend->complete_on_thread(100, EncodedPacket{{1}, true}); });
+        HWVIDEO_CHECK(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        std::thread teardown([&] { enc.set_rates(2'000'000, 30); });
+        HWVIDEO_CHECK(done.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        delivery.join();
+        teardown.join();
+        HWVIDEO_CHECK(enc.failed() && backend->closes == 1 && !enc.health()->resources().pending_cleanup);
+    }
+
+    // Signal from native_input while the resize owns the API lock, forcing release into the drain.
+    {
+        auto backend = std::make_shared<RealAsyncBackend>();
+        ResilientEncoder enc([backend] { return backend; });
+        std::promise<void> entered, resizing;
+        auto ready = entered.get_future();
+        auto resize = resizing.get_future();
+        backend->on_resize = [&] { resizing.set_value(); };
+        enc.set_callbacks([&](EncodedResult&&) {
+            entered.set_value();
+            resize.wait();
+            enc.release();
+        });
+        HWVIDEO_CHECK(enc.configure({.width = 64, .height = 64, .start_bitrate_bps = 1'000'000}));
+        HWVIDEO_CHECK(enc.encode(make_fake_i420(64, 64), 100) == EncodeStatus::QueuedAsync);
+        std::thread delivery([&] { backend->complete_on_thread(100, EncodedPacket{{1}, true}); });
+        HWVIDEO_CHECK(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        const auto status = enc.encode(make_fake_i420(128, 128), 200);
+        delivery.join();
+        HWVIDEO_CHECK(status == EncodeStatus::InvalidInput);
+        HWVIDEO_CHECK(enc.encode(make_fake_i420(64, 64), 300) == EncodeStatus::InvalidInput);
+        HWVIDEO_CHECK(backend->opens == 1 && backend->encodes == 1);
+        HWVIDEO_CHECK(backend->closes == 1 && backend->releases == 1);
+        HWVIDEO_CHECK(enc.configure({.width = 64, .height = 64, .start_bitrate_bps = 1'000'000}));
+        HWVIDEO_CHECK(enc.encode(make_fake_i420(64, 64), 400) == EncodeStatus::QueuedAsync);
+    }
+
+    // Retiring either callback may destroy its last owner, which can re-enter the encoder.
+    for (bool async : {false, true}) {
+        ResilientEncoder enc([async]() -> std::shared_ptr<EncoderBackend> {
+            if (async)
+                return std::make_shared<RealAsyncBackend>();
+            return std::make_shared<MockBackend>();
+        });
+        struct Owner {
+            ResilientEncoder& enc;
+            int& destroyed;
+            ~Owner() {
+                HWVIDEO_CHECK(!enc.name().empty());
+                enc.release();
+                ++destroyed;
+            }
+        };
+        int destroyed = 0;
+        enc.set_callbacks([owner = std::make_shared<Owner>(enc, destroyed)](EncodedResult&&) {},
+                          [owner = std::make_shared<Owner>(enc, destroyed)](uint32_t) {});
+        auto replaced = std::async(std::launch::async, [&] { enc.set_callbacks({}); });
+        HWVIDEO_CHECK(replaced.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        replaced.get();
+        HWVIDEO_CHECK(destroyed == 2);
+    }
+
     // 6. Concurrent encode + set_rates (ThreadSanitizer verification)
     {
         auto backend = std::make_shared<MockBackend>();
@@ -526,6 +677,9 @@ int main() {
         };
 
         struct MockDecoder final : public VideoDecoder {
+            int releases = 0;
+            const uint8_t* packet = nullptr;
+            size_t packet_size = 0;
             bool fail_configure = false;
             bool fail_device_lost = false;
             std::shared_ptr<HangGate> hang_gate;
@@ -552,9 +706,14 @@ int main() {
             }
             void set_callback(DecodedCallback callback) override { cb = std::move(callback); }
             DecodeStatus decode(const EncodedInput& input) override {
+                packet = input.data.data();
+                packet_size = input.data.size();
+                for (size_t i = 0; i < 64; ++i)
+                    HWVIDEO_CHECK(packet[packet_size + i] == 0);
                 if (hang_gate) {
                     std::unique_lock lk(hang_gate->mutex);
                     hang_gate->cv.wait(lk, [&] { return hang_gate->release; });
+                    HWVIDEO_CHECK(input.data.back() == 0xAB);
                     return DecodeStatus::Ok;
                 }
                 if (fail_device_lost) {
@@ -570,10 +729,34 @@ int main() {
                 }
                 return DecodeStatus::Ok;
             }
-            void release() override {}
+            void release() override { ++releases; }
             const char* name() const override { return "MockDecoder"; }
             std::optional<DecoderFault> last_fault() const override { return fault; }
         };
+
+        // A fault from another session must still release an already configured decoder.
+        {
+            MockDecoder* backend = nullptr;
+            ResilientDecoder dec([&] {
+                auto d = std::make_unique<MockDecoder>();
+                backend = d.get();
+                return d;
+            });
+            HWVIDEO_CHECK(dec.configure());
+            dec.set_callback([](const GpuVideoFrameView&, int32_t) {});
+            std::array<uint8_t, 128> bytes;
+            bytes.fill(0xAB);
+            HWVIDEO_CHECK(dec.decode({.data = bytes}) == DecodeStatus::Ok);
+            const auto* storage = backend->packet;
+            HWVIDEO_CHECK(storage != bytes.data() && backend->packet_size == bytes.size());
+            bytes.fill(0xCD);
+            HWVIDEO_CHECK(dec.decode({.data = std::span(bytes).first(4)}) == DecodeStatus::Ok);
+            HWVIDEO_CHECK(backend->packet == storage && backend->packet_size == 4 && storage[3] == 0xCD);
+            dec.health()->mark_broken("device lost", true);
+            HWVIDEO_CHECK(dec.decode({.data = bytes}) == DecodeStatus::FallbackSoftware);
+            dec.release();
+            HWVIDEO_CHECK(backend->releases == 1);
+        }
 
         // Null factory fails cleanly without crashing
         {

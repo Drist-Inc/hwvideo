@@ -26,6 +26,61 @@ namespace {
     };
 
 #if defined(__linux__) && !defined(__ANDROID__)
+#if HWVIDEO_HAVE_FFMPEG
+    void test_vaapi_capture_lifetime() {
+        static const auto ff = load_ffmpeg_api();
+        if (!ff)
+            return;
+        // Use real FFmpeg frame and buffer ownership with a simulated VA surface import.
+        auto api = std::make_shared<FfmpegApi>(*ff);
+        static AVHWFramesContext pool{};
+        api->av_hwdevice_ctx_create = [](AVBufferRef** out, AVHWDeviceType, const char*, AVDictionary*, int) {
+            *out = ff->av_buffer_create(reinterpret_cast<uint8_t*>(&pool), sizeof(pool), [](void*, uint8_t*) {}, nullptr, 0);
+            return 0;
+        };
+        api->av_hwframe_ctx_alloc = [](AVBufferRef* device) { return ff->av_buffer_ref(device); };
+        api->av_hwframe_ctx_init = [](AVBufferRef*) { return 0; };
+        api->avcodec_find_encoder_by_name = [](const char*) {
+            static const AVCodec codec{};
+            return &codec;
+        };
+        api->avcodec_alloc_context3 = [](const AVCodec*) { return ff->avcodec_alloc_context3(nullptr); };
+        api->av_opt_set_int = [](void*, const char*, int64_t, int) { return 0; };
+        api->avcodec_open2 = [](AVCodecContext*, const AVCodec*, AVDictionary**) { return 0; };
+        api->av_hwframe_map = [](AVFrame* dst, const AVFrame* src, int) {
+            dst->buf[0] = ff->av_buffer_ref(src->buf[0]);
+            return 0;
+        };
+        static AVBufferRef* pending;
+        api->avcodec_send_frame = [](AVCodecContext*, const AVFrame* frame) {
+            HWVIDEO_CHECK(frame->color_range == AVCOL_RANGE_JPEG && frame->colorspace == AVCOL_SPC_SMPTE170M);
+            pending = ff->av_buffer_ref(frame->buf[0]);
+            return 0;
+        };
+        api->avcodec_receive_packet = [](AVCodecContext*, AVPacket* packet) {
+            static uint8_t idr[]{0, 0, 0, 1, 0x65};
+            packet->data = idr;
+            packet->size = sizeof(idr);
+            return 0;
+        };
+        auto encoder = create_vaapi_backend("vaapi:/dev/dri/renderD128", api);
+        FrameInput frame{};
+        frame.width = frame.height = 64;
+        frame.colour = {.matrix = 6, .full_range = true};
+        HWVIDEO_CHECK(encoder->open({VideoCodec::H264, false, 64, 64, 100'000, 30, frame.colour, true}));
+        DmaBufFrameDesc desc{.drm_format = kDrmFormatNv12, .width = 64, .height = 64,
+                             .objects = {{3, 6144}}, .object_count = 1,
+                             .planes = {{0, 0, 64}, {0, 4096, 64}}, .plane_count = 2};
+        frame.native = NativeFrameHandle::from_dmabuf(desc, std::make_shared<int>());
+        std::weak_ptr<const void> owner = frame.native.owner;
+        HWVIDEO_CHECK(encoder->encode(frame, 1, true));
+        frame.native = {};
+        HWVIDEO_CHECK(!owner.expired());
+        ff->av_buffer_unref(&pending);
+        HWVIDEO_CHECK(owner.expired());
+    }
+#endif
+
 #if HWVIDEO_HAVE_NVENC
     void test_nvenc_presets() {
         static unsigned attempts;
@@ -89,10 +144,53 @@ namespace {
             HWVIDEO_CHECK(!host->open({VideoCodec::Av1, false, 2560, 1440, 20'000'000, 144.0, {}, false}));
             HWVIDEO_CHECK(attempts == 2);
         }
+
+        static unsigned registered, unregistered;
+        api->functions.nvEncInitializeEncoder = [](void*, NV_ENC_INITIALIZE_PARAMS*) { return NV_ENC_SUCCESS; };
+        api->functions.nvEncCreateBitstreamBuffer = [](void*, NV_ENC_CREATE_BITSTREAM_BUFFER*) { return NV_ENC_SUCCESS; };
+        api->functions.nvEncRegisterResource = [](void*, NV_ENC_REGISTER_RESOURCE* resource) {
+            HWVIDEO_CHECK(resource->pitch == (registered ? 80u : 64u));
+            resource->registeredResource = &registered;
+            ++registered;
+            return NV_ENC_SUCCESS;
+        };
+        api->functions.nvEncUnregisterResource = [](void*, NV_ENC_REGISTERED_PTR) {
+            ++unregistered;
+            return NV_ENC_SUCCESS;
+        };
+        api->functions.nvEncMapInputResource = [](void*, NV_ENC_MAP_INPUT_RESOURCE*) { return NV_ENC_ERR_GENERIC; };
+        auto encoder = create_nvenc_backend(api, 0);
+        HWVIDEO_CHECK(encoder->open({VideoCodec::H264, false, 64, 64, 1'000'000, 30, {}, true}));
+        FrameInput frame{};
+        frame.width = frame.height = 64;
+        frame.native = NativeFrameHandle::from_cuda_nv12(1, 60, 0);
+        HWVIDEO_CHECK(!encoder->native_input(frame));
+        for (auto pitch : {64u, 64u, 80u}) {
+            frame.native.pitch = pitch;
+            HWVIDEO_CHECK(!encoder->encode(frame, 1, true)); // stop at the mocked map failure
+        }
+        HWVIDEO_CHECK(registered == 2 && unregistered == 1);
+        encoder->close();
+        HWVIDEO_CHECK(unregistered == 2);
     }
 
 #if defined(HWVIDEO_HAS_NVDEC_HOST_READER)
     void test_host_reader() {
+        auto api = std::make_shared<FfmpegApi>();
+        api->av_frame_clone = [](const AVFrame*) -> AVFrame* {
+            HWVIDEO_CHECK(false);
+            return nullptr;
+        };
+        auto frames = detail::create_cuda_frames(api, nullptr, 0);
+        AVFrame invalid{};
+        invalid.width = 7;
+        uint8_t pixel{};
+        invalid.data[0] = invalid.data[1] = &pixel;
+        invalid.linesize[0] = 8;
+        for (int stride : {-8, 0, 7}) {
+            invalid.linesize[1] = stride;
+            HWVIDEO_CHECK(!frames->take(invalid));
+        }
         static constexpr int width = 8, height = 542;
         static std::array<uint8_t, height * 13> luma;
         static std::array<uint8_t, height / 2 * 15> chroma;
@@ -427,6 +525,9 @@ int main() {
 #if defined(__linux__) && !defined(__ANDROID__)
     HWVIDEO_CHECK(GpuFrameReader::create(nullptr, nullptr) == nullptr);
     HWVIDEO_CHECK(gl_render_adapter(nullptr, nullptr) == 0);
+#if HWVIDEO_HAVE_FFMPEG
+    test_vaapi_capture_lifetime();
+#endif
 #if HWVIDEO_HAVE_NVENC
     test_nvenc_presets();
     test_cuda_readback();

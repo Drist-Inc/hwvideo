@@ -1,6 +1,6 @@
 # hwvideo
 
-Standalone, cross-platform C++23 library for hardware video encoding, hardware video decoding, zero-copy GPU frame import, and resilient driver-hang recovery — with **zero link-time dependencies** on FFmpeg, CUDA, WebRTC, or Qt.
+Standalone, cross-platform C++23 library for hardware video encoding, hardware video decoding, zero-copy GPU frame import, and resilient driver-hang recovery, with **zero link-time dependencies** on FFmpeg, CUDA, WebRTC, or Qt.
 
 ## Features
 

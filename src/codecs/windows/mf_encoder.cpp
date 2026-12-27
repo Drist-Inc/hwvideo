@@ -19,7 +19,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstring>
 #include <expected>
 #include <limits>
 #include <optional>
@@ -397,6 +396,8 @@ namespace hwvideo {
             if (SUCCEEDED(transform_->GetOutputCurrentType(0, &current))) {
                 UINT32 size = 0;
                 if (SUCCEEDED(current->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &size)) && size > 0) {
+                    if (size > kMaxBitstreamBytes)
+                        return failure("Oversized sequence header", MF_E_UNEXPECTED);
                     sequence_header_.resize(size);
                     if (FAILED(current->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, sequence_header_.data(), size, nullptr)))
                         sequence_header_.clear();
@@ -490,8 +491,11 @@ namespace hwvideo {
             DWORD state = 0;
             if (!provides_samples_) {
                 ComPtr<IMFMediaBuffer> buffer;
-                output_sample_->GetBufferByIndex(0, &buffer);
-                buffer->SetCurrentLength(0);
+                HRESULT reset = output_sample_->GetBufferByIndex(0, &buffer);
+                if (SUCCEEDED(reset))
+                    reset = buffer->SetCurrentLength(0);
+                if (FAILED(reset))
+                    return failure("Reset output buffer", reset);
                 output.pSample = output_sample_.Get();
             }
             const HRESULT status = transform_->ProcessOutput(0, 1, &output, &state);
@@ -517,19 +521,23 @@ namespace hwvideo {
             read = contiguous->Lock(&bytes, nullptr, &length);
             if (FAILED(read))
                 return failure("IMFMediaBuffer::Lock", read);
-            const std::span<const uint8_t> payload(bytes, length);
-            if (payload.empty()) {
-                contiguous->Unlock();
+            struct Unlock {
+                IMFMediaBuffer* buffer;
+                ~Unlock() { buffer->Unlock(); }
+            } unlock{contiguous.Get()};
+            if (!bytes || !length || length > kMaxBitstreamBytes)
                 return failure("Unexpected encoder output", MF_E_UNEXPECTED);
-            }
+            const std::span<const uint8_t> payload(bytes, length);
             const bool key = h264_has_idr(payload);
             const size_t header =
                 key && !sequence_header_.empty() && !h264_has_sps(payload) ? sequence_header_.size() : 0;
-            std::vector<uint8_t> packet_bytes(header + payload.size());
+            if (header > kMaxBitstreamBytes - payload.size())
+                return failure("Oversized encoder output", MF_E_UNEXPECTED);
+            std::vector<uint8_t> packet_bytes;
+            packet_bytes.reserve(header + payload.size());
             if (header)
-                std::memcpy(packet_bytes.data(), sequence_header_.data(), header);
-            std::memcpy(packet_bytes.data() + header, payload.data(), payload.size());
-            contiguous->Unlock();
+                packet_bytes.insert(packet_bytes.end(), sequence_header_.begin(), sequence_header_.end());
+            packet_bytes.insert(packet_bytes.end(), payload.begin(), payload.end());
             return EncodedPacket{std::move(packet_bytes), key};
         }
 

@@ -11,6 +11,12 @@
 
 namespace hwvideo {
 
+#ifdef AV_INPUT_BUFFER_PADDING_SIZE
+    constexpr size_t kPacketPadding = AV_INPUT_BUFFER_PADDING_SIZE;
+#else
+    constexpr size_t kPacketPadding = 64;
+#endif
+
     struct ResilientDecoder::Impl {
         enum class State
         {
@@ -179,41 +185,54 @@ namespace hwvideo {
                 std::scoped_lock lock(api_mutex_);
                 if (state_ == State::Unconfigured || !callback_)
                     return DecodeStatus::Uninitialized;
-                if (state_ == State::Failed || !decoder_ || health_->broken()) {
+                if (state_ == State::Failed || !decoder_)
+                    return DecodeStatus::FallbackSoftware;
+                if (health_->broken()) {
+                    release_locked();
                     state_ = State::Failed;
                     return DecodeStatus::FallbackSoftware;
                 }
                 if (input.data.empty() || input.data.size() > kMaxBitstreamBytes)
                     return DecodeStatus::InvalidInput;
 
-                // Copy bitstream bytes so a detached worker after a timeout never dereferences
-                // caller-owned span memory.
-                std::vector<uint8_t> bytes(input.data.begin(), input.data.end());
-                EncodedInput owned_input = input;
-                auto batch = std::make_shared<std::vector<std::pair<GpuVideoFrameView, int32_t>>>();
+                // A timed-out worker keeps its own storage. Only completed calls return it for reuse.
+                const auto padded_size = input.data.size() + kPacketPadding;
+                bytes_.reserve(padded_size);
+                bytes_.assign(input.data.begin(), input.data.end());
+                bytes_.resize(padded_size, 0);
+                struct Batch {
+                    std::vector<uint8_t> bytes;
+                    decltype(delivered) frames;
+                    DecodeStatus status;
+                    std::optional<DecoderFault> fault;
+                };
                 auto decoded = run(
                     frame_deadline_,
-                    [bytes = std::move(bytes), owned_input, batch](VideoDecoder& d) mutable {
-                        owned_input.data = bytes;
-                        d.set_callback([batch](const GpuVideoFrameView& frame, int32_t decode_ms) {
-                            batch->emplace_back(frame, decode_ms);
+                    [bytes = std::move(bytes_), owned_input = input](VideoDecoder& d) mutable {
+                        Batch batch{};
+                        owned_input.data = std::span(bytes).first(bytes.size() - kPacketPadding);
+                        d.set_callback([&batch](const GpuVideoFrameView& frame, int32_t decode_ms) {
+                            batch.frames.emplace_back(frame, decode_ms);
                         });
-                        const auto st = d.decode(owned_input);
+                        batch.status = d.decode(owned_input);
                         d.set_callback({});
-                        return std::pair(st, st == DecodeStatus::FallbackSoftware ? d.last_fault()
-                                                                                   : std::optional<DecoderFault>{});
+                        if (batch.status == DecodeStatus::FallbackSoftware)
+                            batch.fault = d.last_fault();
+                        batch.bytes = std::move(bytes);
+                        return batch;
                     });
                 if (!decoded) {
                     abandon("decode");
                     return DecodeStatus::FallbackSoftware;
                 }
-                status = decoded->first;
+                status = decoded->status;
                 if (status == DecodeStatus::FallbackSoftware) {
-                    return fail(decoded->second.value_or(DecoderFault::config("Hardware decoder failed")));
+                    return fail(decoded->fault.value_or(DecoderFault::config("Hardware decoder failed")));
                 }
+                bytes_ = std::move(decoded->bytes);
                 cb = callback_;
                 expected_gen = delivery_generation_;
-                delivered = std::move(*batch);
+                delivered = std::move(decoded->frames);
             }
 
             // Deliver outside api_mutex_ so re-entrant callbacks (e.g. release()) never deadlock;
@@ -233,6 +252,7 @@ namespace hwvideo {
 
         void release_locked() {
             ++delivery_generation_;
+            std::vector<uint8_t>().swap(bytes_);
             if (decoder_ && state_ == State::Ready) {
                 if (!run(init_deadline_, [](VideoDecoder& d) {
                         d.set_callback({});
@@ -257,6 +277,7 @@ namespace hwvideo {
         std::shared_ptr<HardwareHealth> health_;
         internal::DeadlineWorker worker_;
         std::shared_ptr<VideoDecoder> decoder_;
+        std::vector<uint8_t> bytes_;
         DecodedCallback callback_;
         std::string name_;
         State state_ = State::Unconfigured;

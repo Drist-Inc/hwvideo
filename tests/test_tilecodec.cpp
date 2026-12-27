@@ -609,7 +609,7 @@ void test_astra_regressions() {
         tc_decoder_destroy(dec);
     }
 
-    /* P0-6: Transactional decode — corruption in the LAST record of a delta frame preserves prev_bgra 100%! */
+    /* P0-6: Transactional decode - corruption in the LAST record of a delta frame preserves prev_bgra 100%! */
     {
         const uint32_t W = 256, H = 128, S = W * 4u;
         tc_config_t cfg{};

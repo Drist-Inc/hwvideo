@@ -214,6 +214,8 @@ namespace hwvideo {
             context_->color_range = settings.colour.full_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
             context_->flags |= AV_CODEC_FLAG_LOW_DELAY;
             context_->hw_frames_ctx = api_->av_buffer_ref(pool_);
+            if (!context_->hw_frames_ctx)
+                return std::unexpected(EncoderFault::config("Cannot reference VA-API frame pool"));
             api_->av_opt_set_int(context_->priv_data, "async_depth", 1, 0);
             if (api_->avcodec_open2(context_, codec, nullptr) < 0)
                 return std::unexpected(EncoderFault::config("VA-API does not support this H.264 configuration"));
@@ -230,7 +232,8 @@ namespace hwvideo {
 
         std::expected<EncodedPacket, EncoderFault>
         VaapiBackend::encode(const FrameInput& input, uint32_t, bool key) {
-            if (!context_ || input.width != context_->width || input.height != context_->height)
+            if (!context_ || !hardware_ || !mapped_ || !packet_ ||
+                input.width != context_->width || input.height != context_->height)
                 return std::unexpected(EncoderFault::config("VA-API input does not match the session"));
             api_->av_frame_unref(hardware_);
             api_->av_frame_unref(mapped_);
@@ -348,8 +351,15 @@ namespace hwvideo {
             }
             hardware_->pts = pts_++;
             hardware_->pict_type = key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
-            if (const int status = api_->avcodec_send_frame(context_, hardware_); status < 0)
-                return ffmpeg_fault("VA-API encoding failed", status);
+            hardware_->color_range = context_->color_range;
+            hardware_->colorspace = context_->colorspace;
+            hardware_->color_primaries = context_->color_primaries;
+            hardware_->color_trc = context_->color_trc;
+            const int sent = api_->avcodec_send_frame(context_, hardware_);
+            // FFmpeg takes its own reference. Do not pin a capture slot until the next input.
+            api_->av_frame_unref(hardware_);
+            if (sent < 0)
+                return ffmpeg_fault("VA-API encoding failed", sent);
             api_->av_packet_unref(packet_);
             if (const int status = api_->avcodec_receive_packet(context_, packet_); status < 0)
                 return ffmpeg_fault("VA-API receive packet failed", status);

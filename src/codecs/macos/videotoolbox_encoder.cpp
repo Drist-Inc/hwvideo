@@ -10,6 +10,7 @@
 #include <VideoToolbox/VideoToolbox.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -102,16 +103,15 @@ namespace hwvideo {
             int length_size = 0;
             const uint8_t* parameter = nullptr;
             size_t parameter_size = 0;
+            std::array<std::span<const uint8_t>, 64> sets;
             if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(description,
                                                                    0,
                                                                    &parameter,
                                                                    &parameter_size,
                                                                    &count,
                                                                    &length_size) != noErr ||
-                length_size < 1 || length_size > 4 || count > 64)
+                length_size < 1 || length_size > 4 || count > sets.size())
                 return std::unexpected("Invalid VideoToolbox H.264 description");
-            std::vector<std::pair<const uint8_t*, size_t>> sets;
-            sets.reserve(count);
             size_t total = 0;
             for (size_t i = 0; i < count; ++i) {
                 if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(description,
@@ -122,7 +122,7 @@ namespace hwvideo {
                                                                        nullptr) != noErr ||
                     !parameter || !checked_add_nalu(total, parameter_size))
                     return std::unexpected("Invalid H.264 parameter set");
-                sets.emplace_back(parameter, parameter_size);
+                sets[i] = {parameter, parameter_size};
             }
             const auto block = CMSampleBufferGetDataBuffer(sample);
             if (!block)
@@ -163,7 +163,7 @@ namespace hwvideo {
                 std::memcpy(out, source, size);
                 out += size;
             };
-            for (const auto& [set, size] : sets) append(set, size);
+            for (size_t i = 0; i < count; ++i) append(sets[i].data(), sets[i].size());
             offset = 0;
             while (offset < length) {
                 uint32_t size = 0;

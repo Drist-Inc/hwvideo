@@ -228,6 +228,15 @@ namespace {
     }
 
     void test_differential_i420_nv12() {
+        const uint8_t y[]{1, 2, 0xff, 3, 4};
+        const uint8_t uv[]{5, 6};
+        const Nv12FrameView frame{y, uv, 3, 2, 2, 2, {}};
+        std::array<uint8_t, 9> packed{};
+        HWVIDEO_CHECK(nv12_copy(frame, packed.data(), 3, packed.data() + 6, 3));
+        HWVIDEO_CHECK((packed == std::array<uint8_t, 9>{1, 2, 0, 3, 4, 0, 5, 6, 0}));
+        HWVIDEO_CHECK(nv12_copy(frame, packed.data(), 2, packed.data() + 4, 2));
+        HWVIDEO_CHECK((packed == std::array<uint8_t, 9>{1, 2, 3, 4, 5, 6, 5, 6, 0}));
+
         const auto backends = available_backends();
         for (int w : {2, 4, 14, 16, 18, 30, 32, 34, 62, 64, 66, 130, 1366, 1920}) {
             const int h = (w <= 130) ? 4 : 8;

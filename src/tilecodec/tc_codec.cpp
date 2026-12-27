@@ -936,7 +936,7 @@ int tc_encode_frame(tc_encoder_t* enc,
 
     uint32_t encoded_ui_count = num_ui;
     if (enc->cfg.max_frame_bytes > 0 && num_ui > 0) {
-        /* Encode in small batches and stop once budget is filled — avoids wasted entropy work on 4K! */
+        /* Encode in small batches and stop once budget is filled - avoids wasted entropy work on 4K! */
         size_t est_bytes = fixed_non_ui_bytes;
         uint32_t idx = 0;
         while (idx < num_ui) {

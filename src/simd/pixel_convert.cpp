@@ -411,11 +411,7 @@ namespace hwvideo {
                 dst_stride_uv < uv_width * 2)
                 return false;
 
-            for (int row = 0; row < height; ++row) {
-                std::memcpy(dst_y + static_cast<size_t>(row) * static_cast<size_t>(dst_stride_y),
-                            src_y + static_cast<size_t>(row) * static_cast<size_t>(src_stride_y),
-                            static_cast<size_t>(width));
-            }
+            copy_plane(src_y, src_stride_y, dst_y, dst_stride_y, width, height);
 
             const auto& ops = ops_for_backend(backend);
             for (int row = 0; row < uv_height; ++row) {
@@ -449,11 +445,7 @@ namespace hwvideo {
                 dst_stride_v < uv_width)
                 return false;
 
-            for (int row = 0; row < height; ++row) {
-                std::memcpy(dst_y + static_cast<size_t>(row) * static_cast<size_t>(dst_stride_y),
-                            src_y + static_cast<size_t>(row) * static_cast<size_t>(src_stride_y),
-                            static_cast<size_t>(width));
-            }
+            copy_plane(src_y, src_stride_y, dst_y, dst_stride_y, width, height);
 
             const auto& ops = ops_for_backend(backend);
             for (int row = 0; row < uv_height; ++row) {
@@ -714,17 +706,8 @@ namespace hwvideo {
         if (src.y_stride < src.width || dst_stride_y < src.width || src.uv_stride < src.width ||
             dst_stride_uv < src.width)
             return false;
-        for (int row = 0; row < src.height; ++row) {
-            std::memcpy(dst_y + static_cast<size_t>(row) * static_cast<size_t>(dst_stride_y),
-                        src.y + static_cast<size_t>(row) * static_cast<size_t>(src.y_stride),
-                        static_cast<size_t>(src.width));
-        }
-        const int uv_height = src.height / 2;
-        for (int row = 0; row < uv_height; ++row) {
-            std::memcpy(dst_uv + static_cast<size_t>(row) * static_cast<size_t>(dst_stride_uv),
-                        src.uv + static_cast<size_t>(row) * static_cast<size_t>(src.uv_stride),
-                        static_cast<size_t>(src.width));
-        }
+        detail::copy_plane(src.y, src.y_stride, dst_y, dst_stride_y, src.width, src.height);
+        detail::copy_plane(src.uv, src.uv_stride, dst_uv, dst_stride_uv, src.width, src.height / 2);
         return true;
     }
 

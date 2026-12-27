@@ -57,7 +57,8 @@ namespace hwvideo {
 #elif defined(__linux__)
             (void) d3d;
             return frame.native.kind == NativeFrameKind::CudaNv12 && frame.native.handle != nullptr &&
-                   frame.native.device_ordinal == ordinal;
+                   frame.native.device_ordinal == ordinal && frame.width > 0 &&
+                   frame.native.pitch >= static_cast<uint32_t>(frame.width) && frame.native.pitch % 4 == 0;
 #else
             (void) frame;
             (void) d3d;
@@ -158,6 +159,7 @@ namespace hwvideo {
             struct SharedRegistration {
                 NV_ENC_REGISTERED_PTR resource{};
                 const void* handle = nullptr;
+                uint32_t pitch = 0;
                 std::shared_ptr<const void> owner;
             };
 
@@ -472,8 +474,9 @@ namespace hwvideo {
 
         std::expected<EncodedPacket, EncoderFault>
         NvencBackend::encode_native(const FrameInput& frame, uint32_t rtp_timestamp, bool force_key) {
-            if (!native_input(frame))
-                return std::unexpected(driver_error("Unsupported native GPU frame kind", NV_ENC_ERR_INVALID_PARAM));
+            if (!native_input(frame) || frame.width != static_cast<int>(params_.encodeWidth) ||
+                frame.height != static_cast<int>(params_.encodeHeight))
+                return std::unexpected(driver_error("Native frame does not match NVENC session", NV_ENC_ERR_INVALID_PARAM));
             const auto& native = frame.native;
             if (!native.valid() || native.slot_index >= shared_registered_.size())
                 return std::unexpected(driver_error("Invalid native GPU slot", NV_ENC_ERR_INVALID_PARAM));
@@ -483,7 +486,7 @@ namespace hwvideo {
                 shared_pool_revision_ = native.pool_revision;
             }
             auto& registration = shared_registered_[native.slot_index];
-            if (registration.resource && registration.handle != native.handle) {
+            if (registration.resource && (registration.handle != native.handle || registration.pitch != native.pitch)) {
                 const auto status =
                     session_.functions().nvEncUnregisterResource(session_.handle(), registration.resource);
                 if (status != NV_ENC_SUCCESS)
@@ -504,8 +507,6 @@ namespace hwvideo {
                                                         NV_ENC_ERR_INVALID_PARAM));
                 resource.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
 #elif defined(__linux__)
-                if (native.pitch == 0 || native.pitch % 4 != 0)
-                    return std::unexpected(driver_error("Invalid CUDA NV12 pitch", NV_ENC_ERR_INVALID_PARAM));
                 resource.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
                 resource.pitch = native.pitch;
 #else
@@ -519,7 +520,7 @@ namespace hwvideo {
                 const auto registered = session_.functions().nvEncRegisterResource(session_.handle(), &resource);
                 if (registered != NV_ENC_SUCCESS)
                     return std::unexpected(driver_error("nvEncRegisterResource", registered));
-                registration = {resource.registeredResource, native.handle, native.owner};
+                registration = {resource.registeredResource, native.handle, native.pitch, native.owner};
             }
             const uint32_t pitch = native.pitch ? native.pitch : params_.encodeWidth;
             return encode_registered(registration.resource, pitch, rtp_timestamp, force_key);
@@ -576,7 +577,8 @@ namespace hwvideo {
                 return std::unexpected(driver_error("nvEncLockBitstream", status));
             const auto* bytes = static_cast<const uint8_t*>(output.bitstreamBufferPtr);
             bool key = output.pictureType == NV_ENC_PIC_TYPE_IDR || output.pictureType == NV_ENC_PIC_TYPE_I;
-            if (bytes && output.bitstreamSizeInBytes && codec_ == VideoCodec::H264)
+            if (bytes && output.bitstreamSizeInBytes && output.bitstreamSizeInBytes <= kMaxBitstreamBytes &&
+                codec_ == VideoCodec::H264)
                 key = h264_has_idr({bytes, output.bitstreamSizeInBytes});
             // hwEncodeStatus is a completion state, not an NVENCSTATUS error code.
             if (!bytes || !output.bitstreamSizeInBytes || output.bitstreamSizeInBytes > kMaxBitstreamBytes ||

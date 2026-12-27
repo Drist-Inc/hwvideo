@@ -299,6 +299,10 @@ namespace hwvideo {
             AVPixelFormat CudaFrames::format() const { return AV_PIX_FMT_CUDA; }
 
             std::shared_ptr<const GpuFrame> CudaFrames::take(const AVFrame& frame) {
+                const int width = even_dimension(frame.width);
+                if (!width || !frame.data[0] || !frame.data[1] ||
+                    frame.linesize[0] < width || frame.linesize[1] < width)
+                    return nullptr;
                 AVFrame* source = api_->av_frame_clone(&frame);
                 if (!source)
                     return nullptr;
