@@ -1,0 +1,98 @@
+# Declarative binary ISA purity policy for hwvideo (pixel_convert + tilecodec).
+
+[x86_64]
+
+[[x86_64.tu]]
+match = "pixel_convert_avx512"
+required = true
+require = ["evex", "avx512bw", "vzeroupper"]
+forbid = ["avx512dq", "bmi", "legacy_sse"]
+require_asm_regex = ['avx512_ops', '\bvpmaddwd\b.*zmm', '\bvpmovusdb\b']
+
+[[x86_64.tu]]
+match = "pixel_convert_avx2"
+required = true
+require = ["vzeroupper"]
+forbid = ["evex", "avx512bw", "avx512dq", "bmi", "legacy_sse"]
+require_asm_regex = ['avx2_ops', '\bvpmaddwd\b.*ymm']
+
+[[x86_64.tu]]
+match = "pixel_convert_sse41"
+required = true
+forbid = ["vex", "evex", "bmi"]
+require_mnemonics = ["pshufb"]
+require_asm_regex = ['sse41_ops']
+
+[[x86_64.tu]]
+match = "pixel_convert_sse2"
+required = true
+forbid = ["vex", "evex", "post_sse2", "bmi"]
+require_mnemonics = ["pmaddwd"]
+require_asm_regex = ['sse2_ops']
+
+[[x86_64.tu]]
+match = "pixel_convert.cpp"
+required = true
+forbid = ["vex", "evex", "post_sse2", "bmi"]
+require_asm_regex = ['active_simd_backend', 'rgb32_to_nv12']
+
+[aarch64]
+
+[[aarch64.tu]]
+match = "pixel_convert.cpp"
+required = true
+require_asm_regex = ['active_simd_backend', 'rgb32_to_nv12', '\bld4\b']
+
+[tilecodec_x86_64]
+
+[[tilecodec_x86_64.tu]]
+match = "tc_avx512"
+required = true
+require = ["evex", "vzeroupper"]
+forbid = ["avx512dq", "bmi", "legacy_sse"]
+require_asm_regex = ['\bzmm\d+\b']
+
+[[tilecodec_x86_64.tu]]
+match = "tc_avx2"
+required = true
+require = ["vzeroupper"]
+forbid = ["evex", "avx512bw", "avx512dq", "bmi", "legacy_sse"]
+require_asm_regex = ['\bymm\d+\b']
+
+[[tilecodec_x86_64.tu]]
+match = "tc_sse2"
+required = true
+require = ["legacy_sse"]
+forbid = ["vex", "evex", "post_sse2", "bmi"]
+
+[[tilecodec_x86_64.tu]]
+match = "tc_dispatch"
+required = true
+forbid = ["vex", "evex", "avx512bw", "avx512dq", "post_sse2", "bmi"]
+
+[[tilecodec_x86_64.tu]]
+match = "tc_scalar"
+required = true
+forbid = ["vex", "evex", "avx512bw", "avx512dq", "post_sse2", "bmi"]
+
+[[tilecodec_x86_64.tu]]
+match = "tc_entropy"
+required = true
+forbid = ["vex", "evex", "avx512bw", "avx512dq", "post_sse2", "bmi"]
+
+[[tilecodec_x86_64.tu]]
+match = "tc_codec"
+required = true
+forbid = ["vex", "evex", "avx512bw", "avx512dq", "post_sse2", "bmi"]
+
+[[tilecodec_x86_64.tu]]
+match = "hybrid_pipeline"
+required = true
+forbid = ["vex", "evex", "avx512bw", "avx512dq", "post_sse2", "bmi"]
+
+[tilecodec_aarch64]
+
+[[tilecodec_aarch64.tu]]
+match = "tc_neon"
+required = true
+require_asm_regex = ['\b(ld4|st4)\b']
